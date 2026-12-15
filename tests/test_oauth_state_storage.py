@@ -59,7 +59,7 @@ async def _round_trip(auth) -> tuple[str, httpx.Response, list[dict[str, Any]]]:
 async def test_state_identifier_is_hashed_at_rest_and_still_resolves():
     auth = _auth(verification=VerificationOptions(store_identifier="hashed"))
     state, done, rows = await _round_trip(auth)
-    assert [row["identifier"] for row in rows] == [default_key_hasher(state)]
+    assert [row["identifier"] for row in rows] == [default_key_hasher(f"auth-state:{state}")]
     assert done.status_code == 302
     assert done.headers["location"] == "http://testserver/dash"
     assert await auth.adapter.find_many("verification") == []

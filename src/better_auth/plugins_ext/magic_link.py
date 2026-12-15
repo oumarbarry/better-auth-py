@@ -3,9 +3,9 @@
 Passwordless sign-in/sign-up via an emailed one-time link. Wire parity with the TS
 plugin (``packages/better-auth/src/plugins/magic-link``):
 
-- ``POST /sign-in/magic-link`` stores a ``verification`` row keyed by the *stored*
-  token (``storeToken`` = plain | hashed | custom-hasher) with value
-  ``JSON({email, name?})`` and mails the RAW token inside a
+- ``POST /sign-in/magic-link`` stores a ``verification`` row keyed by ``magic-link:`` plus
+  the *stored* token (``storeToken`` = plain | hashed | custom-hasher) with value
+  ``JSON({type: "magic-link", email, name?})`` and mails the RAW token inside a
   ``<baseURL><basePath>/magic-link/verify?token=…&callbackURL=…`` link;
 - ``GET /magic-link/verify`` origin-checks each callback URL, then **atomically
   consumes** the token (single-use regardless of the deprecated ``allowed_attempts``)
@@ -14,7 +14,7 @@ plugin (``packages/better-auth/src/plugins/magic-link``):
   revokes its unproven credential/sessions *before* marking it verified.
 
 Storage fidelity: the stored ``verification.value`` is compact JSON
-(``{"email":…}`` / ``{"email":…,"name":…}``) byte-compatible with TS
+(``{"type":"magic-link","email":…}`` plus ``"name"`` when given) byte-compatible with TS
 ``JSON.stringify``; the token in the mail is always the raw token.
 """
 
@@ -43,6 +43,28 @@ _ALLOWED_ATTEMPTS_WARNING = (
     "atomically on the first verification call. Any value other than `1` has no "
     "effect; remove the option to silence this warning."
 )
+
+
+def _identifier(stored_token: str) -> str:
+    return f"magic-link:{stored_token}"
+
+
+def _parse_record(value: Any) -> dict[str, Any] | None:
+    """The exact record shape or None (TS v1.7.7 ``magicLinkRecordSchema``, strict): a custom
+    identifier hasher may still map another flow's record to the same key."""
+    try:
+        record = json.loads(value)
+    except (TypeError, ValueError):
+        return None
+    if (
+        isinstance(record, dict)
+        and record.keys() <= {"type", "email", "name"}
+        and record.get("type") == "magic-link"
+        and isinstance(record.get("email"), str)
+        and isinstance(record.get("name", ""), str)
+    ):
+        return record
+    return None
 
 
 async def _maybe_await(value: Any) -> Any:
@@ -154,13 +176,13 @@ class MagicLinkPlugin(Plugin):
         )
         stored_token = await self._store(token)
 
-        value: dict[str, Any] = {"email": email}
+        value: dict[str, Any] = {"type": "magic-link", "email": email}
         if body.get("name") is not None:
             value["name"] = body["name"]
         now = datetime.now(timezone.utc)
         await ctx.internal.create_verification_value(
             {
-                "identifier": stored_token,
+                "identifier": _identifier(stored_token),
                 "value": json.dumps(value, separators=(",", ":")),
                 "expiresAt": now + timedelta(seconds=self.expires_in),
             }
@@ -199,14 +221,19 @@ class MagicLinkPlugin(Plugin):
         error_callback_url = _resolve(origin, query.get("errorCallbackURL") or callback_url)
         new_user_callback_url = _resolve(origin, query.get("newUserCallbackURL") or callback_url)
 
-        stored_token = await self._store(token) if token else None
-        token_value = (
-            await ctx.internal.consume_verification_value(stored_token) if stored_token else None
-        )
-        if token_value is None:
+        if not token:
+            return _redirect_with_error(error_callback_url, "INVALID_TOKEN")
+        identifier = _identifier(await self._store(token))
+        # Peek first so another flow's record is rejected without being consumed; the
+        # atomic consume below still decides who gets the session (TS v1.7.7 index.ts).
+        pending = await ctx.internal.find_verification_value(identifier)
+        if pending is None or _parse_record(pending["value"]) is None:
+            return _redirect_with_error(error_callback_url, "INVALID_TOKEN")
+        token_value = await ctx.internal.consume_verification_value(identifier)
+        payload = _parse_record(token_value["value"]) if token_value else None
+        if payload is None:
             return _redirect_with_error(error_callback_url, "INVALID_TOKEN")
 
-        payload = json.loads(token_value["value"])
         email = payload["email"]
         name = payload.get("name")
 

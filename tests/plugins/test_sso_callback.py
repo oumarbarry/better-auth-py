@@ -167,7 +167,7 @@ async def raw_state(auth: BetterAuth, **extra: Any) -> str:
     }
     await auth.internal.create_verification_value(
         {
-            "identifier": state,
+            "identifier": f"auth-state:{state}",
             "value": json.dumps(payload),
             "expiresAt": now + timedelta(seconds=600),
         }
@@ -466,7 +466,7 @@ def _query(res: httpx.Response) -> dict[str, list[str]]:
 
 
 async def _state_value(auth: BetterAuth, state: str) -> dict[str, Any]:
-    row = await auth.internal.find_verification_value(state)
+    row = await auth.internal.find_verification_value(f"auth-state:{state}")
     assert row is not None
     return json.loads(row["value"])
 

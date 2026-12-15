@@ -256,6 +256,12 @@ def get_oauth_state(ctx: Ctx) -> dict[str, Any] | None:
     return getattr(ctx, _STATE_ATTR, None)
 
 
+def auth_state_identifier(state: str) -> str:
+    """Verification key of an OAuth state row (TS v1.7.7 ``getAuthStateVerificationIdentifier``).
+    The prefix keeps a state from being accepted as another flow's token."""
+    return f"auth-state:{state}"
+
+
 async def _create_state(
     ctx: Ctx,
     *,
@@ -300,7 +306,7 @@ async def _create_state(
     try:
         verification = await ctx.internal.create_verification_value(
             {
-                "identifier": state,
+                "identifier": auth_state_identifier(state),
                 "value": json.dumps({**payload, "oauthState": state}),
                 "expiresAt": now + timedelta(seconds=STATE_EXPIRES_IN),
             }
@@ -932,7 +938,7 @@ async def _parse_state(
     row is ``internal_server_error``); the errorURL is the flow's own once the row is read.
     ``skip_state_cookie_check`` overrides ``auth.skip_state_cookie_check`` (oauth-proxy)."""
     default_error_url = _default_error_url(ctx)
-    row = await ctx.internal.find_verification_value(state)
+    row = await ctx.internal.find_verification_value(auth_state_identifier(state))
     if row is None:
         raise _StateError("state_mismatch", default_error_url)
     try:
@@ -955,18 +961,10 @@ async def _parse_state(
         raw = ctx.request.cookies().get(cookie_name(ctx.auth, STATE_COOKIE))
         if raw is None or unsign_value(ctx.auth.secret, raw) != state:
             raise _StateError("state_mismatch", error_url)
-    await ctx.internal.delete_verification_by_identifier(state)
+    await ctx.internal.delete_verification_by_identifier(auth_state_identifier(state))
     if int(data.get("expiresAt") or 0) < int(utcnow().timestamp() * 1000):
         raise _StateError("state_mismatch", error_url, cookie_expired=True)
     data["errorURL"] = error_url
-    # States written before additionalData was spread (TS oauth2/state.ts:56-69) nest it
-    # under ``additionalData``. They live 10 minutes, so lift the nested keys to the top
-    # level (core keys still win) so sign-ins in flight at upgrade read like new ones.
-    legacy = data.get("additionalData")
-    if isinstance(legacy, dict):
-        for key, value in legacy.items():
-            if key not in INTERNAL_STATE_KEYS:
-                data.setdefault(key, value)
     setattr(ctx, _STATE_ATTR, data)
     return data
 

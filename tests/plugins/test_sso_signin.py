@@ -228,7 +228,7 @@ async def test_signin_shared_callback_state_carries_provider_id() -> None:
         res = await signin(client, callbackURL="/dash", domain="example.com")
     url = res.json()["url"]
     state = parse_qs(urlsplit(url).query)["state"][0]
-    row = await auth.adapter.find_one("verification", [Where("identifier", state)])
+    row = await auth.adapter.find_one("verification", [Where("identifier", f"auth-state:{state}")])
     assert row is not None
     data = json.loads(row["value"])
     # TS v1.7.6 sso.ts:1141-1144: the provider rides serverContext, not additionalData

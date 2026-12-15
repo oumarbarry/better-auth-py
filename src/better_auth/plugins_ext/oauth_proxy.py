@@ -56,7 +56,7 @@ from datetime import datetime
 from typing import Any
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 
-from ..crypto import symmetric_decrypt, symmetric_encrypt
+from ..crypto import SecretLike, derive_purpose_key, symmetric_decrypt, symmetric_encrypt
 from ..oauth.flow import (
     OAuthLinkError,
     _absolute_url,
@@ -65,6 +65,7 @@ from ..oauth.flow import (
     _parse_callback_user,
     _parse_state,
     _StateError,
+    auth_state_identifier,
     handle_oauth_user_info,
     link_oauth_account,
 )
@@ -241,9 +242,10 @@ class OAuthProxyPlugin(Plugin):
 
     # --- resolution (utils.ts) -----------------------------------------------------------
 
-    def _encryption_key(self, ctx: Ctx) -> str:
-        """The proxy key — ``opts.secret`` overrides the global secret (TS ``getEncryptionKey``)."""
-        return self.secret or ctx.auth.secret
+    def _encryption_key(self, ctx: Ctx, purpose: str) -> SecretLike:
+        """The key for one kind of proxy payload (TS v1.7.7 ``getEncryptionKey``), derived
+        from ``opts.secret`` or the global secret."""
+        return derive_purpose_key(self.secret or ctx.auth.secret, f"oauth-proxy-{purpose}")
 
     def _check_skip_proxy(self, ctx: Ctx) -> bool:
         """Whether to skip proxying (TS ``checkSkipProxy``): the ``x-skip-oauth-proxy`` header,
@@ -316,20 +318,23 @@ class OAuthProxyPlugin(Plugin):
             return None
         try:
             # TS v1.7.6 index.ts:684-689: the verification value is plaintext JSON.
-            row = await ctx.internal.find_verification_value(original_state)
+            row = await ctx.internal.find_verification_value(auth_state_identifier(original_state))
             plaintext_state = row["value"] if row else None
             if not plaintext_state:
                 logger.warning("No OAuth state found for proxy")
                 return None
-            key = self._encryption_key(ctx)
             # Re-encrypt the plaintext state under the proxy key, wrap it so production reads
             # it back with that same key (production lacks this env's BETTER_AUTH_SECRET).
             package = {
                 "state": original_state,
-                "stateCookie": symmetric_encrypt(key, plaintext_state),
+                "stateCookie": symmetric_encrypt(
+                    self._encryption_key(ctx, "state"), plaintext_state
+                ),
                 "isOAuthProxy": True,
             }
-            encrypted_package = symmetric_encrypt(key, json.dumps(package))
+            encrypted_package = symmetric_encrypt(
+                self._encryption_key(ctx, "package"), json.dumps(package)
+            )
             new_query = [(k, encrypted_package if k == "state" else v) for k, v in query_pairs]
             response.body["url"] = parts._replace(query=urlencode(new_query)).geturl()
         except Exception as error:  # fall through to a non-proxied flow on any failure
@@ -344,9 +349,8 @@ class OAuthProxyPlugin(Plugin):
         if not state or not isinstance(state, str):
             return None
 
-        key = self._encryption_key(ctx)
         try:
-            package = json.loads(symmetric_decrypt(key, state))
+            package = json.loads(symmetric_decrypt(self._encryption_key(ctx, "package"), state))
         except Exception:
             # Regular (non-proxy) state, or a proxy package under a different secret. Fall
             # through to the normal callback (fail closed) — see the shared-secret docs.
@@ -362,7 +366,9 @@ class OAuthProxyPlugin(Plugin):
             return None
 
         try:
-            state_data = json.loads(symmetric_decrypt(key, package["stateCookie"]))
+            state_data = json.loads(
+                symmetric_decrypt(self._encryption_key(ctx, "state"), package["stateCookie"])
+            )
         except Exception as error:
             logger.error("Failed to decrypt OAuth proxy state cookie: %s", error)
             return None
@@ -454,7 +460,9 @@ class OAuthProxyPlugin(Plugin):
             or provider.disable_sign_up,
             "timestamp": int(time.time() * 1000),
         }
-        encrypted_payload = symmetric_encrypt(key, json.dumps(payload, default=json_default))
+        encrypted_payload = symmetric_encrypt(
+            self._encryption_key(ctx, "profile"), json.dumps(payload, default=json_default)
+        )
         return AuthResponse(
             redirect_to=_set_query_param(proxy_callback, "profile", encrypted_payload)
         )
@@ -472,14 +480,13 @@ class OAuthProxyPlugin(Plugin):
         ):
             raise APIError(403, "INVALID_CALLBACK_URL", "Invalid callbackURL")
 
-        key = self._encryption_key(ctx)
         encrypted_profile = ctx.request.query.get("profile")
         if not encrypted_profile:
             logger.error("OAuth proxy callback missing profile data")
             return _error_redirect(ctx, "missing_profile", None)
 
         try:
-            decrypted = symmetric_decrypt(key, encrypted_profile)
+            decrypted = symmetric_decrypt(self._encryption_key(ctx, "profile"), encrypted_profile)
         except Exception as error:
             logger.error("Failed to decrypt OAuth proxy profile: %s", error)
             return _error_redirect(ctx, "invalid_profile", None)

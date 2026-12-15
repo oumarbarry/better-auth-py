@@ -31,12 +31,17 @@ from httpx import ASGITransport, AsyncClient
 from nacl.exceptions import CryptoError
 
 from better_auth import BetterAuth, GitHub, MemoryAdapter, Where
-from better_auth.crypto import symmetric_decrypt, symmetric_encrypt
+from better_auth.crypto import derive_purpose_key, symmetric_decrypt, symmetric_encrypt
 from better_auth.integrations.fastapi import BetterAuthFastAPI
 from better_auth.oauth.providers_ext.apple import Apple
 from better_auth.plugins_ext.oauth_proxy import OAuthProxyPlugin
 
 SECRET = "test-secret-0123456789-abcdefghijklmnop"
+
+
+def open_sealed(purpose: str, data: str, secret: str = SECRET) -> str:
+    return symmetric_decrypt(derive_purpose_key(secret, f"oauth-proxy-{purpose}"), data)
+
 
 PROFILE = {"id": 4242, "login": "octocat", "name": "Octo Cat", "avatar_url": "http://img/x.png"}
 EMAILS = [{"email": "octo@example.com", "primary": True, "verified": True}]
@@ -145,12 +150,12 @@ async def test_before_hook_rewrites_callback_url_with_embedded_return():
         state = state_of(url)
         # after-hook replaced the plain state with a long encrypted package
         assert len(state) > 50
-        package = json.loads(symmetric_decrypt(SECRET, state))
+        package = json.loads(open_sealed("package", state))
         assert package["isOAuthProxy"] is True
         assert package["state"]  # the original random state id
         assert package["stateCookie"]  # re-encrypted state payload
         # the stored state carries the rewritten proxy callbackURL
-        inner = json.loads(symmetric_decrypt(SECRET, package["stateCookie"]))
+        inner = json.loads(open_sealed("state", package["stateCookie"]))
         assert inner["callbackURL"] == (
             "http://preview.example.com/api/auth/callback/github/oauth-proxy?callbackURL=%2Fdashboard"
         )
@@ -182,7 +187,7 @@ async def test_production_callback_redirects_to_proxy_with_profile():
         # passthrough does NOT create a user on production
         assert len(await production.adapter.find_many("user")) == 0
         # profile is encrypted with the shared secret and carries the provider data
-        payload = json.loads(symmetric_decrypt(SECRET, q["profile"][0]))
+        payload = json.loads(open_sealed("profile", q["profile"][0]))
         assert payload["userInfo"]["email"] == "octo@example.com"
         assert payload["account"]["providerId"] == "github"
         assert isinstance(payload["timestamp"], int)
@@ -260,7 +265,7 @@ async def test_production_callback_preserves_apple_user_data():
         assert response.status_code == 302
         location = response.headers["location"]
         profile = parse_qs(urlsplit(location).query)["profile"][0]
-        payload = json.loads(symmetric_decrypt(SECRET, profile))
+        payload = json.loads(open_sealed("profile", profile))
         assert payload["userInfo"]["name"] == "Jane Doe"
         assert payload["userInfo"]["email"] == "jane@privaterelay.appleid.com"
 
@@ -350,9 +355,9 @@ async def test_dedicated_shared_secret_used_instead_of_global_secret():
         ]
         profile = parse_qs(urlsplit(location).query)["profile"][0]
         # decryptable with the dedicated secret, NOT with the global secret
-        assert "octo@example.com" in symmetric_decrypt(proxy_secret, profile)
+        assert "octo@example.com" in open_sealed("profile", profile, proxy_secret)
         with pytest.raises(CryptoError):
-            symmetric_decrypt("production-main-secret-0123456789-abcd", profile)
+            open_sealed("profile", profile, "production-main-secret-0123456789-abcd")
 
     location = await _full_round_trip(preview, production)
     assert "/dashboard" in location
@@ -399,7 +404,7 @@ def _encrypt_payload(secret: str, **overrides: Any) -> str:
         "timestamp": int(time.time() * 1000),
     }
     payload.update(overrides)
-    return symmetric_encrypt(secret, json.dumps(payload))
+    return symmetric_encrypt(derive_purpose_key(secret, "oauth-proxy-profile"), json.dumps(payload))
 
 
 async def test_missing_profile_rejected():
@@ -459,7 +464,9 @@ async def test_invalid_payload_missing_required_fields(bad: dict[str, Any]):
             "timestamp": int(time.time() * 1000),
         }
         payload.update(bad)
-        profile = symmetric_encrypt(SECRET, json.dumps(payload))
+        profile = symmetric_encrypt(
+            derive_purpose_key(SECRET, "oauth-proxy-profile"), json.dumps(payload)
+        )
         response = await client.get(
             f"/api/auth/oauth-proxy-callback?callbackURL=%2Fdashboard&profile={profile}"
         )
@@ -603,8 +610,8 @@ async def test_explicit_current_url_overrides_request_origin():
     async with make_client(auth) as client:
         # host is localhost (base); current_url must still win as the receiver origin
         url = await start_sign_in(client, "/dashboard")
-        package = json.loads(symmetric_decrypt(SECRET, state_of(url)))
-        inner = json.loads(symmetric_decrypt(SECRET, package["stateCookie"]))
+        package = json.loads(open_sealed("package", state_of(url)))
+        inner = json.loads(open_sealed("state", package["stateCookie"]))
         assert inner["callbackURL"].startswith(
             "http://preview.example.com/api/auth/callback/github/oauth-proxy"
         )
@@ -755,7 +762,7 @@ async def test_payload_carries_profile_and_scopes():
     async with make_client(preview) as pv, make_client(production) as prod:
         location = await _production_location(pv, prod, await start_sign_in(pv))
         profile = parse_qs(urlsplit(location).query)["profile"][0]
-        payload = json.loads(symmetric_decrypt(SECRET, profile))
+        payload = json.loads(open_sealed("profile", profile))
         assert payload["profile"]["login"] == "octocat"
         assert isinstance(payload["scopes"], list)
         assert payload["userInfo"]["id"] == payload["account"]["accountId"] == "4242"

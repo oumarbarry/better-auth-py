@@ -151,9 +151,12 @@ async def test_expired_token_rejected():
     async with make_client(auth) as client:
         await _sign_in(client, "user@test.com")
         token = holder["token"]
-        # plain storeToken -> the identifier is the raw token; age it past expiry.
+        # plain storeToken -> the identifier is the prefixed raw token; age it past expiry.
         past = datetime.now(timezone.utc) - timedelta(seconds=10)
-        await auth.adapter.update("verification", [Where("identifier", token)], {"expiresAt": past})
+        row = await auth.adapter.update(
+            "verification", [Where("identifier", f"magic-link:{token}")], {"expiresAt": past}
+        )
+        assert row is not None
         r = await _verify(client, token, callbackURL="/callback")
         assert r.status_code == 302
         assert "error=INVALID_TOKEN" in r.headers["location"]
@@ -313,10 +316,12 @@ async def test_store_token_hashed():
     async with make_client(auth) as client:
         await _sign_in(client, "user@test.com")
         raw = holder["token"]
-        stored = await auth.internal.find_verification_value(default_key_hasher(raw))
+        stored = await auth.internal.find_verification_value(
+            f"magic-link:{default_key_hasher(raw)}"
+        )
         assert stored is not None
         # the DB never holds the raw token
-        assert await auth.internal.find_verification_value(raw) is None
+        assert await auth.internal.find_verification_value(f"magic-link:{raw}") is None
         assert (await _verify(client, raw)).status_code == 200
 
 
@@ -326,7 +331,7 @@ async def test_store_token_custom_hasher():
     async with make_client(auth) as client:
         await _sign_in(client, "user@test.com")
         raw = holder["token"]
-        stored = await auth.internal.find_verification_value(f"{raw}hashed")
+        stored = await auth.internal.find_verification_value(f"magic-link:{raw}hashed")
         assert stored is not None
         assert (await _verify(client, raw)).status_code == 200
 

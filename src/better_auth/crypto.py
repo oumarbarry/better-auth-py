@@ -156,6 +156,25 @@ class SecretConfig:
 SecretLike = str | SecretConfig
 
 
+def derive_purpose_key(secret: SecretLike, purpose: str) -> SecretLike:
+    """An isolated key per kind of OAuth ciphertext (TS v1.7.7 ``crypto/purpose.ts``), so a
+    value encrypted for one use can never be read back as another. HKDF-SHA256, hex."""
+
+    def derive(value: str) -> str:
+        extracted = hmac.digest(b"better-auth:oauth-encryption:v1", value.encode(), "sha256")
+        info = f"better-auth:{purpose}:v1".encode()
+        # One HKDF block is exactly the 32 bytes needed.
+        return hmac.digest(extracted, info + b"\x01", "sha256").hex()
+
+    if isinstance(secret, str):
+        return derive(secret)
+    return SecretConfig(
+        keys={version: derive(value) for version, value in secret.keys.items()},
+        current_version=secret.current_version,
+        legacy_secret=derive(secret.legacy_secret) if secret.legacy_secret else None,
+    )
+
+
 def _symmetric_key(secret: str) -> bytes:
     return hashlib.sha256(secret.encode()).digest()
 
