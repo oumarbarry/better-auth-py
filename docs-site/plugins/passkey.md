@@ -31,7 +31,7 @@ auth = BetterAuth(
 | --- | --- | --- | --- |
 | `rp_id` | `str \| None` | `None` (hostname of `base_url`) | The relying-party id: the registrable domain, no scheme. |
 | `rp_name` | `str` | `"Better Auth"` | Human-readable relying-party name. |
-| `origin` | `str \| list[str] \| None` | `None` (request `Origin` header) | Expected WebAuthn origin(s). |
+| `origin` | `str \| list[str] \| None` | `None` (origin of `base_url`) | Expected WebAuthn origin(s). Without it, an origin listed exactly in `trusted_origins` is accepted too. |
 | `authenticator_selection` | `dict \| None` | `None` | WebAuthn authenticator selection criteria, e.g. `{"residentKey": "preferred", "userVerification": "preferred"}`. |
 | `challenge_cookie` | `str` | `"better-auth-passkey"` | Name of the signed challenge cookie. |
 | `registration` | `dict \| None` | `None` | Registration ceremony overrides. |

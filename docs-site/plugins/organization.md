@@ -43,7 +43,7 @@ auth = BetterAuth(
 | `invitation_expires_in` | `int` | `172800` | Invitation lifetime in seconds (2 days). |
 | `invitation_limit` | `int \| callable \| None` | `100` | Max pending invitations per inviter. |
 | `cancel_pending_invitations_on_re_invite` | `bool` | `False` | Cancel a previous pending invitation when re-inviting the same email. |
-| `require_email_verification_on_invitation` | `bool \| None` | `None` | Require a verified email before accepting an invitation. |
+| `require_email_verification_on_invitation` | `bool \| None` | `None` | Require a verified email to read, accept or reject an invitation. `None` requires it only when invitation ids can be guessed (`generate_id` set to anything but the default or `"uuid"`). |
 | `send_invitation_email` | `callable \| None` | `None` | `(data) -> None`, called when an invitation is created. |
 | `teams` | `dict \| None` | `None` | Team support, gated on `{"enabled": True}` (plus team options). |
 | `organization_hooks` | `dict[str, callable] \| None` | `None` | Lifecycle hooks, snake_case keys (`before_create_organization`, ...); `before_*` hooks may return `{"data": {...}}` to merge. |

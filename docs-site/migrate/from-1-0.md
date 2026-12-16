@@ -436,7 +436,8 @@ To keep the 1.0 bodies while clients migrate, set
 
 **Password and sign-out.** `/set-password` fills an existing credential account
 that has no password, and answers `PASSWORD_ALREADY_SET` (was
-`USER_ALREADY_HAS_PASSWORD`) when one is set. `/sign-out` answers
+`USER_ALREADY_HAS_PASSWORD`) when one is set. Since 1.1.1 it needs a fresh
+session (`403 SESSION_NOT_FRESH` otherwise). `/sign-out` answers
 `{"success": true}` even without a session, and also expires the session cache
 cookie. The credential account is the one whose `accountId` is the user id.
 

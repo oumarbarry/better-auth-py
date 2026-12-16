@@ -345,6 +345,7 @@ class PhoneNumberPlugin(Plugin):
 
         account = await self._credential_account(ctx, user["id"])
         if account is None:
+            await asyncio.to_thread(dummy_verify, password)
             raise _err("INVALID_PHONE_NUMBER_OR_PASSWORD", 401)
         if not account.get("password"):
             raise _err("UNEXPECTED_ERROR", 401)

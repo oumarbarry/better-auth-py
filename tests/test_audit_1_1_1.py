@@ -1,4 +1,4 @@
-"""Bugs found by our own audit for 1.1.1: each test fails on 1.1.0."""
+"""Bugs of 1.1.0 found by our own audit and fixed in 1.1.1."""
 
 import asyncio
 import json
@@ -14,6 +14,7 @@ from better_auth.config import (
     CookieCache,
     DeleteUserOptions,
     EmailAndPassword,
+    EmailVerification,
     SessionOptions,
     UserOptions,
 )
@@ -59,15 +60,23 @@ async def test_a_neighbour_cookie_does_not_sign_the_user_out(before: str):
 
 
 async def test_json_announced_as_a_form_gets_the_same_url_check():
-    auth = make_auth()
+    sent = []
+
+    async def send(user: Any, url: str, token: str) -> None:
+        sent.append(url)
+
+    auth = make_auth(
+        email_and_password=EmailAndPassword(enabled=True, require_email_verification=True),
+        email_verification=EmailVerification(send_verification_email=send),
+    )
     async with make_client(auth) as client:
-        await sign_up(client)
         refused = await client.post(
-            f"{BASE}/sign-in/email",
+            f"{BASE}/sign-up/email",
             content=json.dumps({**SIGNUP, "callbackURL": "https://evil.example"}),
             headers={"content-type": "application/x-www-form-urlencoded"},
         )
         assert (refused.status_code, refused.json()["code"]) == (403, "INVALID_CALLBACK_URL")
+        assert sent == []
 
 
 async def test_callable_trusted_origins_reach_the_endpoints():

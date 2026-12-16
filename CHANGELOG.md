@@ -7,6 +7,108 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-16
+
+A security release. Upgrade from any earlier version. It carries the security
+fixes better-auth made between 1.7.7 and 1.7.30, and fixes bugs of this port
+found in an audit of its code. There are no new tables or columns.
+
+### Before you upgrade
+
+- Links and codes sent by 1.1.0 stop working: magic links, phone codes, email
+  change links and codes, and OAuth sign-ins or passkey registrations in
+  progress. Users ask for a new one or start again. Sessions are kept.
+- Deployments that share sign-ins through the OAuth proxy plugin must be
+  upgraded together.
+- If you pass your own `ac` and `roles` to `AdminPlugin`, grant `set-phone` on
+  `user` to the roles that may change a phone number.
+- Earlier versions stored phone numbers before they were verified. To clear
+  them: `UPDATE "user" SET "phoneNumber" = NULL WHERE "phoneNumberVerified" IS
+  NOT TRUE;`
+- Foreign keys created by `create_tables()` without an explicit rule now use
+  `ON DELETE CASCADE`, as better-auth does. Existing tables are not altered.
+  Until you recreate those constraints in a migration, a database that
+  enforces them refuses to delete a user who still has rows in a plugin table,
+  such as organization members or passkeys.
+
+### Security
+
+- A token made for one flow can no longer be used in another: magic links,
+  OAuth state, OAuth proxy payloads, phone codes and passkey challenges each
+  have their own identifier or key.
+- With secondary storage, banning a user or revoking a session from the admin
+  plugin left the session usable. Both now delete it from the database.
+- OAuth provider: `/oauth2/update-consent` let a client's owner move a consent
+  to another user. It now changes the scopes only.
+- Email verification and email change links are tied to the account they were
+  sent for, work once, and an email change link no longer opens a session.
+- Two-factor: a sign-in that still waits for its second factor no longer gives
+  out the session token through the bearer, one-time token or multi-session
+  plugins.
+- Social sign-in: a provider email counts as verified only for `true` or
+  `"true"`, and a generic OAuth profile must match the verified id token.
+  Linking an account needs a session that is still live when the provider
+  returns.
+- Trusted origins: `http://localhost:x@evil.example` no longer matches a
+  wildcard pattern, and an IP wildcard matches IPv4 addresses only.
+- Rate limits: the FastAPI, Flask, Django and Litestar integrations took the
+  client address from the first `X-Forwarded-For` value, which any client can
+  write.
+- Passkeys: the expected origin comes from the server configuration, never
+  from the request's `Origin` header, and a required user verification is
+  enforced.
+- Organization, team and invitation fields declared with `input=False` can no
+  longer be set by the client.
+- Password, email, account deletion, two-factor, device approval and session
+  revocation routes read the session from the database, not from the cookie
+  cache.
+- `returned=False` fields no longer appear in `/list-sessions`, the JWT from
+  `/token` and one-time token answers, and API key errors no longer contain
+  the SQL statement.
+- Sign-in with a username or phone number takes the same time whether the
+  account exists or not.
+
+### Changed
+
+- `/set-password` needs a fresh session (`403 SESSION_NOT_FRESH` otherwise).
+- `/send-verification-email` without a session always answers
+  `{"status": true}`, so it no longer tells which addresses have an account.
+  With a session it answers `EMAIL_MISMATCH` or `EMAIL_ALREADY_VERIFIED`.
+- `/organization/list-invitations` is limited to members who can invite, and
+  only owners see invitations that grant the owner role.
+- Invitations need a verified email when the adapter makes ids that can be
+  guessed (`generate_id` set to anything but the default or `"uuid"`).
+- `AuthRequest.client_ip` is the address of the connection. Behind a proxy that
+  appends to `X-Forwarded-For`, set `IPAddressOptions(trusted_proxies=[...])`:
+  without it, all clients of the proxy share one rate limit.
+- `PasskeyPlugin(origin=...)` defaults to the origin of `base_url`. An app on
+  another origin lists that exact origin in `trusted_origins` or in `origin`.
+- Deleting a user also deletes its accounts and runs the database hooks for
+  each deleted row. The delete runs in one transaction, so a refused one
+  changes nothing.
+- `/sign-up/email` stores the configured `additional_fields` and refuses a
+  sign-up that misses a required one.
+- A `session.create.before` hook that returns `False` now refuses the sign-in
+  (`401 FAILED_TO_CREATE_SESSION`). Before, the user still got a cookie.
+
+### Fixed
+
+- A malformed cookie set by another application on the same domain no longer
+  signs the user out.
+- Deleting an organization that has teams or custom roles works on databases
+  that enforce foreign keys.
+- Flask and Django answer in workers forked after the app was loaded
+  (`gunicorn --preload`, uWSGI).
+- `database_hooks` run when sessions are revoked, for every row. `after` hooks
+  no longer mix between requests handled at the same time.
+- Organization, invitation, team and member limits above 100 are enforced.
+- A callable `trusted_origins` applies to `callbackURL` and `redirectTo`
+  everywhere, and is called once per request.
+- A body with the wrong JSON types answers 400 instead of 500.
+- `/admin/list-users` filters on boolean, number and date columns.
+- Hashing a password no longer blocks the other requests of the process.
+- `MemoryAdapter.update` changes every matching row, as the SQL adapter does.
+
 ## [1.1.0] - 2026-09-30
 
 This release follows better-auth v1.7.6. Some defaults change and some

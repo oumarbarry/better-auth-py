@@ -347,8 +347,10 @@ IPAddressOptions(
 )
 ```
 
-Without `trusted_proxies`, a client can forge `x-forwarded-for` and defeat
-per-IP rate limiting. See [Production deploy](/deploy/production#trust-your-proxy-not-the-client).
+Without `trusted_proxies`, a header with a single address is believed, so a
+client that reaches the app directly can forge it. A header with several
+addresses is ignored and the address of the connection is used: behind a proxy
+that appends to the header, every client then shares one rate limit. See [Production deploy](/deploy/production#trust-your-proxy-not-the-client).
 
 ## Hooks
 

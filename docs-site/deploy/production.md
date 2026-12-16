@@ -113,7 +113,9 @@ auth = BetterAuth(
 
 List the CIDR ranges of your own proxies in `trusted_proxies`. The chain is
 walked from the right, and the first address outside the trusted set is the
-client. Set `disable_ip_tracking=True` if you would rather not store IPs at
+client. Without `trusted_proxies`, a header with several addresses is ignored
+and the address of the connection is used, so every client behind the proxy
+shares one rate limit. Set `disable_ip_tracking=True` if you would rather not store IPs at
 all.
 
 ### Forwarded host and protocol {#forwarded-host-and-protocol}

@@ -55,8 +55,9 @@ auth = BetterAuth(
 
 ## Notes
 
-- Storage parity with TS: codes stored as `"<code>:<attempts>"` under the raw
-  phone number; reset OTPs under `"<phoneNumber>-request-password-reset"`.
+- Storage parity with TS: codes stored as `"<code>:<attempts>"` under
+  `"phone-number-otp-<phoneNumber>"`; reset codes under
+  `"phone-number-reset-<phoneNumber>"`.
 - Codes are consumed atomically: one code never satisfies two verifications.
 - `await plugin.consume_phone_number_otp(phone_number, code)` checks and burns
   a sign-in or verification code on the server, without a session, a user

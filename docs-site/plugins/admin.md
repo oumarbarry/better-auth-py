@@ -31,7 +31,7 @@ auth = BetterAuth(
 | `impersonation_session_duration` | `int` | `3600` | Lifetime (seconds) of impersonation sessions. |
 | `roles` | `dict[str, Role] \| None` | `None` | Custom role set built from an access-control statement set. |
 | `admin_user_ids` | `list[str] \| None` | `None` | Explicit user ids granted admin access regardless of role. |
-| `ac` | `AccessControl \| None` | `None` | Access-control instance backing custom `roles`. |
+| `ac` | `AccessControl \| None` | `None` | Access-control instance backing custom `roles`. Changing a phone number through `/admin/update-user` needs the `set-phone` action on `user`. |
 | `banned_user_message` | `str \| callable \| None` | `None` (a default message) | Message returned with the 403 `BANNED_USER` when a banned user tries to sign in. A callable receives the banned user dict and returns the message; it may be sync or async. |
 | `allow_impersonating_admins` | `bool` | `False` | Allow impersonating users who are themselves admins. |
 
