@@ -22,7 +22,7 @@ def _polar_mapper(profile: dict[str, Any]) -> OAuthUserInfo:
         name=profile.get("public_name") or profile.get("username") or "",
         image=profile.get("avatar_url"),
         # Polar may send email_verified, but it's not guaranteed — default False.
-        email_verified=bool(profile.get("email_verified", False)),
+        email_verified=profile.get("email_verified", False),
         raw=profile,
     )
 

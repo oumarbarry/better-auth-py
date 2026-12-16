@@ -33,6 +33,6 @@ class Slack(ProviderConfig):
             email=profile.get("email"),
             name=profile.get("name") or "",
             image=profile.get("picture") or profile.get("https://slack.com/user_image_512"),
-            email_verified=bool(profile.get("email_verified", False)),
+            email_verified=profile.get("email_verified", False),
             raw=profile,
         )

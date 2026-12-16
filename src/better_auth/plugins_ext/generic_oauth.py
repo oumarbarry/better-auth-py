@@ -186,7 +186,7 @@ async def _fetch_user_info(
                 "image": decoded.get("picture"),
                 **decoded,
             }
-    if not user_info_url:
+    if not user_info_url or not tokens.access_token:
         return None
     try:
         response = await oauth_fetch(
@@ -419,6 +419,7 @@ class _GenericProvider(ProviderConfig):
         an unusable subject yields an empty id. The callback answers both with
         ``unable_to_get_user_info``."""
         c = self.config
+        claims: dict[str, Any] | None = None
         if tokens.id_token and self._jwks_uri:
             claims = await verify_id_token(
                 http,
@@ -436,6 +437,14 @@ class _GenericProvider(ProviderConfig):
                     c.provider_id,
                 )
                 raise OAuthFetchError("id_token verification failed")
+        return await self._resolve_user_info(tokens, http, claims)
+
+    async def _resolve_user_info(
+        self, tokens: OAuthTokens, http: httpx.AsyncClient, claims: dict[str, Any] | None
+    ) -> OAuthUserInfo:
+        """The profile and account key. ``claims`` are those of a verified id token: they
+        name the subject, the profile only describes it (TS v1.7.30 index.ts:330-384)."""
+        c = self.config
         getter: Any = c.get_user_info
         if isinstance(getter, _PresetUserInfo):
             raw = await getter.fetch(tokens, http)
@@ -445,6 +454,10 @@ class _GenericProvider(ProviderConfig):
             raw = await _fetch_user_info(tokens, self.userinfo_endpoint or None, http)
         if not raw:
             raise OAuthFetchError("no user info")
+        # A custom profile may use another identifier and omit ``sub``.
+        checked = claims is not None and (getter is None or raw.get("sub") is not None)
+        if checked and str(raw.get("sub")) != str((claims or {}).get("sub")):
+            raise OAuthFetchError("the profile does not belong to the id token's subject")
         mapper: Any = c.map_profile_to_user
         mapped = await _maybe_await(mapper(raw)) if mapper else None
         user = {
@@ -458,8 +471,10 @@ class _GenericProvider(ProviderConfig):
             resolver: Any = c.account_subject
             if resolver is not None:
                 subject = await _maybe_await(resolver({"tokens": tokens, "profile": raw}))
+            elif self._is_oidc:
+                subject = (claims or raw).get("sub")
             else:
-                subject = raw.get("sub") if self._is_oidc else raw.get("id")
+                subject = raw.get("id")
         except Exception:
             logger.exception('Provider "%s": accountSubject failed', c.provider_id)
             subject = None
@@ -468,7 +483,7 @@ class _GenericProvider(ProviderConfig):
             email=user.get("email"),
             name=user.get("name") or "",
             image=user.get("image"),
-            email_verified=bool(user.get("emailVerified")),
+            email_verified=user.get("emailVerified") or False,
             raw=raw,
             extra={k: v for k, v in user.items() if k not in CORE_USER_KEYS},
         )
@@ -502,9 +517,13 @@ class _GenericProvider(ProviderConfig):
     async def id_token_user_info(
         self, tokens: OAuthTokens, http: httpx.AsyncClient
     ) -> OAuthUserInfo:
-        """The id-token sign-in profile goes through ``getUserInfo`` as in TS sign-in.ts:296-310
-        (``get_user_info`` / claims, ``map_profile_to_user``, ``account_subject``)."""
-        return await self.fetch_user(tokens, http)
+        """TS v1.7.30 ``getUserInfoFromIdToken``: the route verified the token, and only the
+        token counts. The access token sent beside it is the client's word, so it may not
+        bring in someone else's profile."""
+        claims = _decode_id_token(tokens.id_token) if tokens.id_token else None
+        if not claims:
+            raise OAuthFetchError("malformed id_token")
+        return await self._resolve_user_info(OAuthTokens(id_token=tokens.id_token), http, claims)
 
     # --- RP-initiated logout (430c89549) ---------------------------------------------------
 

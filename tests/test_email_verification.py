@@ -100,18 +100,33 @@ async def test_auto_sign_in_after_verification():
         assert session["user"]["emailVerified"] is True
 
 
-async def test_send_verification_email_endpoint():
+async def test_send_verification_email_says_nothing_about_the_address():
     auth, sent = verification_auth()
+    url = "/api/auth/send-verification-email"
     async with make_client(auth) as client:
         await sign_up(client)
-        response = await client.post(
-            "/api/auth/send-verification-email", json={"email": SIGNUP["email"]}
-        )
-        assert response.json() == {"status": True}
-        assert len(sent) == 2
 
-        missing = await client.post(
-            "/api/auth/send-verification-email", json={"email": "ghost@example.com"}
-        )
-        assert missing.status_code == 400
-        assert missing.json()["code"] == "USER_NOT_FOUND"
+        async def ask(email: str) -> int:
+            response = await client.post(url, json={"email": email})
+            assert (response.status_code, response.json()) == (200, {"status": True})
+            return len(sent)
+
+        assert await ask(SIGNUP["email"]) == 2
+        assert await ask("ghost@example.com") == 2
+        await client.get(f"/api/auth/verify-email?token={sent[0][2]}")
+        assert await ask(SIGNUP["email"]) == 2  # verified meanwhile
+
+
+async def test_send_verification_email_of_a_signed_in_user():
+    auth, sent = verification_auth(auto_sign_in_after_verification=True)
+    url = "/api/auth/send-verification-email"
+    async with make_client(auth) as client:
+        await sign_up(client)
+        await client.get(f"/api/auth/verify-email?token={sent[0][2]}")
+        for email, code in (
+            ("ghost@example.com", "EMAIL_MISMATCH"),
+            (SIGNUP["email"], "EMAIL_ALREADY_VERIFIED"),
+        ):
+            response = await client.post(url, json={"email": email})
+            assert (response.status_code, response.json()["code"]) == (400, code)
+        assert len(sent) == 1

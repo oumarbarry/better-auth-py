@@ -138,6 +138,10 @@ async def _password_valid(auth: BetterAuth, user_id: str, password: str) -> bool
     return verify_password(account["password"], password)
 
 
+#: the request's ``(required, trust cookie)``, see ``requires_second_factor``
+_STATE_ATTR = "_two_factor_state"
+
+
 class _Challenge:
     """The result of :meth:`TwoFactorPlugin._verify_two_factor` — a sign-in 2FA challenge
     (cookie present, no session) or an authenticated re-verification. Mirrors TS
@@ -387,8 +391,8 @@ class TwoFactorPlugin(Plugin):
         if not await _password_valid(self.auth, user_id, password):
             raise APIError(400, "INVALID_PASSWORD", "Invalid password")
 
-    async def _session(self, ctx: Ctx, *, disable_cache: bool = False) -> dict[str, Any]:
-        result, _cookies = await get_session(self.auth, ctx.request, disable_cache=disable_cache)
+    async def _session(self, ctx: Ctx) -> dict[str, Any]:
+        result, _cookies = await get_session(self.auth, ctx.request)
         if result is None or not result.get("session"):
             raise APIError(401, "UNAUTHORIZED", "Unauthorized")
         return result
@@ -509,7 +513,7 @@ class TwoFactorPlugin(Plugin):
 
     async def _verify_two_factor(self, ctx: Ctx) -> _Challenge:
         auth = self.auth
-        result, _cookies = await get_session(auth, ctx.request)
+        result = await ctx.get_authoritative_session()
         if result is not None and result.get("session"):
             user = result["user"]
             key = f"{user['id']}!{result['session']['id']}"
@@ -549,7 +553,8 @@ class TwoFactorPlugin(Plugin):
     # --- enable / disable -------------------------------------------------------------
 
     async def _route_enable(self, ctx: Ctx) -> AuthResponse:
-        result = await self._session(ctx)
+        # Enabling replaces the session, so a cached cookie must not outlive a revocation.
+        result = await ctx.require_authoritative_session()
         user = result["user"]
         body = ctx.body()
         await self._require_password(user["id"], body.get("password"), self.allow_passwordless)
@@ -610,7 +615,7 @@ class TwoFactorPlugin(Plugin):
     async def _route_disable(self, ctx: Ctx) -> AuthResponse:
         # Sensitive: a DB-backed (cache-bypassing) session so a replayed cookie-cache
         # payload cannot authorize it.
-        result = await self._session(ctx, disable_cache=True)
+        result = await ctx.require_authoritative_session()
         user = result["user"]
         body = ctx.body()
         await self._require_password(user["id"], body.get("password"), self.allow_passwordless)
@@ -939,20 +944,61 @@ class TwoFactorPlugin(Plugin):
     def _scrub_session_cookies(self, response: AuthResponse) -> None:
         """Drop the credential sign-in's session_token/session_data Set-Cookie headers and
         replace them with explicit clears, so no valid signed session cookie leaks on a
-        2FA-required sign-in."""
+        2FA-required sign-in. The same token may already sit in what the bearer,
+        one-time-token and multi-session plugins add."""
         auth = self.auth
         session_name = cookie_name(auth, "session_token")
         data_name = cookie_name(auth, "session_data")
         kept: list[tuple[str, str]] = []
         for header, value in response.headers:
+            if header.lower() in ("set-auth-token", "set-ott"):
+                continue
             if header.lower() == "set-cookie":
                 name = value.split("=", 1)[0]
-                if name in (session_name, data_name) or name.startswith(data_name + "."):
+                if name in (session_name, data_name) or name.startswith(
+                    (data_name + ".", session_name + "_multi-")
+                ):
                     continue
             kept.append((header, value))
         response.headers = kept
         response.set_cookie(clear_cookie(auth, "session_token"))
         response.set_cookie(clear_cookie(auth, "session_data"))
+
+    async def requires_second_factor(self, ctx: Ctx) -> bool:
+        """Whether the sign-in this request just completed still needs its second factor
+        (TS v1.7.30 ``shouldRequireTwoFactor``). Plugins that act on a new session ask
+        before this plugin's own hook has run; the answer is kept for the request, since
+        that hook then replaces the trusted device's record."""
+        state = getattr(ctx, _STATE_ATTR, None)
+        if state is None:
+            state = await self._second_factor_state(ctx)
+            setattr(ctx, _STATE_ATTR, state)
+        return state[0]
+
+    async def _second_factor_state(self, ctx: Ctx) -> tuple[bool, str | None]:
+        """``(required, trust cookie)``. A valid HMAC plus a live server record is a trusted
+        device."""
+        auth = self.auth
+        user = (ctx.new_session or {}).get("user") or {}
+        if not self._sign_in_matcher(ctx) or not user.get("twoFactorEnabled"):
+            return False, None
+        raw = ctx.request.cookies().get(cookie_name(auth, TRUST_DEVICE_COOKIE_NAME))
+        trust_cookie = unsign_value(auth.secret, raw) if raw else None
+        token, _sep, trust_id = (trust_cookie or "").partition("!")
+        if not token or not trust_id:
+            return True, trust_cookie
+        expected = sign_hmac_b64url(auth.secret, f"{user['id']}!{trust_id}")
+        if not hmac.compare_digest(token.encode(), expected.encode()):
+            return True, trust_cookie
+        record = await auth.internal.find_verification_value(trust_id)
+        expires = _as_datetime(record["expiresAt"]) if record else None
+        trusted = (
+            record is not None
+            and record["value"] == user["id"]
+            and expires is not None
+            and expires > utcnow()
+        )
+        return not trusted, trust_cookie
 
     async def _after_sign_in(self, ctx: Ctx) -> AuthResponse | None:
         data = ctx.new_session
@@ -962,27 +1008,14 @@ class TwoFactorPlugin(Plugin):
         if not user.get("twoFactorEnabled"):
             return None
         auth = self.auth
-
-        # Trust-device check: a valid HMAC + live server record rotates the cookie and lets
-        # sign-in proceed; anything else clears the cookie and falls through to a challenge.
-        raw = ctx.request.cookies().get(cookie_name(auth, TRUST_DEVICE_COOKIE_NAME))
-        trust_cookie = unsign_value(auth.secret, raw) if raw else None
+        required = await self.requires_second_factor(ctx)
+        trust_cookie = getattr(ctx, _STATE_ATTR)[1]
+        if not required:  # trusted device: rotate its record and let the sign-in proceed
+            trust_id = trust_cookie.partition("!")[2]
+            await auth.internal.delete_verification_by_identifier(trust_id)
+            ctx.response.set_cookie(await self._make_trust_cookie(user["id"]))
+            return None
         if trust_cookie:
-            token, _sep, trust_id = trust_cookie.partition("!")
-            if token and trust_id:
-                expected = sign_hmac_b64url(auth.secret, f"{user['id']}!{trust_id}")
-                if hmac.compare_digest(token, expected):
-                    record = await auth.internal.find_verification_value(trust_id)
-                    expires = _as_datetime(record["expiresAt"]) if record else None
-                    if (
-                        record
-                        and record["value"] == user["id"]
-                        and expires is not None
-                        and expires > utcnow()
-                    ):
-                        await auth.internal.delete_verification_by_identifier(trust_id)
-                        ctx.response.set_cookie(await self._make_trust_cookie(user["id"]))
-                        return None  # trusted device: let sign-in proceed
             ctx.response.set_cookie(clear_cookie(auth, TRUST_DEVICE_COOKIE_NAME))
 
         # Delete the just-created session and reset newSession so downstream hooks don't see

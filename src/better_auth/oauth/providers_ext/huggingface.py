@@ -29,6 +29,6 @@ class Huggingface(ProviderConfig):
             email=profile.get("email"),
             name=profile.get("name") or profile.get("preferred_username") or "",
             image=profile.get("picture"),
-            email_verified=bool(profile.get("email_verified", False)),
+            email_verified=profile.get("email_verified", False),
             raw=profile,
         )

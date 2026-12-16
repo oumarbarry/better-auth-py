@@ -22,6 +22,7 @@ import httpx
 
 from ..adapters.base import Where
 from ..crypto import (
+    derive_purpose_key,
     generate_id,
     generate_random_string,
     is_likely_encrypted,
@@ -1125,6 +1126,29 @@ async def _callback_link(
     return AuthResponse(redirect_to=_absolute_url(ctx, data.get("callbackURL") or "/"))
 
 
+LINK_SESSION_PURPOSE = "oauth-link-session-token"
+
+
+async def _is_link_session_live(ctx: Ctx, link: dict[str, str]) -> bool:
+    """Whether the session that started a link is still live when the provider returns (TS
+    v1.7.30 link-account.ts ``isLinkSessionLive``). A link started before the token was
+    recorded, or from a session with no stored row, carries none and is not checked."""
+    encrypted = link.get("encryptedSessionToken")
+    if not encrypted:
+        return True
+    key = derive_purpose_key(ctx.auth.secret, LINK_SESSION_PURPOSE)
+    try:
+        token = symmetric_decrypt(key, encrypted)
+    except Exception:
+        return False
+    source = await ctx.internal.find_session(token)
+    return (
+        source is not None
+        and source["session"]["userId"] == link["userId"]
+        and source["session"]["expiresAt"] > utcnow()
+    )
+
+
 async def link_oauth_account(
     ctx: Ctx,
     provider: ProviderConfig,
@@ -1136,6 +1160,8 @@ async def link_oauth_account(
     ``linkOAuthAccount``, the explicit link-social rules). Returns None once linked,
     else the callback error code. A ``validateUserInfo`` refusal raises its ``403``
     :class:`APIError` (link-account.ts:71-90)."""
+    if not await _is_link_session_live(ctx, link):
+        return "unable_to_link_account"
     await assert_valid_user_info(
         ctx,
         {**_profile_fields(info, info.email or ""), "id": link["userId"]},
@@ -1181,7 +1207,7 @@ async def link_oauth_account(
 
 
 async def link_social(ctx: Ctx) -> AuthResponse:
-    result = await ctx.require_session()
+    result = await ctx.require_authoritative_session()
     session_user = result["user"]
     body = ctx.body()
     provider = await get_provider(ctx, body.get("provider"))
@@ -1199,13 +1225,18 @@ async def link_social(ctx: Ctx) -> AuthResponse:
         ctx.auth.ensure_trusted_url(error_url)
     additional_params = _additional_params(body)
 
+    link = {"userId": session_user["id"], "email": session_user["email"]}
+    if not ctx._session_outside_store:
+        link["encryptedSessionToken"] = symmetric_encrypt(
+            derive_purpose_key(ctx.auth.secret, LINK_SESSION_PURPOSE), result["session"]["token"]
+        )
     nonce = _mint_id_token_nonce(provider)
     state, code_verifier = await _create_state(
         ctx,
         callback_url=callback_url,
         error_url=error_url,
         new_user_url=body.get("newUserCallbackURL"),
-        link={"userId": session_user["id"], "email": session_user["email"]},
+        link=link,
         additional_data=body.get("additionalData"),
         id_token_nonce=nonce,
         request_sign_up=body.get("requestSignUp"),

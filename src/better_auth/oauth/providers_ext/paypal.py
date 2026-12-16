@@ -160,7 +160,7 @@ class Paypal(ProviderConfig):
             email=info.get("email"),
             name=info.get("name") or "",
             image=info.get("picture"),
-            email_verified=bool(info.get("email_verified", False)),
+            email_verified=info.get("email_verified", False),
             raw=info,
         )
 
@@ -171,7 +171,7 @@ class Paypal(ProviderConfig):
             email=claims.get("email"),
             name=claims.get("name") or "",
             image=claims.get("picture"),
-            email_verified=bool(claims.get("email_verified", False)),
+            email_verified=claims.get("email_verified", False),
             raw=claims,
         )
 

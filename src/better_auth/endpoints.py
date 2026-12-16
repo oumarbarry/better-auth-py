@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import logging
 import re
@@ -533,8 +534,12 @@ async def change_password(ctx: Ctx) -> AuthResponse:
 
 
 async def set_password(ctx: Ctx) -> AuthResponse:
-    """Let an OAuth-only user add a credential password."""
-    result = await ctx.require_authoritative_session()
+    """Let an OAuth-only user add a credential password.
+
+    TS keeps ``setPassword`` server-only. This port has always served it, and its client
+    calls it, so the route stays but asks for a fresh session: a stolen older one must not
+    be able to add a password of its own."""
+    result = await _require_fresh_session(ctx)
     body = ctx.body()
     require_fields(body, "newPassword")
     validate_password(ctx, body["newPassword"])
@@ -687,18 +692,34 @@ async def reset_password(ctx: Ctx) -> AuthResponse:
 # --- email verification ---------------------------------------------------------------
 
 
+_RESEND_MINIMUM_SECONDS = 0.5
+
+
 async def send_verification_email_handler(ctx: Ctx) -> AuthResponse:
     if ctx.auth.email_verification.send_verification_email is None:
         raise APIError(400, "VERIFICATION_EMAIL_NOT_ENABLED", "Verification email isn't enabled")
     body = ctx.body()
     require_fields(body, "email")
     email = validate_email(body["email"])
-    user = await ctx.internal.find_user_by_email(email)
-    if user is None:
-        raise APIError(400, "USER_NOT_FOUND", "User not found")
     callback_url = body.get("callbackURL") or "/"
     ctx.auth.ensure_trusted_url(callback_url)
-    await _send_verification_email(ctx, user, callback_url)
+    session = await ctx.get_session()
+    if session is not None:
+        if session["user"]["email"].lower() != email:
+            raise APIError(400, "EMAIL_MISMATCH", "Email mismatch")
+        if session["user"].get("emailVerified"):
+            raise APIError(400, "EMAIL_ALREADY_VERIFIED", "Email is already verified")
+        await _send_verification_email(ctx, session["user"], callback_url)
+        return AuthResponse(body={"status": True})
+    # Anyone can ask without a session: same answer and a common minimum time whether the
+    # address is unknown, verified or waiting (email-verification.ts:186-224).
+    floor = asyncio.create_task(asyncio.sleep(_RESEND_MINIMUM_SECONDS))
+    try:
+        user = await ctx.internal.find_user_by_email(email)
+        if user is not None and not user.get("emailVerified"):
+            await _send_verification_email(ctx, user, callback_url)
+    finally:
+        await floor
     return AuthResponse(body={"status": True})
 
 

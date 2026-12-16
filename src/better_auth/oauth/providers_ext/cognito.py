@@ -34,7 +34,7 @@ def _map(p: dict[str, Any]) -> OAuthUserInfo:
         name=name,
         email=p.get("email"),
         image=p.get("picture"),
-        email_verified=bool(p.get("email_verified", False)),
+        email_verified=p.get("email_verified", False),
         raw={**p, "name": name},
     )
 

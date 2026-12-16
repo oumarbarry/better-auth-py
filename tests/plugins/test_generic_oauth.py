@@ -783,3 +783,22 @@ async def test_missing_required_additional_field_redirects_with_its_code():
     _s, cb, _ = await run_flow(auth)
     assert "error=MISSING_FIELD" in cb.headers["location"]
     assert "tier+is+required" in cb.headers["location"]
+
+
+async def test_access_token_beside_an_id_token_brings_in_no_profile():
+    """The token names the user; the access token next to it may belong to someone else."""
+    seen: list[str] = []
+
+    def get_user_info(tokens: OAuthTokens) -> dict[str, Any]:
+        seen.append(tokens.access_token or "")
+        return {"sub": "victim", "email": "victim@test.com", "emailVerified": True}
+
+    http, _ = jwks_http(lambda s: "")
+    auth = plugin_auth(cfg(discovery_url=DISCOVERY, get_user_info=get_user_info), http_client=http)
+    async with make_client(auth) as client:
+        id_token = {"token": signed_id_token(), "accessToken": "victims-token"}
+        r = await client.post(
+            "/api/auth/sign-in/social", json={"provider": "acme", "idToken": id_token}
+        )
+        assert r.status_code == 401
+        assert seen == [""]

@@ -50,6 +50,6 @@ class Salesforce(ProviderConfig):
             email=profile.get("email"),
             name=profile.get("name") or "",
             image=photos.get("picture") or photos.get("thumbnail"),
-            email_verified=bool(profile.get("email_verified", False)),
+            email_verified=profile.get("email_verified", False),
             raw=profile,
         )

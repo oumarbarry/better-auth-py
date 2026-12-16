@@ -558,7 +558,7 @@ class DeviceAuthorizationPlugin(Plugin):
         if record["expiresAt"] < utcnow():
             raise _fail(400, "expired_token", ERROR_CODES["EXPIRED_USER_CODE"])
 
-        session = await ctx.get_session()
+        session = await ctx.get_authoritative_session()
         user_id = session["user"]["id"] if session else None
         if user_id and not record.get("userId") and record["status"] == "pending":
             # Guarded claim (status=pending AND userId IS NULL): a claim that already landed
@@ -597,7 +597,7 @@ class DeviceAuthorizationPlugin(Plugin):
         return await self._resolve(ctx, "denied", "deny")
 
     async def _resolve(self, ctx: Ctx, new_status: str, verb: str) -> AuthResponse:
-        session = await ctx.get_session()
+        session = await ctx.get_authoritative_session()
         if session is None:
             raise _fail(401, "unauthorized", ERROR_CODES["AUTHENTICATION_REQUIRED"])
 

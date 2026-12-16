@@ -58,6 +58,6 @@ class Dropbox(ProviderConfig):
             email=profile.get("email"),
             name=name.get("display_name") or "",
             image=profile.get("profile_photo_url"),
-            email_verified=bool(profile.get("email_verified", False)),
+            email_verified=profile.get("email_verified", False),
             raw=profile,
         )

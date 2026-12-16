@@ -50,3 +50,8 @@ class OAuthUserInfo:
     #: ``map_profile_to_user`` result, SSO ``mapping.extraFields``): TS's
     #: ``providerProfile`` rest, written to configured user fields (link-account.ts:461-588)
     extra: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        # TS ``parseStringBoolean``: some providers send the claim as a string, and
+        # ``"false"`` is truthy. Only a real yes verifies an address.
+        self.email_verified = self.email_verified in (True, "true")

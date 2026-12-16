@@ -183,7 +183,7 @@ class MicrosoftEntraId(ProviderConfig):
     def _email_verified(user: dict[str, Any]) -> bool:
         verified = user.get("email_verified")
         if verified is not None:
-            return bool(verified)
+            return verified in (True, "true")
         email = user.get("email")
         return bool(
             email

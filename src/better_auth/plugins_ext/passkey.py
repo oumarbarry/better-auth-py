@@ -40,11 +40,14 @@ enum, ``aaguid`` UUID string). ``generate_*_options`` take a fixed ``challenge``
 from __future__ import annotations
 
 import base64
+import hashlib
 import inspect
 import json
 import logging
+import re
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
+from enum import Enum
 from typing import Any, ClassVar
 from urllib.parse import urlsplit
 
@@ -76,6 +79,8 @@ from webauthn.helpers.structs import (
 
 from ..adapters.base import Where
 from ..crypto import generate_random_string, sign_value, unsign_value
+from ..origin import _get_origin as get_origin
+from ..origin import resolve_trusted_origins
 from ..plugins import Plugin
 from ..schema import Field, Reference, Schema
 from ..session import build_cookie, cookie_name, create_session
@@ -91,9 +96,18 @@ _SUPPORTED_ALGS = [
     COSEAlgorithmIdentifier.RSASSA_PKCS1_v1_5_SHA_256,  # -257
 ]
 _DEVICE_TYPE_MAP = {"single_device": "singleDevice", "multi_device": "multiDevice"}
+_SELECTION_ENUMS: dict[str, type[Enum]] = {
+    "resident_key": ResidentKeyRequirement,
+    "user_verification": UserVerificationRequirement,
+    "authenticator_attachment": AuthenticatorAttachment,
+}
 _VALID_TRANSPORTS = {t.value for t in AuthenticatorTransport}
 
 PASSKEY_ERROR_CODES: dict[str, str] = {
+    "ORIGIN_NOT_CONFIGURED": (
+        "Passkey origin is not configured. Set the `origin` option of the passkey plugin or "
+        "configure `base_url`."
+    ),
     "CHALLENGE_NOT_FOUND": "Challenge not found",
     "YOU_ARE_NOT_ALLOWED_TO_REGISTER_THIS_PASSKEY": "You are not allowed to register this passkey",
     "FAILED_TO_VERIFY_REGISTRATION": "Failed to verify registration",
@@ -150,6 +164,15 @@ def _transports_to_enums(transports: str | None) -> list[AuthenticatorTransport]
         return None
     tokens = [t for t in transports.split(",") if t in _VALID_TRANSPORTS]
     return [AuthenticatorTransport(t) for t in tokens] or None
+
+
+def _reported_origin(resp: Any) -> str | None:
+    """The origin the browser wrote in ``clientDataJSON``."""
+    try:
+        origin = json.loads(base64url_to_bytes(resp["response"]["clientDataJSON"]))["origin"]
+    except Exception:
+        return None
+    return origin if isinstance(origin, str) else None
 
 
 class PasskeyPlugin(Plugin):
@@ -214,9 +237,66 @@ class PasskeyPlugin(Plugin):
     def _rp_id(self, ctx: Ctx) -> str:
         return self.rp_id or (urlsplit(ctx.auth.base_url).hostname or "localhost")
 
-    def _expected_origin(self, ctx: Ctx) -> str | list[str]:
-        # opts.origin || header("origin") || "" (routes.ts:567/:764)
-        return self.origin or ctx.request.headers.get("origin") or ""
+    async def _expected_origins(self, ctx: Ctx, resp: Any) -> list[str]:
+        """The origins a ceremony may come from (TS v1.7.30 ``getExpectedOrigins``). Server
+        configuration decides them: the request's Origin header would let any site vouch
+        for itself. Without ``origin``, that is the base URL, plus the origin the credential
+        reports when ``trusted_origins`` lists it exactly. When a wildcard allowed host
+        covers the rp id, the request picks the base URL, so only the latter counts."""
+        if self.origin:
+            configured = [self.origin] if isinstance(self.origin, str) else self.origin
+            return [origin for origin in configured if origin]
+        origins = [] if self._wildcard_host_covers_rp_id(ctx) else [get_origin(ctx.auth.base_url)]
+        reported = _reported_origin(resp)
+        if reported and reported in await resolve_trusted_origins(ctx.auth, ctx.request):
+            origins.append(reported)
+        elif not origins:
+            # an origin that is not trusted fails the verification, not the configuration
+            return [""]
+        found = [origin for origin in origins if origin]
+        if not found:
+            logger.error(PASSKEY_ERROR_CODES["ORIGIN_NOT_CONFIGURED"])
+            raise APIError(
+                500, "ORIGIN_NOT_CONFIGURED", PASSKEY_ERROR_CODES["ORIGIN_NOT_CONFIGURED"]
+            )
+        return found
+
+    def _wildcard_host_covers_rp_id(self, ctx: Ctx) -> bool:
+        """TS v1.7.30 ``wildcardHostCoversRpID``: every sibling host under the rp id can
+        produce assertions for it."""
+        config = ctx.auth._dynamic_base_url
+        if not self.rp_id or config is None:
+            return False
+        for pattern in config.allowed_hosts:
+            hostname = re.split(r"[:/]", re.sub(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", "", pattern))[0]
+            wildcard = max(hostname.rfind("*"), hostname.rfind("?"))
+            if wildcard == -1:
+                continue
+            suffix = hostname[wildcard + 1 :].removeprefix(".")
+            if (
+                not suffix
+                or suffix == self.rp_id
+                or suffix.endswith(f".{self.rp_id}")
+                or self.rp_id.endswith(f".{suffix}")
+            ):
+                return True
+        return False
+
+    def _user_verification(self) -> str:
+        value = self.authenticator_selection.get("user_verification") or "preferred"
+        return UserVerificationRequirement(value).value
+
+    def _registration_source(
+        self, ctx: Ctx, session: dict[str, Any] | None
+    ) -> dict[str, str] | None:
+        """How a registration that needs no session started: from a session, bound by its
+        digest (challenge rows are readable by hooks), or through ``resolve_user``."""
+        if self.require_session:
+            return None
+        if session is None:
+            return {"type": "resolver"}
+        digest = hashlib.sha256(session["session"]["token"].encode()).digest()
+        return {"type": "session", "tokenHash": bytes_to_base64url(digest)}
 
     def _challenge_cookie_name(self, ctx: Ctx) -> str:
         return cookie_name(ctx.auth, self.challenge_cookie)
@@ -268,14 +348,17 @@ class PasskeyPlugin(Plugin):
         ponytail: reuses SESSION_REQUIRED for both missing and stale (no freshness error code in
         the passkey table); swap in a dedicated code if a freshness test is ever added.
         """
-        result = await ctx.get_session()
+        result = await ctx.get_authoritative_session()
         if result is None:
             raise APIError(401, "SESSION_REQUIRED", PASSKEY_ERROR_CODES["SESSION_REQUIRED"])
+        fresh_age = ctx.auth.session_options.fresh_age
+        if fresh_age == 0:  # 0 turns the freshness check off, as everywhere else
+            return result
         created = result["session"]["createdAt"]
         if isinstance(created, str):
             created = datetime.fromisoformat(created.replace("Z", "+00:00"))
         age = (datetime.now(timezone.utc) - created).total_seconds()
-        if age > ctx.auth.session_options.fresh_age:
+        if age > fresh_age:
             raise APIError(401, "SESSION_REQUIRED", PASSKEY_ERROR_CODES["SESSION_REQUIRED"])
         return result
 
@@ -288,7 +371,7 @@ class PasskeyPlugin(Plugin):
             user = session["user"]
             name = user.get("email") or user["id"]
             return {"id": user["id"], "name": name, "displayName": name}, session
-        session = await ctx.get_session()
+        session = await ctx.get_authoritative_session()
         if session and session["user"].get("id"):
             user = session["user"]
             name = user.get("email") or user["id"]
@@ -319,7 +402,7 @@ class PasskeyPlugin(Plugin):
     # --- endpoints ----------------------------------------------------------------------
 
     async def _generate_register_options(self, ctx: Ctx) -> AuthResponse:
-        user, _session = await self._resolve_registration_user(ctx)
+        user, session = await self._resolve_registration_user(ctx)
         user_passkeys = await ctx.adapter.find_many("passkey", [Where("userId", user["id"])])
         extensions = await self._resolve_extensions(self.reg_extensions, ctx)
 
@@ -330,7 +413,14 @@ class PasskeyPlugin(Plugin):
         }
         attachment = ctx.request.query.get("authenticatorAttachment")
         if attachment:
-            selection["authenticator_attachment"] = AuthenticatorAttachment(attachment)
+            selection["authenticator_attachment"] = attachment
+        # plain strings work as in TS ("required"), besides py_webauthn's enums
+        for key, enum in _SELECTION_ENUMS.items():
+            if selection.get(key) is not None:
+                try:
+                    selection[key] = enum(selection[key])
+                except ValueError:
+                    raise APIError(400, "INVALID_QUERY", f"Invalid {key}") from None
         query_name = ctx.request.query.get("name")
 
         options = generate_registration_options(
@@ -353,6 +443,7 @@ class PasskeyPlugin(Plugin):
             response,
             {
                 "type": "registration",
+                "registrationSource": self._registration_source(ctx, session),
                 "expectedChallenge": bytes_to_base64url(options.challenge),
                 "userData": {
                     "id": user["id"],
@@ -375,7 +466,7 @@ class PasskeyPlugin(Plugin):
 
         options = generate_authentication_options(
             rp_id=self._rp_id(ctx),
-            user_verification=UserVerificationRequirement.PREFERRED,
+            user_verification=UserVerificationRequirement(self._user_verification()),
             allow_credentials=self._exclude_or_allow(user_passkeys) or None,
         )
         wire = options_to_json_dict(options)
@@ -397,15 +488,11 @@ class PasskeyPlugin(Plugin):
         return response
 
     async def _verify_registration(self, ctx: Ctx) -> AuthResponse:
-        origin = self._expected_origin(ctx)
-        if not origin:
-            raise APIError(
-                400,
-                "FAILED_TO_VERIFY_REGISTRATION",
-                PASSKEY_ERROR_CODES["FAILED_TO_VERIFY_REGISTRATION"],
-            )
         body = ctx.body()
-        resp = body["response"]
+        resp = body.get("response")
+        if not isinstance(resp, dict):
+            raise APIError(400, "INVALID_BODY", "'response' must be an object")
+        origin = await self._expected_origins(ctx, resp)
         name_body = (body.get("name") or "").strip() or None
 
         value = await self._consume_challenge(ctx, "registration")
@@ -414,8 +501,18 @@ class PasskeyPlugin(Plugin):
         context = value.get("context")
 
         session = (
-            await self._fresh_session(ctx) if self.require_session else await ctx.get_session()
+            await self._fresh_session(ctx)
+            if self.require_session
+            else await ctx.get_authoritative_session()
         )
+        # A registration started from a session ends in that same session.
+        source = value.get("registrationSource") or {}
+        if (
+            not self.require_session
+            and source.get("type") != "resolver"
+            and (session is None or source != self._registration_source(ctx, session))
+        ):
+            raise APIError(401, "SESSION_REQUIRED", PASSKEY_ERROR_CODES["SESSION_REQUIRED"])
         session_uid = session["user"]["id"] if session else None
         if session_uid and user_data["id"] != session_uid:
             raise APIError(
@@ -430,7 +527,7 @@ class PasskeyPlugin(Plugin):
                 expected_challenge=base64url_to_bytes(expected_challenge),
                 expected_origin=origin,
                 expected_rp_id=self._rp_id(ctx),
-                require_user_verification=False,
+                require_user_verification=self._user_verification() == "required",
             )
             resolved_user = {
                 "id": user_data["id"],
@@ -531,11 +628,10 @@ class PasskeyPlugin(Plugin):
             ) from None
 
     async def _verify_authentication(self, ctx: Ctx) -> AuthResponse:
-        origin = self._expected_origin(ctx)
-        if not origin:
-            # TS: new APIError("BAD_REQUEST", {message:"origin missing"}) — not a passkey code.
-            raise APIError(400, "BAD_REQUEST", "origin missing")
-        resp = ctx.body()["response"]
+        resp = ctx.body().get("response")
+        if not isinstance(resp, dict) or not isinstance(resp.get("id"), str):
+            raise APIError(400, "INVALID_BODY", "'response' must be an object with an id")
+        origin = await self._expected_origins(ctx, resp)
 
         value = await self._consume_challenge(ctx, "authentication")
         expected_challenge = value["expectedChallenge"]
@@ -552,7 +648,7 @@ class PasskeyPlugin(Plugin):
                 expected_rp_id=self._rp_id(ctx),
                 credential_public_key=base64.b64decode(passkey["publicKey"]),
                 credential_current_sign_count=passkey["counter"],
-                require_user_verification=False,
+                require_user_verification=self._user_verification() == "required",
             )
             if self.auth_after_verification:
                 await _maybe_await(

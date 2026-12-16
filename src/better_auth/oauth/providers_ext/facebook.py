@@ -166,7 +166,7 @@ class Facebook(ProviderConfig):
             email=profile.get("email"),
             name=profile.get("name") or "",
             image=picture.get("url"),
-            email_verified=bool(profile.get("email_verified", False)),
+            email_verified=profile.get("email_verified", False),
             raw=profile,
         )
 

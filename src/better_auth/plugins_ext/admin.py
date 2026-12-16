@@ -67,6 +67,9 @@ ADMIN_ERROR_CODES: dict[str, str] = {
     "YOU_CANNOT_IMPERSONATE_ADMINS": "You cannot impersonate admins",
     "INVALID_ROLE_TYPE": "Invalid role type",
     "YOU_ARE_NOT_ALLOWED_TO_SET_USERS_EMAIL": "You are not allowed to update users email",
+    "YOU_ARE_NOT_ALLOWED_TO_SET_USERS_PHONE_NUMBER": (
+        "You are not allowed to update users phone number"
+    ),
     "PASSWORD_CANNOT_BE_UPDATED_VIA_UPDATE_USER": (
         "Password cannot be updated through update-user. Use the set-user-password endpoint instead"
     ),
@@ -411,6 +414,12 @@ class AdminPlugin(Plugin):
                 if existing is not None and existing["id"] != user_id:
                     raise _err(400, "USER_ALREADY_EXISTS_USE_ANOTHER_EMAIL")
                 data["email"] = email
+
+        # A phone number is a sign-in method (TS v1.7.30 admin/routes.ts:678).
+        if "phoneNumber" in data or "phoneNumberVerified" in data:
+            self._require(
+                session, {"user": ["set-phone"]}, "YOU_ARE_NOT_ALLOWED_TO_SET_USERS_PHONE_NUMBER"
+            )
 
         if await ctx.adapter.find_one("user", [Where("id", user_id)]) is None:
             raise _not_found()

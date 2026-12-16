@@ -16,10 +16,12 @@ import json
 import struct
 from typing import Any
 
+import pytest
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
 
 from better_auth.adapters.base import Where
+from better_auth.config import DynamicBaseURL, SessionOptions
 from better_auth.plugins_ext.passkey import (
     PasskeyPlugin,
     _device_type,
@@ -629,3 +631,73 @@ async def test_delete_missing_passkey_not_found():
         )
         assert r.status_code == 401
         assert r.json()["code"] == "PASSKEY_NOT_FOUND"
+
+
+WILDCARD_HOSTS = DynamicBaseURL(allowed_hosts=["testserver", "*.testserver"], protocol="http")
+
+# --- expected origin and session binding (v1.7.30 passkey-origin.test.ts) -----------------
+
+
+@pytest.mark.parametrize(
+    ("reported", "options", "accepted"),
+    [
+        (ORIGIN, {}, True),
+        ("https://evil.testserver", {}, False),
+        ("https://app.example", {"trusted_origins": ["https://app.example"]}, True),
+        ("https://a.example", {"trusted_origins": ["https://*.example"]}, False),
+        (
+            "https://evil.testserver",
+            {"base_url": WILDCARD_HOSTS},
+            False,
+        ),
+        (ORIGIN, {"base_url": WILDCARD_HOSTS}, True),  # listed exactly
+    ],
+)
+async def test_origin_header_does_not_choose_the_expected_origin(
+    reported: str, options: dict[str, Any], accepted: bool
+):
+    auth = make_auth(plugins=[PasskeyPlugin(rp_id=RP_ID)], **options)
+    async with make_client(auth) as client:
+        await sign_up(client)
+        challenge = (await _gen_register(client)).json()["challenge"]
+        r = await client.post(
+            "/api/auth/passkey/verify-registration",
+            json={"response": SoftKey().register(challenge, origin=reported)},
+            headers={"origin": reported},
+        )
+        assert (r.status_code == 200) is accepted, r.text
+
+
+async def test_registration_ends_in_the_session_that_started_it():
+    auth = _auth(registration={"require_session": False})
+    async with make_client(auth) as client:
+        await sign_up(client)
+        challenge = (await _gen_register(client)).json()["challenge"]
+        await auth.adapter.delete_many("session", [])
+        r = await client.post(
+            "/api/auth/passkey/verify-registration",
+            json={"response": SoftKey().register(challenge)},
+        )
+        assert (r.status_code, r.json()["code"]) == (401, "SESSION_REQUIRED")
+
+
+async def test_zero_fresh_age_does_not_block_registration():
+    auth = make_auth(plugins=[PasskeyPlugin()], session=SessionOptions(fresh_age=0))
+    async with make_client(auth) as client:
+        await sign_up(client)
+        assert (await _gen_register(client)).status_code == 200
+
+
+async def test_required_user_verification_is_enforced():
+    auth = _auth(authenticator_selection={"user_verification": "required"})
+    async with make_client(auth) as client:
+        await sign_up(client)
+        key = SoftKey()
+        real = key._auth_data
+        key._auth_data = lambda flags, *a: real(flags & ~0x04, *a)  # ty: ignore[invalid-assignment]
+        challenge = (await _gen_register(client)).json()["challenge"]
+        r = await client.post(
+            "/api/auth/passkey/verify-registration",
+            json={"response": key.register(challenge)},
+        )
+        assert r.status_code == 400

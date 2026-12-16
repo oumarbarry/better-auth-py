@@ -26,6 +26,7 @@ from ..plugins import HookSet, Plugin, PluginHook
 from ..schema import Field, Schema
 from ..session import clear_cookie, cookie_name, create_session, get_session
 from ..types import APIError, AuthResponse, Ctx
+from .two_factor import TwoFactorPlugin
 
 #: TS ``ANONYMOUS_ERROR_CODES`` (error-codes.ts) — the dict KEY is the wire ``code``
 #: (TS ``defineErrorCodes`` turns each entry into ``{code: key, message: value}``,
@@ -226,6 +227,11 @@ class AnonymousPlugin(Plugin):
         new_session = ctx.new_session
         if new_session is None:
             return None
+        # A sign-in still waiting for its second factor proves nothing yet: keep the guest
+        # account and its data (TS v1.7.30 anonymous/index.ts:388-394).
+        for plugin in ctx.auth.plugins:
+            if isinstance(plugin, TwoFactorPlugin) and await plugin.requires_second_factor(ctx):
+                return None
 
         if self.on_link_account is not None:
             await _maybe_await(

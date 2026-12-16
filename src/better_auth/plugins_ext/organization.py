@@ -120,6 +120,9 @@ ERROR_CODES: dict[str, str] = {
     "EMAIL_VERIFICATION_REQUIRED_FOR_INVITATION": (
         "Email verification required to view or list invitations for the session email"
     ),
+    "YOU_ARE_NOT_ALLOWED_TO_LIST_INVITATIONS": (
+        "You are not allowed to list invitations for this organization"
+    ),
     "YOU_ARE_NOT_ALLOWED_TO_CANCEL_THIS_INVITATION": (
         "You are not allowed to cancel this invitation"
     ),
@@ -211,9 +214,20 @@ def _required_nonempty_str(body: dict[str, Any], key: str) -> str:
     return value
 
 
+def parse_role_list(roles: Any) -> list[str]:
+    """TS v1.7.30 ``parseRoleList`` (organization/roles.ts): the trimmed, non-empty role
+    names of a comma-separated string or a list. Every comparison and every write of a role
+    column goes through it, so ``"admin, owner"`` cannot pass one check as no owner and be
+    read by the next one as an owner."""
+    entries = roles if isinstance(roles, list) else [roles]
+    if not all(isinstance(entry, str) for entry in entries):
+        raise APIError(400, "INVALID_BODY", "role must be a string or a list of strings")
+    return [name for entry in entries for part in entry.split(",") if (name := part.strip())]
+
+
 def parse_roles(roles: str | list[str]) -> str:
-    """TS ``parseRoles``: an array of roles is joined with commas; a string passes through."""
-    return ",".join(roles) if isinstance(roles, list) else roles
+    """TS ``parseRoles``: the normalized value stored in a role column."""
+    return ",".join(parse_role_list(roles))
 
 
 # --- permission resolution (has-permission.ts + permission.ts) --------------------
@@ -249,7 +263,7 @@ def _has_permission_fn(
     """TS ``hasPermissionFn`` (permission.ts): creator short-circuit, else any role authorizes."""
     if not permissions:
         return False
-    roles = role.split(",")
+    roles = parse_role_list(role)
     creator_role = options.creator_role or "owner"
     if creator_role in roles and allow_creator_all_permissions:
         return True
@@ -785,17 +799,14 @@ class OrganizationPlugin(Plugin):
     def _expiry(self, seconds: int) -> Any:
         return utcnow() + timedelta(seconds=seconds)
 
-    def _require_verified_email_for_invitation(self) -> bool:
-        """TS ``shouldRequireVerifiedEmailForInvitationIdAction`` for accept/reject/get.
-
-        When the option is set, honour it. Otherwise the port lets the adapter mint the
-        invitation id (``generate_id`` / uuid4), so TS's built-in-opaque-id branch is always
-        taken → no verification required. Set the option to ``True`` to gate by-id actions
-        when ids may leak (e.g. a custom ``generate_id`` returning guessable ids).
-        """
+    def _require_verified_email_for_invitation(self, ctx: Ctx) -> bool:
+        """TS ``shouldRequireVerifiedEmailForInvitationIdAction`` for accept/reject/get: the
+        option when set, else whether the invitation id could be guessed. The adapter's own
+        random ids and uuids cannot; a serial, database or custom id might."""
         if self.require_email_verification_on_invitation is not None:
             return self.require_email_verification_on_invitation
-        return False
+        advanced = getattr(ctx.adapter, "advanced", None)
+        return advanced is not None and advanced.generate_id not in (True, "uuid")
 
     async def _find_invitation_by_id(self, ctx: Ctx, invitation_id: str) -> dict[str, Any] | None:
         inv = await ctx.adapter.find_one("invitation", [Where("id", invitation_id)])
@@ -1124,9 +1135,15 @@ class OrganizationPlugin(Plugin):
         )
         if full is None:
             raise _err(400, "ORGANIZATION_NOT_FOUND")
-        if await self._check_membership(ctx, session["user"]["id"], full["id"]) is None:
+        member = await self._check_membership(ctx, session["user"]["id"], full["id"])
+        if member is None:
             await self._set_active_org(ctx, session["session"]["token"], None)
             raise _err(403, "USER_IS_NOT_A_MEMBER_OF_THE_ORGANIZATION")
+        if full["invitations"]:  # crud-org.ts:812-827, v1.7.30
+            visible = await self._visible_invitations(
+                ctx, full["id"], member["role"], full["invitations"]
+            )
+            full["invitations"] = visible or []
         return AuthResponse(body=full)
 
     async def _set_active(self, ctx: Ctx) -> AuthResponse:
@@ -1209,9 +1226,9 @@ class OrganizationPlugin(Plugin):
         if member is None:
             raise _err(400, "MEMBER_NOT_FOUND")
         creator_role = self.creator_role or "owner"
-        if creator_role in member["role"].split(","):
+        if creator_role in parse_role_list(member["role"]):
             members = await ctx.adapter.find_many("member", [Where("organizationId", org_id)])
-            owners = [m for m in members if creator_role in m["role"].split(",")]
+            owners = [m for m in members if creator_role in parse_role_list(m["role"])]
             if len(owners) <= 1:
                 raise _err(400, "YOU_CANNOT_LEAVE_THE_ORGANIZATION_AS_THE_ONLY_OWNER")
         await self._delete_member(ctx, member["id"], org_id=org_id, user_id=member["userId"])
@@ -1271,12 +1288,12 @@ class OrganizationPlugin(Plugin):
             raise _err(400, "MEMBER_NOT_FOUND")
 
         creator_role = self.creator_role or "owner"
-        if creator_role in to_remove["role"].split(","):
-            actor_roles = [r.strip() for r in actor["role"].split(",")]
+        if creator_role in parse_role_list(to_remove["role"]):
+            actor_roles = parse_role_list(actor["role"])
             if creator_role not in actor_roles:
                 raise _err(400, "YOU_CANNOT_LEAVE_THE_ORGANIZATION_AS_THE_ONLY_OWNER")
             listed = await self._list_members(ctx, org_id)
-            owners = [m for m in listed["members"] if creator_role in m["role"].split(",")]
+            owners = [m for m in listed["members"] if creator_role in parse_role_list(m["role"])]
             if len(owners) <= 1:
                 raise _err(400, "YOU_CANNOT_LEAVE_THE_ORGANIZATION_AS_THE_ONLY_OWNER")
 
@@ -1327,12 +1344,7 @@ class OrganizationPlugin(Plugin):
             raise _err(400, "NO_ACTIVE_ORGANIZATION")
         member_id = _required_str(body, "memberId")
 
-        role_list = raw_role if isinstance(raw_role, list) else [raw_role]
-        role_to_set: list[str] = []
-        for entry in role_list:
-            if not isinstance(entry, str):
-                continue
-            role_to_set.extend(p.strip() for p in entry.split(",") if p.strip())
+        role_to_set = parse_role_list(raw_role)
         if not role_to_set:
             raise APIError(400, "INVALID_BODY", "role is required")
 
@@ -1348,8 +1360,8 @@ class OrganizationPlugin(Plugin):
             raise _err(403, "YOU_ARE_NOT_ALLOWED_TO_UPDATE_THIS_MEMBER")
 
         creator_role = self.creator_role or "owner"
-        updater_is_creator = creator_role in actor["role"].split(",")
-        is_updating_creator = creator_role in to_update["role"].split(",")
+        updater_is_creator = creator_role in parse_role_list(actor["role"])
+        is_updating_creator = creator_role in parse_role_list(to_update["role"])
         is_setting_creator = creator_role in role_to_set
         if (is_updating_creator and not updater_is_creator) or (
             is_setting_creator and not updater_is_creator
@@ -1358,7 +1370,7 @@ class OrganizationPlugin(Plugin):
 
         if updater_is_creator and actor["id"] == to_update["id"]:
             members = await ctx.adapter.find_many("member", [Where("organizationId", org_id)])
-            owners = [m for m in members if creator_role in m["role"].split(",")]
+            owners = [m for m in members if creator_role in parse_role_list(m["role"])]
             if len(owners) <= 1 and not is_setting_creator:
                 raise _err(400, "YOU_CANNOT_LEAVE_THE_ORGANIZATION_WITHOUT_AN_OWNER")
 
@@ -1488,8 +1500,11 @@ class OrganizationPlugin(Plugin):
         raw_role = body.get("role")
         if not raw_role:
             raise APIError(400, "INVALID_BODY", "role is required")
-        roles = parse_roles(raw_role)
-        roles_array = [r.strip() for r in roles.split(",") if r.strip()]
+        # Validate, guard and store the same normalized list (crud-invites.ts, v1.7.30).
+        roles_array = parse_role_list(raw_role)
+        if not roles_array:
+            raise _err(400, "ROLE_NOT_FOUND")
+        roles = parse_roles(roles_array)
         valid_static = set(_resolve_roles(self).keys())
         unknown = [r for r in roles_array if r not in valid_static]
         if unknown:
@@ -1501,8 +1516,8 @@ class OrganizationPlugin(Plugin):
                     "ROLE_NOT_FOUND",
                     f"{ERROR_CODES['ROLE_NOT_FOUND']}: {', '.join(still_invalid)}",
                 )
-        member_roles = [r.strip() for r in member["role"].split(",")]
-        if creator_role not in member_roles and creator_role in roles.split(","):
+        member_roles = parse_role_list(member["role"])
+        if creator_role not in member_roles and creator_role in roles_array:
             raise _err(403, "YOU_ARE_NOT_ALLOWED_TO_INVITE_USER_WITH_THIS_ROLE")
 
         if await self._find_member_by_email(ctx, email, org_id) is not None:
@@ -1522,6 +1537,10 @@ class OrganizationPlugin(Plugin):
         # resend: reuse the existing invitation, refresh its expiry, re-send the email.
         if already_invited and body.get("resend"):
             existing = already_invited[0]
+            if creator_role not in member_roles and creator_role in parse_role_list(
+                existing["role"]
+            ):
+                raise _err(403, "YOU_ARE_NOT_ALLOWED_TO_INVITE_USER_WITH_THIS_ROLE")
             new_expires = self._expiry(self.invitation_expires_in)
             await ctx.adapter.update(
                 "invitation", [Where("id", existing["id"])], {"expiresAt": new_expires}
@@ -1627,7 +1646,7 @@ class OrganizationPlugin(Plugin):
             raise _err(400, "INVITATION_NOT_FOUND")
         if invitation["email"].lower() != user["email"].lower():
             raise _err(403, "YOU_ARE_NOT_THE_RECIPIENT_OF_THE_INVITATION")
-        if self._require_verified_email_for_invitation() and not user.get("emailVerified"):
+        if self._require_verified_email_for_invitation(ctx) and not user.get("emailVerified"):
             raise _err(403, "EMAIL_VERIFICATION_REQUIRED_BEFORE_ACCEPTING_OR_REJECTING_INVITATION")
 
         members_count = await ctx.adapter.count(
@@ -1691,7 +1710,7 @@ class OrganizationPlugin(Plugin):
                 {
                     "userId": user["id"],
                     "organizationId": accepted["organizationId"],
-                    "role": accepted["role"],
+                    "role": parse_roles(accepted["role"]),  # rows stored before 1.1.1
                 },
             )
             await self._set_active_org(ctx, session["session"]["token"], accepted["organizationId"])
@@ -1725,7 +1744,7 @@ class OrganizationPlugin(Plugin):
             raise APIError(400, "INVITATION_NOT_FOUND", "Invitation not found!")
         if invitation["email"].lower() != user["email"].lower():
             raise _err(403, "YOU_ARE_NOT_THE_RECIPIENT_OF_THE_INVITATION")
-        if self._require_verified_email_for_invitation() and not user.get("emailVerified"):
+        if self._require_verified_email_for_invitation(ctx) and not user.get("emailVerified"):
             raise _err(403, "EMAIL_VERIFICATION_REQUIRED_BEFORE_ACCEPTING_OR_REJECTING_INVITATION")
         organization = await self._find_org_by_id(ctx, invitation["organizationId"])
         if organization is None:
@@ -1794,7 +1813,7 @@ class OrganizationPlugin(Plugin):
             raise APIError(400, "BAD_REQUEST", "Invitation not found!")
         if invitation["email"].lower() != user["email"].lower():
             raise _err(403, "YOU_ARE_NOT_THE_RECIPIENT_OF_THE_INVITATION")
-        if self._require_verified_email_for_invitation() and not user.get("emailVerified"):
+        if self._require_verified_email_for_invitation(ctx) and not user.get("emailVerified"):
             raise _err(403, "EMAIL_VERIFICATION_REQUIRED_FOR_INVITATION")
         organization = await self._find_org_by_id(ctx, invitation["organizationId"])
         if organization is None:
@@ -1821,9 +1840,34 @@ class OrganizationPlugin(Plugin):
         )
         if not org_id:
             raise APIError(400, "BAD_REQUEST", "Organization ID is required")
-        if await self._find_member_by_org(ctx, user["id"], org_id) is None:
+        member = await self._find_member_by_org(ctx, user["id"], org_id)
+        if member is None:
             raise APIError(403, "FORBIDDEN", "You are not a member of this organization")
-        return AuthResponse(body=await self._list_invitation_rows(ctx, org_id))
+        rows = await self._list_invitation_rows(ctx, org_id)
+        visible = await self._visible_invitations(ctx, org_id, member["role"], rows)
+        if visible is None:
+            raise _err(403, "YOU_ARE_NOT_ALLOWED_TO_LIST_INVITATIONS")
+        return AuthResponse(body=visible)
+
+    async def _visible_invitations(
+        self, ctx: Ctx, org_id: str, role: str, invitations: list[dict[str, Any]]
+    ) -> list[dict[str, Any]] | None:
+        """The invitations a member may see, None for a member who may see none. An
+        invitation id works as an invitation link, so only roles that can create
+        invitations read them, and those granting the creator role are for creators (TS
+        v1.7.30 ``canViewInvitations``, ``withoutCreatorRoleInvitations``)."""
+        if not await has_permission(
+            role=role,
+            permissions={"invitation": ["create"]},
+            options=self,
+            organization_id=org_id,
+            ctx=ctx,
+        ):
+            return None
+        creator_role = self.creator_role or "owner"
+        if creator_role in parse_role_list(role):
+            return invitations
+        return [i for i in invitations if creator_role not in parse_role_list(i["role"])]
 
     async def _list_user_invitations(self, ctx: Ctx) -> AuthResponse:
         session = await ctx.get_session()
@@ -2664,7 +2708,7 @@ class OrganizationPlugin(Plugin):
             "member",
             [Where("organizationId", org_id), Where("role", role_to_delete, "contains")],
         )
-        if any(role_to_delete in [r.strip() for r in m["role"].split(",")] for m in members):
+        if any(role_to_delete in parse_role_list(m["role"]) for m in members):
             raise _err(400, "ROLE_IS_ASSIGNED_TO_MEMBERS")
 
         await ctx.adapter.delete_many(

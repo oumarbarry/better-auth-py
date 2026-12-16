@@ -526,7 +526,7 @@ class OAuthProxyPlugin(Plugin):
             email=user_info.get("email"),
             name=user_info.get("name") or "",
             image=user_info.get("image"),
-            email_verified=bool(user_info.get("emailVerified")),
+            email_verified=user_info.get("emailVerified", False),
             raw=payload.get("profile") or {},
         )
         scope = account.get("scope")
