@@ -122,6 +122,8 @@ class Ctx:
     _body: dict[str, Any] | None = None
     _session: Any = None
     _session_loaded: bool = False
+    #: True when a plugin built the session itself (an API key, checked on each request)
+    _session_outside_store: bool = False
 
     @property
     def adapter(self):
@@ -143,6 +145,24 @@ class Ctx:
             self._session = await self.auth.load_session(self.request)
             self._session_loaded = True
         return self._session
+
+    async def get_authoritative_session(self) -> dict[str, Any] | None:
+        """The session read from the database, never from the cookie cache (TS v1.7.30
+        ``getAuthoritativeSessionFromCtx``): for changes to a sign-in method, where a
+        session revoked a minute ago must not pass."""
+        if not self._session_outside_store:
+            from .session import get_session
+
+            self._session, _cookies = await get_session(self.auth, self.request, disable_cache=True)
+            self._session_loaded = True
+        return self._session
+
+    async def require_authoritative_session(self) -> dict[str, Any]:
+        """:meth:`require_session` on the database's answer."""
+        result = await self.get_authoritative_session()
+        if result is None:
+            raise APIError(401, "UNAUTHORIZED")
+        return result
 
     async def require_session(self) -> dict[str, Any]:
         """The port's ``sessionMiddleware`` (TS session.ts:543-549): 401 ``UNAUTHORIZED``,

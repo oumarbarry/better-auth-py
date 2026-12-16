@@ -1122,6 +1122,7 @@ class ApiKeyPlugin(Plugin):
         }
         ctx._session = session
         ctx._session_loaded = True
+        ctx._session_outside_store = True
 
         if ctx.request.path == "/get-session":
             return AuthResponse(

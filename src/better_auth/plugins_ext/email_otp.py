@@ -20,7 +20,6 @@ import logging
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, ClassVar
 
-from ..adapters.base import Where
 from ..cookie_cache import set_cookie_cache_async
 from ..crypto import default_key_hasher, generate_otp, symmetric_decrypt, symmetric_encrypt
 from ..endpoints import require_fields, validate_email, validate_password
@@ -238,13 +237,17 @@ class EmailOTPPlugin(Plugin):
         )
         return plain
 
-    async def _atomic_verify(self, identifier: str, provided: str) -> None:
+    async def _atomic_verify(
+        self, identifier: str, provided: str, *, restore: bool = False
+    ) -> None:
         """TS ``atomicVerifyOTP`` — single-use consume with the attempt budget.
 
         The consume is the race gate: the first concurrent caller receives the row,
         every later racer receives ``None`` (rejected as INVALID_OTP), so a correct OTP
         is accepted at most once. A wrong code recreates the row with an incremented
         attempt count (same expiry); an exhausted budget leaves it consumed (locked).
+        With ``restore`` a correct code is written back unchanged, so the follow-up call
+        can spend it (TS v1.7.30 routes.ts:1276-1353).
         """
         existing = await self.auth.internal.find_verification_value(identifier)
         if existing and existing["expiresAt"] < utcnow():
@@ -258,17 +261,22 @@ class EmailOTPPlugin(Plugin):
         if used >= self.allowed_attempts:
             raise APIError(403, "TOO_MANY_ATTEMPTS", ERROR_CODES["TOO_MANY_ATTEMPTS"])
         if not await self._verify_stored(otp_value, provided):
-            await self.auth.internal.create_verification_value(
-                {
-                    "value": f"{otp_value}:{used + 1}",
-                    "identifier": identifier,
-                    "expiresAt": consumed["expiresAt"],
-                }
+            await self.auth.internal.restore_verification_value(
+                identifier, f"{otp_value}:{used + 1}", consumed
             )
+            raise APIError(400, "INVALID_OTP", ERROR_CODES["INVALID_OTP"])
+        if not restore:
+            return
+        restored = await self.auth.internal.restore_verification_value(
+            identifier, consumed["value"], consumed
+        )
+        if restored is None:
+            raise APIError(500, "INTERNAL_SERVER_ERROR", "Unable to complete OTP verification")
+        if restored["value"] != consumed["value"]:
             raise APIError(400, "INVALID_OTP", ERROR_CODES["INVALID_OTP"])
 
     async def _find_user(self, email: str) -> dict[str, Any] | None:
-        return await self.auth.adapter.find_one("user", [Where("email", email)])
+        return await self.auth.internal.find_user_by_email(email)
 
     async def _send(self, email: str, otp: str, otp_type: str, ctx: Ctx | None) -> None:
         await _maybe_await(self._send_fn({"email": email, "otp": otp, "type": otp_type}, ctx))
@@ -284,7 +292,8 @@ class EmailOTPPlugin(Plugin):
             # no enumeration: drop the row and report success without sending
             await self.auth.internal.delete_verification_by_identifier(identifier)
             return
-        await self._send(email, otp, otp_type, ctx)
+        # deliver to the address on the account, not the request string
+        await self._send(user["email"] if user else email, otp, otp_type, ctx)
 
     async def _override_email_sender(self, user: dict[str, Any], url: str, token: str) -> None:
         await self._send_verification_otp_impl(user["email"].lower(), "email-verification", None)
@@ -369,22 +378,9 @@ class EmailOTPPlugin(Plugin):
         if body["type"] not in _TYPES:
             raise APIError(400, "BAD_REQUEST", "Invalid OTP type")
         identifier = _to_identifier(body["type"], email)
-        vv = await self.auth.internal.find_verification_value(identifier)
-        if not vv:
-            raise APIError(400, "INVALID_OTP", ERROR_CODES["INVALID_OTP"])
-        if vv["expiresAt"] < utcnow():
-            await self.auth.internal.delete_verification_by_identifier(identifier)
-            raise APIError(400, "OTP_EXPIRED", ERROR_CODES["OTP_EXPIRED"])
-        otp_value, attempts = _split_at_last_colon(vv["value"])
-        if attempts and int(attempts) >= self.allowed_attempts:
-            await self.auth.internal.delete_verification_by_identifier(identifier)
-            raise APIError(403, "TOO_MANY_ATTEMPTS", ERROR_CODES["TOO_MANY_ATTEMPTS"])
-        if not await self._verify_stored(otp_value, body["otp"]):
-            # non-consuming: bump attempts, keep the (valid) OTP alive
-            await self.auth.internal.update_verification_by_identifier(
-                identifier, {"value": f"{otp_value}:{int(attempts or '0') + 1}"}
-            )
-            raise APIError(400, "INVALID_OTP", ERROR_CODES["INVALID_OTP"])
+        # Every guess goes through the consume gate, so parallel guesses share one attempt
+        # budget (TS v1.7.30 routes.ts:384).
+        await self._atomic_verify(identifier, body["otp"], restore=True)
         if await self._find_user(email) is None:
             # safe to leak existence: the caller already proved a valid OTP for this email
             raise APIError(400, "USER_NOT_FOUND", "User not found")
@@ -505,51 +501,38 @@ class EmailOTPPlugin(Plugin):
     async def _request_password_reset(self, ctx: Ctx) -> AuthResponse:
         body = ctx.body()
         require_fields(body, "email")
-        email = body["email"].lower()
+        email = validate_email(body["email"])  # INVALID_EMAIL
         identifier = _to_identifier("forget-password", email)
         otp = await self._resolve_otp(email, "forget-password", ctx)
         user = await self._find_user(email)
         if user is None:
             await self.auth.internal.delete_verification_by_identifier(identifier)
             return AuthResponse(body={"success": True})
-        await self._send(email, otp, "forget-password", ctx)
+        await self._send(user["email"], otp, "forget-password", ctx)
         return AuthResponse(body={"success": True})
 
     async def _route_reset_password(self, ctx: Ctx) -> AuthResponse:
         body = ctx.body()
         require_fields(body, "email", "otp", "password")
-        email = body["email"].lower()
-        # TS 2b4a14f18: validate the new password BEFORE consuming the OTP, so a
-        # too-short/too-long password doesn't burn the (still-valid) OTP — the user
-        # retries with the same code instead of having to request a fresh one.
+        email = validate_email(body["email"])  # INVALID_EMAIL
+        # The code is checked first and spent right before the write (TS v1.7.30
+        # routes.ts:949-971), so a refused password leaves it usable.
         validate_password(ctx, body["password"])  # PASSWORD_TOO_SHORT / PASSWORD_TOO_LONG
-        await self._atomic_verify(_to_identifier("forget-password", email), body["otp"])
+        identifier = _to_identifier("forget-password", email)
+        await self._atomic_verify(identifier, body["otp"], restore=True)
         user = await self._find_user(email)
         if user is None:
             raise APIError(400, "USER_NOT_FOUND", "User not found")
         password_hash = await self.auth.hash_password_checked(body["password"], ctx.request.path)
-        account = await self.auth.adapter.find_one(
-            "account", [Where("userId", user["id"]), Where("providerId", "credential")]
-        )
-        if account is None:
-            await self.auth.internal.create_account(
-                {
-                    "userId": user["id"],
-                    "providerId": "credential",
-                    "accountId": user["id"],
-                    "password": password_hash,
-                }
-            )
-        else:
-            await self.auth.internal.update_account(account["id"], {"password": password_hash})
-
+        await self._atomic_verify(identifier, body["otp"])
         cfg = self.auth.email_and_password
+        await self.auth.internal.reset_credential_password(
+            user["id"], password_hash, cfg.revoke_sessions_on_password_reset
+        )
         if cfg.on_password_reset is not None:
             await cfg.on_password_reset({"user": user}, ctx.request)
         if not user["emailVerified"]:
             await self.auth.internal.update_user(user["id"], {"emailVerified": True})
-        if cfg.revoke_sessions_on_password_reset:
-            await self.auth.internal.delete_user_sessions(user["id"])
         return AuthResponse(body={"success": True})
 
     # --- change email (sensitive: authoritative, cache-bypassing session read) --------
@@ -584,7 +567,7 @@ class EmailOTPPlugin(Plugin):
             )
 
         otp = await self._generate(new_email, "change-email", ctx)
-        identifier = _to_identifier("change-email", f"{email}-{new_email}")
+        identifier = _to_identifier("change-email", f"{session['user']['id']}:{new_email}")
         await self._create_value(identifier, await self._store(otp))
 
         if await self._find_user(new_email) is not None:
@@ -609,7 +592,7 @@ class EmailOTPPlugin(Plugin):
             logger.error("Email is the same")
             raise APIError(400, "BAD_REQUEST", "Email is the same")
 
-        identifier = _to_identifier("change-email", f"{email}-{new_email}")
+        identifier = _to_identifier("change-email", f"{session_user['id']}:{new_email}")
         await self._atomic_verify(identifier, body["otp"])
 
         current_user = await self._find_user(email)

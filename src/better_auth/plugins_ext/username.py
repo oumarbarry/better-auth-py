@@ -383,7 +383,10 @@ class UsernamePlugin(Plugin):
             # (set as a runtime attr / a future config field) and no-ops otherwise.
             if getattr(ev, "send_on_sign_in", False):
                 token = sign_email_verification_token(
-                    ctx.auth.secret, user["email"], expires_in=ev.expires_in
+                    ctx.auth.secret,
+                    user["email"],
+                    expires_in=ev.expires_in,
+                    extra_payload={"userId": user["id"]},
                 )
                 cb = quote(body.get("callbackURL") or "/", safe="")
                 url = (

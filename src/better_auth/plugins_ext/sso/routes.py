@@ -797,19 +797,13 @@ def _assert_native_transactions(ctx: Ctx, code: str, message: str) -> None:
 
 def _assert_user_resolution_supported(ctx: Ctx) -> None:
     """TS v1.7.6 sso.ts:1663-1667. The async-context check always holds in Python
-    (context variables)."""
+    (context variables), and so does user-resolution.ts:139-155: sessions always live in
+    the database here, with or without secondary storage."""
     _assert_native_transactions(
         ctx,
         "SSO_USER_RESOLUTION_REQUIRES_NATIVE_TRANSACTIONS",
         "SSO user resolution requires a database adapter with native transaction support",
     )
-    # user-resolution.ts:139-155: sessions must live in the database
-    if ctx.auth.secondary_storage is not None and not ctx.internal.store_session_in_database:
-        raise APIError(
-            501,
-            "SSO_USER_RESOLUTION_REQUIRES_DATABASE_SESSIONS",
-            "SSO user resolution requires database-backed sessions with database fallback",
-        )
 
 
 async def handle_oidc_callback(

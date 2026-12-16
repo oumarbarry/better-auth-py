@@ -1014,8 +1014,10 @@ async def test_change_email_expired_otp():
     auth, box, _ = _change_auth()
     async with make_client(auth) as client:
         await signup(client, "owner@test.com")
+        owner = await auth.internal.find_user_by_email("owner@test.com")
+        assert owner is not None
         await request_change(client, "exp@test.com")
-        await expire(auth, "change-email-otp-owner@test.com-exp@test.com")
+        await expire(auth, f"change-email-otp-{owner['id']}:exp@test.com")
         res = await change_email(client, "exp@test.com", box["otp"])
         assert res.status_code == 400
         assert res.json()["code"] == "OTP_EXPIRED"

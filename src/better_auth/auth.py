@@ -243,6 +243,7 @@ class BetterAuth:
         self.internal = InternalAdapter(
             self.adapter,
             secondary_storage=secondary_storage,
+            sessions_in_secondary_storage=False,
             database_hooks=database_hooks,
             session_expires_in=self.session_options.expires_in,
             verification_store_identifier=self.verification.store_identifier,

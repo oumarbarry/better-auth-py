@@ -29,7 +29,6 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, ClassVar
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
-from ..adapters.base import Where
 from ..crypto import default_key_hasher, generate_random_string
 from ..origin import is_trusted_origin
 from ..plugins import Plugin, RateLimitRule
@@ -238,7 +237,7 @@ class MagicLinkPlugin(Plugin):
         name = payload.get("name")
 
         is_new_user = False
-        user = await ctx.adapter.find_one("user", [Where("email", email.lower())])
+        user = await ctx.internal.find_user_by_email(email)
         if user is None:
             if self.disable_sign_up:
                 return _redirect_with_error(error_callback_url, "new_user_signup_disabled")

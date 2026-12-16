@@ -106,7 +106,12 @@ async def _send_verification_email(ctx: Ctx, user: dict[str, Any], callback_url:
     cfg = ctx.auth.email_verification
     if cfg.send_verification_email is None:
         return False
-    token = sign_email_verification_token(ctx.auth.secret, user["email"], expires_in=cfg.expires_in)
+    token = sign_email_verification_token(
+        ctx.auth.secret,
+        user["email"],
+        expires_in=cfg.expires_in,
+        extra_payload={"userId": user["id"]},
+    )
     url = (
         f"{ctx.auth.base_url}{ctx.auth.base_path}/verify-email"
         f"?token={token}&callbackURL={quote(callback_url, safe='')}"
@@ -144,7 +149,7 @@ async def sign_up_email(ctx: Ctx) -> AuthResponse:
     # auto-sign-in is disabled, an existing email must be indistinguishable from
     # a fresh sign-up (fabricated user, 200) rather than leaking existence via 422.
     should_return_generic_duplicate = cfg.require_email_verification or not cfg.auto_sign_in
-    existing = await ctx.adapter.find_one("user", [Where("email", email)])
+    existing = await ctx.internal.find_user_by_email(email)
     if existing is not None:
         # equalize timing with the real-signup path (which also runs checks + hash)
         await ctx.auth.hash_password_checked(body["password"], ctx.request.path)
@@ -237,7 +242,7 @@ async def sign_in_email(ctx: Ctx) -> AuthResponse:
     password = body["password"]
     assert_password_not_too_long(ctx.auth, password)  # sign-in.ts:527
 
-    user = await ctx.adapter.find_one("user", [Where("email", email)])
+    user = await ctx.internal.find_user_by_email(email)
     if user is None:
         dummy_verify(password)  # timing equalization, like better-auth
         raise APIError(401, "INVALID_EMAIL_OR_PASSWORD", "Invalid email or password")
@@ -404,7 +409,7 @@ async def list_sessions(ctx: Ctx) -> AuthResponse:
 async def revoke_session(ctx: Ctx) -> AuthResponse:
     """POST /revoke-session — anti-enumeration: an unknown or foreign token is a
     silent no-op, never an error (matches TS `session.ts:812`)."""
-    result = await ctx.require_session()
+    result = await ctx.require_authoritative_session()
     body = ctx.body()
     require_fields(body, "token")
     session = await ctx.adapter.find_one("session", [Where("token", body["token"])])
@@ -414,13 +419,13 @@ async def revoke_session(ctx: Ctx) -> AuthResponse:
 
 
 async def revoke_sessions(ctx: Ctx) -> AuthResponse:
-    result = await ctx.require_session()
+    result = await ctx.require_authoritative_session()
     await ctx.adapter.delete_many("session", [Where("userId", result["user"]["id"])])
     return AuthResponse(body={"status": True})
 
 
 async def revoke_other_sessions(ctx: Ctx) -> AuthResponse:
-    result = await ctx.require_session()
+    result = await ctx.require_authoritative_session()
     await ctx.adapter.delete_many(
         "session",
         [
@@ -491,7 +496,7 @@ async def update_user(ctx: Ctx) -> AuthResponse:
 
 
 async def change_password(ctx: Ctx) -> AuthResponse:
-    result = await ctx.require_session()
+    result = await ctx.require_authoritative_session()
     body = ctx.body()
     require_fields(body, "newPassword", "currentPassword")
     validate_password(ctx, body["newPassword"])
@@ -529,7 +534,7 @@ async def change_password(ctx: Ctx) -> AuthResponse:
 
 async def set_password(ctx: Ctx) -> AuthResponse:
     """Let an OAuth-only user add a credential password."""
-    result = await ctx.require_session()
+    result = await ctx.require_authoritative_session()
     body = ctx.body()
     require_fields(body, "newPassword")
     validate_password(ctx, body["newPassword"])
@@ -569,7 +574,7 @@ async def verify_password_handler(ctx: Ctx) -> AuthResponse:
     on success, throws ``INVALID_PASSWORD`` (never ``{valid:false}``) on
     mismatch.
     """
-    result = await ctx.require_session()
+    result = await ctx.require_authoritative_session()
     body = ctx.body()
     require_fields(body, "password")
     assert_password_not_too_long(ctx.auth, body["password"])  # utils/password.ts:31
@@ -592,7 +597,7 @@ async def request_password_reset(ctx: Ctx) -> AuthResponse:
     if cfg.send_reset_password is None:
         raise APIError(400, "RESET_PASSWORD_NOT_ENABLED", "Reset password isn't enabled")
 
-    user = await ctx.adapter.find_one("user", [Where("email", body["email"].lower())])
+    user = await ctx.internal.find_user_by_email(body["email"])
     if user is None:
         # constant response — no user enumeration
         return AuthResponse(body={"status": True})
@@ -653,44 +658,29 @@ async def reset_password(ctx: Ctx) -> AuthResponse:
         raise APIError(400, "INVALID_TOKEN", "Invalid token")
     validate_password(ctx, body["newPassword"])
 
-    # password.ts:297: single-use consume before any password change; racers and
-    # expired tokens both get None.
-    row = await ctx.internal.consume_verification_value(f"reset-password:{token}")
-    if row is None:
+    # The token is spent right before the write (TS v1.7.30 password.ts:280-320), so a
+    # refused password leaves the link usable. Racers and expired tokens both get None.
+    identifier = f"reset-password:{token}"
+    row = await ctx.internal.find_verification_value(identifier)
+    if row is None or row["expiresAt"] < utcnow():
         raise APIError(400, "INVALID_TOKEN", "Invalid token")
-
     user_id = row["value"]
     # password.ts:299-303 (v1.7.6): the user must still exist
     reset_user = await ctx.adapter.find_one("user", [Where("id", user_id)])
     if reset_user is None:
         raise APIError(400, "USER_NOT_FOUND", "User not found")
-    now = utcnow()
     password_hash = await ctx.auth.hash_password_checked(body["newPassword"], ctx.request.path)
-    account = await _credential_account(ctx, user_id)
-    if account is None:
-        await ctx.adapter.create(
-            "account",
-            {
-                "id": generate_id(),
-                "accountId": reset_user["id"],
-                "providerId": "credential",
-                "userId": user_id,
-                "password": password_hash,
-                "createdAt": now,
-                "updatedAt": now,
-            },
-        )
-    else:
-        await ctx.adapter.update(
-            "account",
-            [Where("id", account["id"])],
-            {"password": password_hash, "updatedAt": now},
-        )
+    consumed = await ctx.internal.consume_verification_value(identifier)
+    if consumed is None or consumed["value"] != user_id:
+        raise APIError(400, "INVALID_TOKEN", "Invalid token")
+    await ctx.internal.reset_credential_password(
+        user_id,
+        password_hash,
+        ctx.auth.email_and_password.revoke_sessions_on_password_reset,
+    )
     on_password_reset = ctx.auth.email_and_password.on_password_reset
     if on_password_reset is not None:
         await on_password_reset({"user": reset_user}, ctx.request)
-    if ctx.auth.email_and_password.revoke_sessions_on_password_reset:
-        await ctx.adapter.delete_many("session", [Where("userId", user_id)])
     return AuthResponse(body={"status": True})
 
 
@@ -703,7 +693,7 @@ async def send_verification_email_handler(ctx: Ctx) -> AuthResponse:
     body = ctx.body()
     require_fields(body, "email")
     email = validate_email(body["email"])
-    user = await ctx.adapter.find_one("user", [Where("email", email)])
+    user = await ctx.internal.find_user_by_email(email)
     if user is None:
         raise APIError(400, "USER_NOT_FOUND", "User not found")
     callback_url = body.get("callbackURL") or "/"
@@ -716,9 +706,12 @@ async def verify_email(ctx: Ctx) -> AuthResponse:
     """GET /verify-email — token is a stateless HS256 JWT (email-verification.ts:224),
     decoded rather than looked up. On plain verification success TS returns
     `{"status": true, "user": null}` (line 484/540) — never the verified user —
-    and the JWT isn't single-use (idempotent: re-verifying an already-verified
-    user still succeeds, matching TS's `if (user.user.emailVerified) return
-    {status:true, user:null}` early-out).
+    and the JWT isn't single-use: an already-verified user gets the same answer and
+    no session, so a link found later is not a way to sign in.
+
+    The `userId` claim binds the link to the account it was sent for (TS v1.7.30
+    email-verification.ts:318-491): an address that changed hands does not carry the
+    links of its former owner.
 
     When the JWT carries `updateTo`/`requestType`, this is the change-email flow
     (email-verification.ts:328-476): the email is moved to `updateTo`, with the
@@ -757,23 +750,43 @@ async def verify_email(ctx: Ctx) -> AuthResponse:
     email = payload.get("email")
     update_to = payload.get("updateTo")
     request_type = payload.get("requestType")
-    user = await ctx.adapter.find_one("user", [Where("email", email)]) if email else None
-    if user is None:
-        return fail("USER_NOT_FOUND")
+    user_id = payload.get("userId")
 
     if update_to:
+        if not user_id:
+            return fail("INVALID_TOKEN")
+        user = await ctx.adapter.find_one("user", [Where("id", user_id)])
+        if user is None:
+            return fail("USER_NOT_FOUND")
+        if user["email"].lower() != email:
+            return fail("INVALID_TOKEN")
         return await _verify_change_email(
             ctx, user, email, update_to, request_type, callback_url, fail, succeed
         )
 
-    if not user["emailVerified"]:
-        await ctx.adapter.update(
-            "user", [Where("id", user["id"])], {"emailVerified": True, "updatedAt": utcnow()}
-        )
+    user = await ctx.internal.find_user_by_email(email) if email else None
+    if user is None:
+        return fail("USER_NOT_FOUND")
+    if user_id and user_id != user["id"]:
+        return fail("INVALID_TOKEN")
+    if user["emailVerified"]:
+        return succeed(None, [])
+
+    updated = await ctx.internal.update(
+        "user",
+        [Where("id", user["id"])],
+        {"emailVerified": True, "updatedAt": utcnow()},
+        ctx=ctx,
+    )
 
     cookies: list[str] = []
     if ctx.auth.email_verification.auto_sign_in_after_verification:
-        _session, cookies = await create_session(ctx.auth, user["id"], ctx.request, ctx=ctx)
+        verified = updated or {**user, "emailVerified": True}
+        current = await ctx.get_session()
+        if current is not None and current["user"]["id"] == user["id"]:
+            cookies = await set_session_cookies(ctx.auth, ctx.request, current["session"], verified)
+        else:
+            _session, cookies = await create_session(ctx.auth, user["id"], ctx.request, ctx=ctx)
 
     return succeed(None, cookies)
 
@@ -796,16 +809,15 @@ async def _verify_change_email(
     """
     cfg = ctx.auth.email_verification
     session = await ctx.get_session()
-    if session is not None and session["user"]["email"] != email:
+    if session is not None and session["user"]["id"] != user["id"]:
         return fail("INVALID_USER")
 
     async def session_cookies(target_user: dict[str, Any]) -> list[str]:
-        # refresh the existing session cookie, or mint a fresh session when the
-        # link is opened without one (TS creates a session in that case)
-        if session is not None:
-            return await set_session_cookies(ctx.auth, ctx.request, session["session"], target_user)
-        _s, cookies = await create_session(ctx.auth, target_user["id"], ctx.request, ctx=ctx)
-        return cookies
+        # the link proves the new inbox, not the account: it refreshes an existing
+        # session and never starts one
+        if session is None:
+            return []
+        return await set_session_cookies(ctx.auth, ctx.request, session["session"], target_user)
 
     if request_type == "change-email-confirmation":
         # step 1: user confirmed from the OLD address -> email the NEW address a
@@ -815,7 +827,7 @@ async def _verify_change_email(
             email,
             update_to=update_to,
             expires_in=cfg.expires_in,
-            extra_payload={"requestType": "change-email-verification"},
+            extra_payload={"requestType": "change-email-verification", "userId": user["id"]},
         )
         if cfg.send_verification_email is not None:
             url = _verify_email_url(ctx, new_token, callback_url or "/")
@@ -826,25 +838,23 @@ async def _verify_change_email(
         return AuthResponse(body={"status": True})
 
     if request_type == "change-email-verification":
-        # step 2: apply the change, keep the address verified
-        updated = await ctx.adapter.update(
-            "user",
-            [Where("id", user["id"])],
-            {"email": update_to, "emailVerified": True, "updatedAt": utcnow()},
-        )
-        updated_user = updated or {**user, "email": update_to, "emailVerified": True}
+        # step 2: apply the change. ``emailVerified`` stays as it was: whoever never proved
+        # the current address does not get a verified one from the change.
+        changes = {"email": update_to, "updatedAt": utcnow()}
+        updated = await ctx.internal.update("user", [Where("id", user["id"])], changes, ctx=ctx)
+        updated_user = updated or {**user, **changes}
         return succeed(updated_user, await session_cookies(updated_user))
 
     # legacy single-step flow: update immediately (unverified) then re-verify the new address
-    updated = await ctx.adapter.update(
-        "user",
-        [Where("id", user["id"])],
-        {"email": update_to, "emailVerified": False, "updatedAt": utcnow()},
-    )
-    updated_user = updated or {**user, "email": update_to, "emailVerified": False}
+    changes = {"email": update_to, "emailVerified": False, "updatedAt": utcnow()}
+    updated = await ctx.internal.update("user", [Where("id", user["id"])], changes, ctx=ctx)
+    updated_user = updated or {**user, **changes}
     if cfg.send_verification_email is not None:
         new_token = sign_email_verification_token(
-            ctx.auth.secret, update_to, expires_in=cfg.expires_in
+            ctx.auth.secret,
+            update_to,
+            expires_in=cfg.expires_in,
+            extra_payload={"userId": user["id"]},
         )
         url = _verify_email_url(ctx, new_token, callback_url or "/")
         await cfg.send_verification_email(updated_user, url, new_token)
@@ -864,7 +874,7 @@ async def change_email(ctx: Ctx) -> AuthResponse:
     a confirmation email to the current address (verified current email +
     sendChangeEmailConfirmation), or a verification email to the new address.
     """
-    result = await ctx.require_session()
+    result = await ctx.require_authoritative_session()
     user = result["user"]
     opts = _user_options(ctx).change_email
     if not opts.enabled:
@@ -892,17 +902,21 @@ async def change_email(ctx: Ctx) -> AuthResponse:
 
     callback_url = body.get("callbackURL") or "/"
 
-    existing = await ctx.adapter.find_one("user", [Where("email", new_email)])
+    existing = await ctx.internal.find_user_by_email(new_email)
     if existing is not None:
         # simulate token generation to keep timing indistinguishable from a fresh email
         sign_email_verification_token(
-            ctx.auth.secret, user["email"], update_to=new_email, expires_in=cfg.expires_in
+            ctx.auth.secret,
+            user["email"],
+            update_to=new_email,
+            expires_in=cfg.expires_in,
+            extra_payload={"userId": user["id"]},
         )
         return AuthResponse(body={"status": True})
 
     if can_update_without_verification:
-        updated = await ctx.adapter.update(
-            "user", [Where("id", user["id"])], {"email": new_email, "updatedAt": utcnow()}
+        updated = await ctx.internal.update(
+            "user", [Where("id", user["id"])], {"email": new_email, "updatedAt": utcnow()}, ctx=ctx
         )
         response = AuthResponse(body={"status": True})
         cookies = await set_session_cookies(
@@ -912,7 +926,10 @@ async def change_email(ctx: Ctx) -> AuthResponse:
             response.set_cookie(cookie)
         if can_send_verification:
             token = sign_email_verification_token(
-                ctx.auth.secret, new_email, expires_in=cfg.expires_in
+                ctx.auth.secret,
+                new_email,
+                expires_in=cfg.expires_in,
+                extra_payload={"userId": user["id"]},
             )
             url = _verify_email_url(ctx, token, callback_url)
             await cfg.send_verification_email({**user, "email": new_email}, url, token)
@@ -924,7 +941,7 @@ async def change_email(ctx: Ctx) -> AuthResponse:
             user["email"],
             update_to=new_email,
             expires_in=cfg.expires_in,
-            extra_payload={"requestType": "change-email-confirmation"},
+            extra_payload={"requestType": "change-email-confirmation", "userId": user["id"]},
         )
         url = _verify_email_url(ctx, token, callback_url)
         await opts.send_change_email_confirmation(user, new_email, url, token)
@@ -938,7 +955,7 @@ async def change_email(ctx: Ctx) -> AuthResponse:
         user["email"],
         update_to=new_email,
         expires_in=cfg.expires_in,
-        extra_payload={"requestType": "change-email-verification"},
+        extra_payload={"requestType": "change-email-verification", "userId": user["id"]},
     )
     url = _verify_email_url(ctx, token, callback_url)
     await cfg.send_verification_email({**user, "email": new_email}, url, token)
@@ -948,14 +965,16 @@ async def change_email(ctx: Ctx) -> AuthResponse:
 # --- user deletion --------------------------------------------------------------------
 
 
-async def _purge_user(ctx: Ctx, user: dict[str, Any], *, cascade_accounts: bool) -> None:
+async def _purge_user(ctx: Ctx, user: dict[str, Any]) -> None:
+    """TS v1.7.30 update-user.ts:378 ``deleteCurrentUser``: the accounts go too, or the
+    orphan row would refuse that provider identity for good."""
     opts = _user_options(ctx).delete_user
     if opts.before_delete is not None:
         await opts.before_delete(user, ctx.request)
-    await ctx.adapter.delete_many("user", [Where("id", user["id"])])
-    await ctx.adapter.delete_many("session", [Where("userId", user["id"])])
-    if cascade_accounts:
-        await ctx.adapter.delete_many("account", [Where("userId", user["id"])])
+    await ctx.internal.delete_user(user["id"], ctx=ctx)
+    if await ctx.adapter.find_one("user", [Where("id", user["id"])]) is not None:
+        raise APIError(400, "FAILED_TO_DELETE_USER", "Failed to delete user")
+    await ctx.internal.delete_user_sessions(user["id"])
     if opts.after_delete is not None:
         await opts.after_delete(user, ctx.request)
 
@@ -986,7 +1005,7 @@ async def delete_user(ctx: Ctx) -> AuthResponse:
     opts = _user_options(ctx).delete_user
     if not opts.enabled:
         raise APIError(404, "NOT_FOUND", "Not found")
-    result = await ctx.require_session()
+    result = await ctx.require_authoritative_session()
     user = result["user"]
     body = ctx.body()
 
@@ -1000,7 +1019,7 @@ async def delete_user(ctx: Ctx) -> AuthResponse:
 
     if body.get("token"):
         await _consume_delete_token(ctx, user, body["token"])
-        await _purge_user(ctx, user, cascade_accounts=True)
+        await _purge_user(ctx, user)
         response = AuthResponse(body={"success": True, "message": "User deleted"})
         _clear_session(response, ctx)
         return response
@@ -1028,8 +1047,7 @@ async def delete_user(ctx: Ctx) -> AuthResponse:
         if age >= fresh_age:
             raise APIError(400, "SESSION_EXPIRED", "Session is not fresh")
 
-    # main path mirrors TS exactly: user + sessions only (accounts are NOT cascaded here)
-    await _purge_user(ctx, user, cascade_accounts=False)
+    await _purge_user(ctx, user)
     response = AuthResponse(body={"success": True, "message": "User deleted"})
     _clear_session(response, ctx)
     return response
@@ -1040,11 +1058,11 @@ async def delete_user_callback(ctx: Ctx) -> AuthResponse:
     opts = _user_options(ctx).delete_user
     if not opts.enabled:
         raise APIError(404, "NOT_FOUND", "Not found")
-    result = await ctx.get_session()
+    result = await ctx.get_authoritative_session()
     if result is None:
         raise APIError(404, "FAILED_TO_GET_USER_INFO", "Failed to get user info")
     await _consume_delete_token(ctx, result["user"], ctx.request.query.get("token"))
-    await _purge_user(ctx, result["user"], cascade_accounts=True)
+    await _purge_user(ctx, result["user"])
 
     callback_url = ctx.request.query.get("callbackURL")
     if callback_url:
@@ -1075,7 +1093,7 @@ async def list_accounts(ctx: Ctx) -> AuthResponse:
 
 async def _require_fresh_session(ctx: Ctx) -> dict[str, Any]:
     """TS ``freshSessionMiddleware`` (session.ts:598-616)."""
-    result = await ctx.require_session()
+    result = await ctx.require_authoritative_session()
     fresh_age = ctx.auth.session_options.fresh_age
     if fresh_age != 0:
         age = (utcnow() - result["session"]["createdAt"]).total_seconds()

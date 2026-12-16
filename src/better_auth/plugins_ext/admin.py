@@ -337,7 +337,7 @@ class AdminPlugin(Plugin):
             raise APIError(400, "INVALID_EMAIL", "Invalid email")
         if body.get("password"):
             assert_password_not_too_long(ctx.auth, body["password"])  # admin/routes.ts:434
-        if await ctx.adapter.find_one("user", [Where("email", email)]) is not None:
+        if await ctx.internal.find_user_by_email(email) is not None:
             raise _err(400, "USER_ALREADY_EXISTS_USE_ANOTHER_EMAIL")
 
         user = await ctx.internal.create_user(
@@ -407,7 +407,7 @@ class AdminPlugin(Plugin):
                 email = str(data["email"]).lower()
                 if not EMAIL_RE.match(email):
                     raise APIError(400, "INVALID_EMAIL", "Invalid email")
-                existing = await ctx.adapter.find_one("user", [Where("email", email)])
+                existing = await ctx.internal.find_user_by_email(email)
                 if existing is not None and existing["id"] != user_id:
                     raise _err(400, "USER_ALREADY_EXISTS_USE_ANOTHER_EMAIL")
                 data["email"] = email

@@ -694,7 +694,7 @@ async def test_resolve_user_requires_a_verified_id_token() -> None:
     assert query["error_description"] == ["id_token_required_for_user_resolution"]
 
 
-async def test_resolve_user_refuses_secondary_storage_sessions() -> None:
+async def test_resolve_user_works_with_secondary_storage() -> None:
     from better_auth.secondary_storage import MemorySecondaryStorage
 
     jwks, sign = _rsa_jwks_and_signer()
@@ -708,7 +708,7 @@ async def test_resolve_user_refuses_secondary_storage_sessions() -> None:
     state = await seed_state(auth)
     async with make_client(auth) as client:
         query = _query(await callback(client, auth, state=state))
-    assert query["error"] == ["SSO_USER_RESOLUTION_REQUIRES_DATABASE_SESSIONS"]
+    assert "error" not in query
 
 
 async def test_private_key_jwt_token_exchange() -> None:

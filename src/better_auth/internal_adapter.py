@@ -20,6 +20,7 @@ import hashlib
 import inspect
 import json
 import logging
+import unicodedata
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -59,6 +60,10 @@ def _dt_ms(dt: datetime) -> int:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     return int(dt.timestamp() * 1000)
+
+
+def _nfc(value: str) -> str:
+    return unicodedata.normalize("NFC", value)
 
 
 def _ttl_seconds(expires_ms: float, now_ms: float) -> int:
@@ -225,6 +230,7 @@ class InternalAdapter:
         database_hooks: DatabaseHooks | list[Any] | None = None,
         session_expires_in: int = 7 * DAY,
         store_session_in_database: bool = False,
+        sessions_in_secondary_storage: bool = True,
         verification_store_identifier: Any = None,
         verification_store_in_database: bool = False,
         validate_user_info: Callable[..., Any] | None = None,
@@ -236,6 +242,10 @@ class InternalAdapter:
         self.hooks = _normalize_hooks(database_hooks)
         self.session_expires_in = session_expires_in
         self.store_session_in_database = store_session_in_database
+        #: where the session methods look besides the database. ``BetterAuth`` turns it
+        #: off: every request reads the session from the database, so a revocation that
+        #: only reached the secondary store would leave the user signed in.
+        self._session_storage = secondary_storage if sessions_in_secondary_storage else None
         #: ``options.verification.storeIdentifier`` — ``"plain"``/``"hashed"``/``{"hash": fn}``
         #: or ``{"default": ..., "overrides": {...}}``; ``None`` == plain (raw at rest).
         self.verification_store_identifier = verification_store_identifier
@@ -401,6 +411,7 @@ class InternalAdapter:
                 database_hooks=None,
                 session_expires_in=self.session_expires_in,
                 store_session_in_database=self.store_session_in_database,
+                sessions_in_secondary_storage=self._session_storage is not None,
                 verification_store_identifier=self.verification_store_identifier,
                 verification_store_in_database=self.verification_store_in_database,
             )
@@ -454,19 +465,63 @@ class InternalAdapter:
             "user", data, force_allow_id=force_allow_id, custom_fn=None, ctx=ctx
         )
 
+    async def find_user_by_email(self, email: str) -> dict[str, Any] | None:
+        """The user whose stored email is ``email`` (TS v1.7.30 ``findUserByEmail``). A
+        case or accent insensitive collation (the MySQL default) also matches look-alikes
+        such as ``victim`` with an accented i, so the row is compared again here."""
+        email = email.lower()
+        user = await self.adapter.find_one("user", [Where("email", email)])
+        if user is None or _nfc(user["email"].lower()) != _nfc(email):
+            return None
+        return user
+
+    async def reset_credential_password(
+        self, user_id: str, password_hash: str, revoke: bool
+    ) -> None:
+        """Set the credential password after a reset (TS v1.7.30 utils/password.ts
+        ``resetCredentialPassword``). One transaction, sessions first: a failure never
+        leaves a new password next to sessions that should be gone."""
+
+        async def write(tx: InternalAdapter) -> None:
+            if revoke:
+                await tx.delete_user_sessions(user_id)
+            account = await tx.adapter.find_one(
+                "account",
+                [
+                    Where("userId", user_id),
+                    Where("providerId", "credential"),
+                    Where("accountId", user_id),
+                ],
+            )
+            if account is None:
+                await tx.create_account(
+                    {
+                        "userId": user_id,
+                        "providerId": "credential",
+                        "accountId": user_id,
+                        "password": password_hash,
+                    }
+                )
+            else:
+                await tx.update_account(
+                    account["id"], {"password": password_hash, "updatedAt": _now()}
+                )
+
+        await self.transaction(write)
+
     async def update_user(self, user_id: str, data: dict[str, Any]) -> dict[str, Any] | None:
         return await self._update("user", [Where("id", user_id)], data, custom_fn=None)
 
-    async def delete_user(self, user_id: str) -> None:
+    async def delete_user(self, user_id: str, *, ctx: Any = None) -> None:
         # TS a03e4c186 + fd49908b4 (db/internal-adapter.ts:427-463, v1.7.6): deleting a
         # user owns its whole session cleanup, KV side included. The KV sessions seen
         # before the delete go only once the user row is actually gone, so a vetoing
         # before-hook keeps them and a session created by a later hook survives.
         references = await self._active_session_references(user_id)
         if self._database_stores_sessions:
-            await self._delete_many("session", [Where("userId", user_id)])
-        await self._delete_many("account", [Where("userId", user_id)])
-        if await self._delete("user", [Where("id", user_id)]):
+            await self._delete_many("session", [Where("userId", user_id)], ctx)
+        await self._delete_many("account", [Where("userId", user_id)], ctx)
+        if await self._delete("user", [Where("id", user_id)], ctx):
             await self._queue_cached_session_deletion(user_id, references)
 
     async def list_users(
@@ -578,6 +633,21 @@ class InternalAdapter:
         return await self._create(
             "verification", payload, force_allow_id=force_allow_id, custom_fn=custom_fn
         )
+
+    async def restore_verification_value(
+        self, identifier: str, value: str, consumed: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        """Write a consumed value back, such as a code with one more failed attempt (TS
+        v1.7.30 db/verification.ts ``restoreVerification``). It yields to a value issued
+        after the consume, which is returned instead; None when a create hook vetoes."""
+        _, stored = await self._stored_identifier(identifier)
+        issued = await self.find_verification_value(identifier)
+        if issued and issued["identifier"] == stored and issued["expiresAt"] > _now():
+            return issued
+        data = {"value": value, "identifier": identifier, "expiresAt": consumed["expiresAt"]}
+        if consumed.get("createdAt"):
+            data["createdAt"] = consumed["createdAt"]
+        return await self.create_verification_value(data)
 
     async def find_verification_value(self, identifier: str) -> dict[str, Any] | None:
         option, stored = await self._stored_identifier(identifier)
@@ -879,7 +949,7 @@ class InternalAdapter:
         store_in_db = self.store_session_in_database
         rest = dict(override or {})
         rest.pop("id", None)  # always ignore an override id — new sessions get new ids
-        session_id = generate_id() if (self.secondary_storage and not store_in_db) else None
+        session_id = generate_id() if (self._session_storage and not store_in_db) else None
         now = _now()
         expires_in = DAY if dont_remember_me else self.session_expires_in
         data: dict[str, Any] = {
@@ -894,7 +964,7 @@ class InternalAdapter:
             "updatedAt": now,
         }
         custom_fn: CustomFn | None = None
-        if self.secondary_storage:
+        if self._session_storage:
 
             async def _fn(session_data: dict[str, Any]) -> dict[str, Any]:
                 await self._store_session_kv(user_id, data, session_data)
@@ -906,7 +976,7 @@ class InternalAdapter:
     async def _store_session_kv(
         self, user_id: str, data: dict[str, Any], session_data: dict[str, Any]
     ) -> None:
-        ss = self.secondary_storage
+        ss = self._session_storage
         assert ss is not None
         now_ms = _now_ms()
         token = data["token"]
@@ -937,8 +1007,8 @@ class InternalAdapter:
             await ss.set(token, _dumps({"session": session_data, "user": user}), session_ttl)
 
     async def find_session(self, token: str) -> dict[str, Any] | None:
-        if self.secondary_storage:
-            raw = await self.secondary_storage.get(token)
+        if self._session_storage:
+            raw = await self._session_storage.get(token)
             if not raw and not self.store_session_in_database:
                 return None
             if raw:
@@ -961,8 +1031,8 @@ class InternalAdapter:
         return {"session": session, "user": user}
 
     async def list_sessions(self, user_id: str) -> list[dict[str, Any]]:
-        if self.secondary_storage:
-            raw = await self.secondary_storage.get(f"active-sessions-{user_id}")
+        if self._session_storage:
+            raw = await self._session_storage.get(f"active-sessions-{user_id}")
             if not raw:
                 return []
             now_ms = _now_ms()
@@ -973,7 +1043,7 @@ class InternalAdapter:
                 if entry["expiresAt"] <= now_ms or token in seen:
                     continue
                 seen.add(token)
-                data = await self.secondary_storage.get(token)
+                data = await self._session_storage.get(token)
                 if not data:
                     continue
                 # TS ea38fcac7 / db/internal-adapter.ts:247-263: a corrupt or JSON-null
@@ -987,7 +1057,7 @@ class InternalAdapter:
 
     async def update_session(self, token: str, values: dict[str, Any]) -> dict[str, Any] | None:
         custom_fn: CustomFn | None = None
-        if self.secondary_storage:
+        if self._session_storage:
 
             async def _fn(data: dict[str, Any]) -> dict[str, Any] | None:
                 return await self._update_session_kv(token, data)
@@ -996,7 +1066,7 @@ class InternalAdapter:
         return await self._update("session", [Where("token", token)], values, custom_fn=custom_fn)
 
     async def _update_session_kv(self, token: str, data: dict[str, Any]) -> dict[str, Any] | None:
-        ss = self.secondary_storage
+        ss = self._session_storage
         assert ss is not None
         current = await ss.get(token)
         if not current:
@@ -1033,8 +1103,8 @@ class InternalAdapter:
         return merged
 
     async def delete_session(self, token: str) -> None:
-        if self.secondary_storage:
-            raw = await self.secondary_storage.get(token)
+        if self._session_storage:
+            raw = await self._session_storage.get(token)
             if raw:
                 # TS internal-adapter.ts:722-730: `const { session } = safeJSONParse(data)
                 # ?? {}; if (!session) { logger.error(...); return; }` — a corrupt payload
@@ -1047,7 +1117,7 @@ class InternalAdapter:
                     return
                 user_id = session["userId"]
                 list_key = f"active-sessions-{user_id}"
-                current = await self.secondary_storage.get(list_key)
+                current = await self._session_storage.get(list_key)
                 if current:
                     now_ms = _now_ms()
                     filtered = [
@@ -1058,21 +1128,21 @@ class InternalAdapter:
                     filtered.sort(key=lambda s: s["expiresAt"])
                     furthest = filtered[-1]["expiresAt"] if filtered else None
                     if filtered and furthest and furthest > now_ms:
-                        await self.secondary_storage.set(
+                        await self._session_storage.set(
                             list_key, _dumps(filtered), _ttl_seconds(furthest, now_ms)
                         )
                     else:
-                        await self.secondary_storage.delete(list_key)
-            await self.secondary_storage.delete(token)
+                        await self._session_storage.delete(list_key)
+            await self._session_storage.delete(token)
             if not self.store_session_in_database:
                 return
         await self._delete("session", [Where("token", token)])
 
     async def delete_sessions(self, tokens: list[str]) -> None:
-        if self.secondary_storage:
+        if self._session_storage:
             # TS e6e1b4e81 (db/internal-adapter.ts:811-815): plain parallel deletes —
             # the old get-before-delete was pure waste (deleting an absent key is a no-op).
-            ss = self.secondary_storage
+            ss = self._session_storage
             await asyncio.gather(*(ss.delete(token) for token in tokens))
             if not self.store_session_in_database:
                 return
@@ -1081,7 +1151,7 @@ class InternalAdapter:
     @property
     def _database_stores_sessions(self) -> bool:
         """TS ``databaseStoresSessions`` (db/internal-adapter.ts:50-51)."""
-        return not self.secondary_storage or self.store_session_in_database
+        return not self._session_storage or self.store_session_in_database
 
     async def delete_user_sessions(self, user_id: str) -> None:
         # fd49908b4 (db/internal-adapter.ts:943-973): same deferred KV cleanup
@@ -1094,9 +1164,9 @@ class InternalAdapter:
 
     async def _active_session_references(self, user_id: str) -> list[dict[str, Any]]:
         """TS ``getActiveSessionReferences`` (db/internal-adapter.ts:140-148)."""
-        if self.secondary_storage is None:
+        if self._session_storage is None:
             return []
-        raw = await self.secondary_storage.get(f"active-sessions-{user_id}")
+        raw = await self._session_storage.get(f"active-sessions-{user_id}")
         return (_safe_json(raw) or []) if raw else []
 
     async def _queue_cached_session_deletion(
@@ -1105,7 +1175,7 @@ class InternalAdapter:
         """TS ``queueCachedUserSessionDeletion`` + ``deleteCachedUserSessions``
         (db/internal-adapter.ts:150-202): after the transaction commits, drop the captured
         KV sessions and rewrite the active list without them."""
-        ss = self.secondary_storage
+        ss = self._session_storage
         if ss is None:
             return
 

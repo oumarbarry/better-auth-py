@@ -459,7 +459,7 @@ class SiwePlugin(Plugin):
                     reserved = False
                 if reserved:
                     claim_identifier = identifier
-                    if not await ctx.adapter.find_one("user", [Where("email", email)]):
+                    if not await ctx.internal.find_user_by_email(email):
                         user_email = email
             ens = (
                 (await _maybe_await(self.ens_lookup({"walletAddress": wallet_address})) or {})
@@ -484,7 +484,7 @@ class SiwePlugin(Plugin):
                 except Exception:
                     if not email or user_email != email:
                         raise
-                    if not await ctx.adapter.find_one("user", [Where("email", email)]):
+                    if not await ctx.internal.find_user_by_email(email):
                         raise
                     user = await create(wallet_email)
             finally:

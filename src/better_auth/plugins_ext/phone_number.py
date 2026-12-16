@@ -2,8 +2,8 @@
 
 Port of better-auth's ``plugins/phone-number`` (v1.6.23). Wire/storage fidelity is the
 contract: a Python app and a TS app share one DB, so the verification-value format
-(``"<code>:<attempts>"`` under the raw phone number; reset OTPs under
-``"<phoneNumber>-request-password-reset"``), the camelCase ``phoneNumber`` /
+(``"<code>:<attempts>"`` under ``phone-number-otp-<phoneNumber>``; reset OTPs under
+``phone-number-reset-<phoneNumber>``, the v1.7.16 identifiers), the camelCase ``phoneNumber`` /
 ``phoneNumberVerified`` user columns, the JSON response shapes, and every error string
 match the TS source exactly (routes.ts / index.ts / error-codes.ts / schema.ts).
 
@@ -43,6 +43,8 @@ ERROR_CODES: dict[str, str] = {
     "OTP_EXPIRED": "OTP expired",
     "INVALID_OTP": "Invalid OTP",
     "PHONE_NUMBER_NOT_VERIFIED": "Phone number not verified",
+    "PHONE_NUMBER_PENDING_VERIFICATION": "Phone number requires account ownership proof",
+    "PHONE_NUMBER_CANNOT_BE_SET": "Phone number can only be set by verifying it",
     "PHONE_NUMBER_CANNOT_BE_UPDATED": "Phone number cannot be updated",
     "SEND_OTP_NOT_IMPLEMENTED": "sendOTP not implemented",
     "TOO_MANY_ATTEMPTS": "Too many attempts",
@@ -56,6 +58,25 @@ _VERIFY_RESERVED = ("phoneNumber", "code", "disableSession", "updatePhoneNumber"
 
 async def _maybe_await(value: Any) -> Any:
     return await value if inspect.isawaitable(value) else value
+
+
+# The prefix keeps a phone number from addressing another flow's verification record
+# (TS v1.7.30 routes.ts:1037-1044).
+def _otp_identifier(phone: str) -> str:
+    return f"phone-number-otp-{phone}"
+
+
+def _reset_identifier(phone: str) -> str:
+    return f"phone-number-reset-{phone}"
+
+
+def _body_phone(ctx: Ctx | None) -> Any:
+    if ctx is None:
+        return None
+    try:
+        return ctx.body().get(_PHONE_FIELD)
+    except APIError:  # not a JSON body, e.g. a provider's form_post callback
+        return None
 
 
 def _err(code: str, status: int) -> APIError:
@@ -124,8 +145,9 @@ class PhoneNumberPlugin(Plugin):
     # --- init: contribute the disassociation databaseHook -----------------------------
 
     def init(self, auth: BetterAuth) -> None:
-        """Register the user.update.before hook that keeps ``phoneNumberVerified`` in
-        lock-step with a cleared ``phoneNumber`` (TS ``init().options.databaseHooks``).
+        """Register the user hooks that keep an unproven number out of the database, where
+        it would be unique and could squat someone else's, and that reset
+        ``phoneNumberVerified`` with a cleared ``phoneNumber`` (TS v1.7.30 index.ts:43-112).
 
         ponytail: contribute the hook by appending to the live ``auth.internal.hooks``
         list — the internal adapter is built before ``init()`` runs, so mutating its
@@ -133,14 +155,33 @@ class PhoneNumberPlugin(Plugin):
         haveibeenpwned appends to ``auth.password_checks``).
         """
 
+        async def before_create(data: dict[str, Any], ctx: Any = None) -> Any:
+            if data.get(_PHONE_FIELD) is None or data.get(_VERIFIED_FIELD) is True:
+                return None
+            if _body_phone(ctx):
+                raise _err("PHONE_NUMBER_CANNOT_BE_SET", 400)
+            return {"data": {_PHONE_FIELD: None, _VERIFIED_FIELD: False}}
+
         async def before_update(data: dict[str, Any], ctx: Any = None) -> Any:
             # Atomically reset the verified flag when the number is cleared, in the
             # SAME write — so a released number is never left flagged verified.
             if _PHONE_FIELD in data and data[_PHONE_FIELD] is None:
                 return {"data": {**data, _VERIFIED_FIELD: False}}
+            # A request sets a number through the verified path or an admin update only, so
+            # a profile sync cannot claim one. Removed in place: a hook result can only
+            # add or replace keys.
+            if (
+                ctx is not None
+                and _PHONE_FIELD in data
+                and data.get(_VERIFIED_FIELD) is not True
+                and ctx.request.path != "/admin/update-user"
+            ):
+                del data[_PHONE_FIELD]
             return None
 
-        auth.internal.hooks.append({"user": {"update": {"before": before_update}}})
+        auth.internal.hooks.append(
+            {"user": {"create": {"before": before_create}, "update": {"before": before_update}}}
+        )
         self._auth = auth
 
     # --- TS BetterAuthPlugin surface --------------------------------------------------
@@ -198,13 +239,16 @@ class PhoneNumberPlugin(Plugin):
         except Exception:
             logger.exception("phone-number send callback failed")
 
-    async def _consume_otp(self, internal: Any, identifier: str, provided_code: str) -> None:
+    async def _consume_otp(
+        self, internal: Any, identifier: str, provided_code: str, *, restore: bool = False
+    ) -> None:
         """Atomic OTP verification against the stored ``"<code>:<attempts>"`` row.
 
         Mirrors TS ``verifyPhoneNumberOTP`` (routes.ts:849): expiry gate, attempt-budget
         peek, then the atomic consume that is the race gate. On a wrong code still within
         budget the row is recreated with the same value/expiry and ``attempts+1``; once
-        the budget is spent the row is deleted and not recreated (locked out).
+        the budget is spent the row is deleted and not recreated (locked out). With
+        ``restore`` a correct code is written back so a follow-up call can spend it.
         """
         existing = await internal.find_verification_value(identifier)
         if existing is None:
@@ -227,26 +271,32 @@ class PhoneNumberPlugin(Plugin):
         if attempts >= allowed:
             raise _err("TOO_MANY_ATTEMPTS", 403)
         if otp_value != provided_code:
-            await internal.create_verification_value(
-                {
-                    "value": f"{otp_value}:{attempts + 1}",
-                    "identifier": identifier,
-                    "expiresAt": consumed["expiresAt"],
-                }
+            await internal.restore_verification_value(
+                identifier, f"{otp_value}:{attempts + 1}", consumed
             )
+            raise _err("INVALID_OTP", 400)
+        if not restore:
+            return
+        restored = await internal.restore_verification_value(
+            identifier, consumed["value"], consumed
+        )
+        if restored is None:
+            raise APIError(500, "INTERNAL_SERVER_ERROR", "Unable to complete OTP verification")
+        if restored["value"] != consumed["value"]:
             raise _err("INVALID_OTP", 400)
 
     async def _verify_and_consume(
-        self, internal: Any, phone: str, code: str, ctx: Ctx | None
+        self, internal: Any, phone: str, code: str, ctx: Ctx | None, identifier: str | None = None
     ) -> None:
         """TS ``verifyAndConsumePhoneNumberOTP`` (v1.7.6 routes.ts:320-341): a custom
         verifier bypasses the internal store but still clears any stored row."""
+        identifier = identifier or _otp_identifier(phone)
         if self.verify_otp is not None:
             if not await _maybe_await(self.verify_otp({"phoneNumber": phone, "code": code}, ctx)):
                 raise _err("INVALID_OTP", 400)
-            await internal.delete_verification_by_identifier(phone)
+            await internal.delete_verification_by_identifier(identifier)
             return
-        await self._consume_otp(internal, phone, code)
+        await self._consume_otp(internal, identifier, code)
 
     async def consume_phone_number_otp(
         self, phone_number: str, code: str, ctx: Ctx | None = None
@@ -278,11 +328,14 @@ class PhoneNumberPlugin(Plugin):
             raise _err("INVALID_PHONE_NUMBER_OR_PASSWORD", 401)
 
         if self.require_verification and not user.get(_VERIFIED_FIELD):
-            # Send a fresh OTP and refuse the sign-in (value has NO ":0" suffix, exactly
-            # like TS — the verify path tolerates the colon-less form).
+            # Send a fresh OTP and refuse the sign-in.
             code = generate_otp(self.otp_length)
             await ctx.internal.create_verification_value(
-                {"value": code, "identifier": phone, "expiresAt": self._expires_at()}
+                {
+                    "value": f"{code}:0",
+                    "identifier": _otp_identifier(phone),
+                    "expiresAt": self._expires_at(),
+                }
             )
             if self.send_otp is not None:
                 await self._run_send(self.send_otp, phone, code, ctx)
@@ -316,7 +369,11 @@ class PhoneNumberPlugin(Plugin):
 
         code = generate_otp(self.otp_length)
         await ctx.internal.create_verification_value(
-            {"value": f"{code}:0", "identifier": phone, "expiresAt": self._expires_at()}
+            {
+                "value": f"{code}:0",
+                "identifier": _otp_identifier(phone),
+                "expiresAt": self._expires_at(),
+            }
         )
         await self._run_send(self.send_otp, phone, code, ctx)
         return AuthResponse(body={"message": "code sent"})
@@ -333,8 +390,9 @@ class PhoneNumberPlugin(Plugin):
 
         user = await ctx.adapter.find_one("user", [Where("phoneNumber", phone)])
         if user is None:
-            if self.sign_up_on_verification is not None:
-                user = await self._sign_up(ctx, phone, body)
+            if self.sign_up_on_verification is None:
+                raise _err("PHONE_NUMBER_NOT_EXIST", 400)
+            user = await self._sign_up(ctx, phone, body)
         else:
             user = await ctx.internal.update_user(user["id"], {_VERIFIED_FIELD: True})
         if user is None:
@@ -359,7 +417,8 @@ class PhoneNumberPlugin(Plugin):
         )
 
     async def _verify_update_phone(self, ctx: Ctx, phone: str) -> AuthResponse:
-        session = await ctx.get_session()
+        # changes a sign-in method: the cookie cache is not enough (TS v1.7.30 routes.ts:557)
+        session = await ctx.get_authoritative_session()
         if session is None:
             raise APIError(401, "USER_NOT_FOUND", "User not found")
         existing = await ctx.adapter.find_many("user", [Where("phoneNumber", phone)])
@@ -415,12 +474,13 @@ class PhoneNumberPlugin(Plugin):
         await ctx.internal.create_verification_value(
             {
                 "value": f"{code}:0",
-                "identifier": f"{phone}-request-password-reset",
+                "identifier": _reset_identifier(phone),
                 "expiresAt": self._expires_at(),
             }
         )
-        # No enumeration: only send when the user actually exists; response is constant.
-        if user is None:
+        # No enumeration: same answer for a missing number and, with require_verification,
+        # an unverified one (TS v1.7.30 routes.ts:772-778).
+        if user is None or (self.require_verification and not user.get(_VERIFIED_FIELD)):
             return AuthResponse(body={"status": True})
         if self.send_password_reset_otp is not None:
             await self._run_send(self.send_password_reset_otp, phone, code, ctx)
@@ -430,38 +490,33 @@ class PhoneNumberPlugin(Plugin):
         body = ctx.body()
         phone = _required_str(body, "phoneNumber")
         new_password = _required_str(body, "newPassword")
-        identifier = f"{phone}-request-password-reset"
-        await self._consume_otp(ctx.internal, identifier, _required_str(body, "otp"))
+        otp = _required_str(body, "otp")
+        identifier = _reset_identifier(phone)
+        validate_password(ctx, new_password)  # PASSWORD_TOO_SHORT / PASSWORD_TOO_LONG
+        # Check the code without spending it, so a refused password leaves it usable. A
+        # custom verifier has no such preview and spends it here (TS v1.7.30 routes.ts:849).
+        if self.verify_otp is not None:
+            await self._verify_and_consume(ctx.internal, phone, otp, ctx, identifier)
+        else:
+            await self._consume_otp(ctx.internal, identifier, otp, restore=True)
 
         user = await ctx.adapter.find_one("user", [Where("phoneNumber", phone)])
         if user is None:
             raise _err("UNEXPECTED_ERROR", 400)
-        validate_password(ctx, new_password)  # PASSWORD_TOO_SHORT / PASSWORD_TOO_LONG
+        # An unverified number does not prove the account is the caller's.
+        if self.require_verification and not user.get(_VERIFIED_FIELD):
+            raise _err("PHONE_NUMBER_PENDING_VERIFICATION", 400)
 
         hashed = await ctx.auth.hash_password_checked(new_password, ctx.request.path)
-        account = await self._credential_account(ctx, user["id"])
-        if account is None:
-            await ctx.internal.create_account(
-                {
-                    "userId": user["id"],
-                    "providerId": "credential",
-                    "accountId": user["id"],
-                    "password": hashed,
-                }
-            )
-        else:
-            await ctx.internal.update(
-                "account",
-                [Where("id", account["id"])],
-                {"password": hashed, "updatedAt": utcnow()},
-                ctx=ctx,
-            )
-
-        on_reset = ctx.auth.email_and_password.on_password_reset
+        if self.verify_otp is None:
+            await self._consume_otp(ctx.internal, identifier, otp)
+        cfg = ctx.auth.email_and_password
+        await ctx.internal.reset_credential_password(
+            user["id"], hashed, cfg.revoke_sessions_on_password_reset
+        )
+        on_reset = cfg.on_password_reset
         if on_reset is not None:
             await on_reset({"user": user}, ctx.request)
-        if ctx.auth.email_and_password.revoke_sessions_on_password_reset:
-            await ctx.internal.delete_user_sessions(user["id"])
         return AuthResponse(body={"status": True})
 
 

@@ -632,7 +632,7 @@ class OrganizationPlugin(Plugin):
     async def _find_member_by_email(
         self, ctx: Ctx, email: str, org_id: str
     ) -> dict[str, Any] | None:
-        user = await ctx.adapter.find_one("user", [Where("email", email.lower())])
+        user = await ctx.internal.find_user_by_email(email)
         if user is None:
             return None
         member = await ctx.adapter.find_one(

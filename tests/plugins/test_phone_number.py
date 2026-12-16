@@ -2,7 +2,7 @@
 
 Mirrors the behaviours in better-auth's phone-number/phone-number.test.ts. Wire/storage
 fidelity is the point: exact verification-value formats ("<code>:<attempts>"), reset identifier
-"<phone>-request-password-reset", error strings/codes, and the atomic single-use gate.
+"phone-number-reset-<phone>", error strings/codes, and the atomic single-use gate.
 """
 
 from __future__ import annotations
@@ -71,7 +71,9 @@ async def test_send_otp_stores_code_and_returns_message():
         assert res.status_code == 200
         assert res.json() == {"message": "code sent"}
         assert len(otp["code"]) == 6 and otp["code"].isdigit()
-        row = await auth.adapter.find_one("verification", [Where("identifier", phone)])
+        row = await auth.adapter.find_one(
+            "verification", [Where("identifier", f"phone-number-otp-{phone}")]
+        )
         assert row is not None
         assert row["value"] == f"{otp['code']}:0"  # "<code>:<attempts>" format
 
@@ -106,7 +108,12 @@ async def test_send_otp_failure_does_not_fail_request():
         assert res.status_code == 200
         assert res.json() == {"message": "code sent"}
         # the OTP row is written before sendOTP runs, so it survives the failure
-        assert await auth.adapter.find_one("verification", [Where("identifier", phone)]) is not None
+        assert (
+            await auth.adapter.find_one(
+                "verification", [Where("identifier", f"phone-number-otp-{phone}")]
+            )
+            is not None
+        )
 
 
 # --- verify (signUp / session) --------------------------------------------------------
@@ -183,7 +190,9 @@ async def test_verify_wrong_code_increments_attempts():
             )
             assert res.status_code == 400
             assert res.json()["message"] == ERROR_CODES["INVALID_OTP"]
-            row = await auth.adapter.find_one("verification", [Where("identifier", phone)])
+            row = await auth.adapter.find_one(
+                "verification", [Where("identifier", f"phone-number-otp-{phone}")]
+            )
             assert row is not None
             value, attempts = row["value"].split(":")
             assert value == correct  # original code survives each wrong attempt
@@ -193,7 +202,12 @@ async def test_verify_wrong_code_increments_attempts():
             f"{BASE}/phone-number/verify", json={"phoneNumber": phone, "code": correct}
         )
         assert res.status_code == 200
-        assert await auth.adapter.find_one("verification", [Where("identifier", phone)]) is None
+        assert (
+            await auth.adapter.find_one(
+                "verification", [Where("identifier", f"phone-number-otp-{phone}")]
+            )
+            is None
+        )
 
 
 async def test_verify_too_many_attempts_locks_out():
@@ -214,7 +228,12 @@ async def test_verify_too_many_attempts_locks_out():
         )
         assert res.status_code == 403
         assert res.json()["message"] == ERROR_CODES["TOO_MANY_ATTEMPTS"]
-        assert await auth.adapter.find_one("verification", [Where("identifier", phone)]) is None
+        assert (
+            await auth.adapter.find_one(
+                "verification", [Where("identifier", f"phone-number-otp-{phone}")]
+            )
+            is None
+        )
 
 
 async def test_verify_cannot_reuse_after_success():
@@ -243,7 +262,7 @@ async def test_verify_expired_code_deletes_row():
         # force the stored OTP past its expiry
         await auth.adapter.update_many(
             "verification",
-            [Where("identifier", phone)],
+            [Where("identifier", f"phone-number-otp-{phone}")],
             {"expiresAt": utcnow() - timedelta(seconds=1)},
         )
         res = await client.post(
@@ -251,7 +270,12 @@ async def test_verify_expired_code_deletes_row():
         )
         assert res.status_code == 400
         assert res.json()["message"] == ERROR_CODES["OTP_EXPIRED"]
-        assert await auth.adapter.find_one("verification", [Where("identifier", phone)]) is None
+        assert (
+            await auth.adapter.find_one(
+                "verification", [Where("identifier", f"phone-number-otp-{phone}")]
+            )
+            is None
+        )
 
 
 async def test_verify_otp_not_found():
@@ -281,7 +305,7 @@ async def test_concurrent_verify_allows_exactly_one_success():
 
         async def patched(identifier: str) -> Any:
             result = await original_find(identifier)
-            if identifier == phone:
+            if identifier == f"phone-number-otp-{phone}":
                 state["entered"] += 1
                 if state["entered"] >= 2:
                     barrier.set()
@@ -308,7 +332,7 @@ async def test_concurrent_verify_allows_exactly_one_success():
         assert failures[0].status_code == 400
         assert failures[0].json()["message"] == ERROR_CODES["INVALID_OTP"]
         # the code was consumed exactly once
-        assert await auth.internal.find_verification_value(phone) is None
+        assert await auth.internal.find_verification_value(f"phone-number-otp-{phone}") is None
 
 
 # --- verify (updatePhoneNumber) -------------------------------------------------------
@@ -391,7 +415,12 @@ async def test_custom_verify_otp_used_and_cleans_up_row():
         assert res.status_code == 200
         assert res.json()["status"] is True
         # custom verify still removes the stored verification row
-        assert await auth.adapter.find_one("verification", [Where("identifier", phone)]) is None
+        assert (
+            await auth.adapter.find_one(
+                "verification", [Where("identifier", f"phone-number-otp-{phone}")]
+            )
+            is None
+        )
 
 
 async def test_custom_verify_otp_returns_false():
@@ -476,20 +505,22 @@ async def test_sign_in_require_verification_sends_otp():
     auth = make_auth(plugins=[phone_plugin(otp, require_verification=True)])
     phone = "+251911121314"
     # seed an unverified phone user directly (core /sign-up/email doesn't persist plugin fields)
-    await auth.internal.create_user(
-        {"name": "t", "email": "t@test.com", "phoneNumber": phone, "phoneNumberVerified": False}
-    )
+    user = await auth.internal.create_user({"name": "t", "email": "t@test.com"})
+    assert user is not None
+    await auth.internal.update_user(user["id"], {"phoneNumber": phone})
     async with make_client(auth) as client:
         res = await client.post(
             f"{BASE}/sign-in/phone-number", json={"phoneNumber": phone, "password": "whatever"}
         )
         assert res.status_code == 401
         assert res.json()["code"] == "PHONE_NUMBER_NOT_VERIFIED"
-        # a fresh OTP was sent, stored under the raw phone identifier (no ":0" suffix)
+        # a fresh OTP was sent, stored under the phone's own identifier
         assert len(otp["code"]) == 6
-        row = await auth.adapter.find_one("verification", [Where("identifier", phone)])
+        row = await auth.adapter.find_one(
+            "verification", [Where("identifier", f"phone-number-otp-{phone}")]
+        )
         assert row is not None
-        assert row["value"] == otp["code"]
+        assert row["value"] == f"{otp['code']}:0"
 
 
 # --- request / reset password ---------------------------------------------------------
@@ -508,7 +539,7 @@ async def test_request_password_reset_is_constant_and_no_enumeration():
         assert res.status_code == 200
         assert res.json() == {"status": True}
         assert "code" not in reset  # no enumeration: no send for a non-existent user
-        identifier = f"{phone}-request-password-reset"
+        identifier = f"phone-number-reset-{phone}"
         row = await auth.adapter.find_one("verification", [Where("identifier", identifier)])
         assert row is not None
         assert row["value"].endswith(":0")
@@ -723,6 +754,8 @@ def test_error_codes_match_ts():
         "OTP_EXPIRED": "OTP expired",
         "INVALID_OTP": "Invalid OTP",
         "PHONE_NUMBER_NOT_VERIFIED": "Phone number not verified",
+        "PHONE_NUMBER_PENDING_VERIFICATION": "Phone number requires account ownership proof",
+        "PHONE_NUMBER_CANNOT_BE_SET": "Phone number can only be set by verifying it",
         "PHONE_NUMBER_CANNOT_BE_UPDATED": "Phone number cannot be updated",
         "SEND_OTP_NOT_IMPLEMENTED": "sendOTP not implemented",
         "TOO_MANY_ATTEMPTS": "Too many attempts",
@@ -746,7 +779,9 @@ async def test_corrupt_attempt_counter_counts_as_zero():
     phone = "+251900000077"
     async with make_client(auth) as client:
         await send_otp(client, phone)
-        row = await auth.adapter.find_one("verification", [Where("identifier", phone)])
+        row = await auth.adapter.find_one(
+            "verification", [Where("identifier", f"phone-number-otp-{phone}")]
+        )
         assert row is not None
         await auth.adapter.update(
             "verification", [Where("id", row["id"])], {"value": f"{otp['code']}:garbage"}
@@ -755,7 +790,9 @@ async def test_corrupt_attempt_counter_counts_as_zero():
             f"{BASE}/phone-number/verify", json={"phoneNumber": phone, "code": "000000"}
         )
         assert wrong.status_code == 400
-        rearmed = await auth.adapter.find_one("verification", [Where("identifier", phone)])
+        rearmed = await auth.adapter.find_one(
+            "verification", [Where("identifier", f"phone-number-otp-{phone}")]
+        )
         assert rearmed is not None and rearmed["value"] == f"{otp['code']}:1"
 
 
@@ -783,7 +820,12 @@ async def test_consume_phone_number_otp_server_only():
     async with make_client(auth) as client:
         await send_otp(client, phone)
         assert await plugin.consume_phone_number_otp(phone, otp["code"]) == {"status": True}
-        assert await auth.adapter.find_one("verification", [Where("identifier", phone)]) is None
+        assert (
+            await auth.adapter.find_one(
+                "verification", [Where("identifier", f"phone-number-otp-{phone}")]
+            )
+            is None
+        )
         assert await auth.adapter.find_one("user", [Where("phoneNumber", phone)]) is None
         again = await client.post(
             f"{BASE}/phone-number/consume-otp", json={"phoneNumber": phone, "code": "1"}

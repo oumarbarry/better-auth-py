@@ -604,7 +604,7 @@ async def handle_oauth_user_info(
         if selected_user:
             user = await ctx.adapter.find_one("user", [Where("id", selected_user["userId"])])
         else:
-            user = await ctx.adapter.find_one("user", [Where("email", email)]) if email else None
+            user = await ctx.internal.find_user_by_email(email) if email else None
     except Exception:
         raise _database_error(ctx) from None
     if selected_user and user is None:
@@ -780,7 +780,10 @@ async def _dispatch_verification_email(
         return
     try:
         token = sign_email_verification_token(
-            ctx.auth.secret, user["email"], expires_in=cfg.expires_in
+            ctx.auth.secret,
+            user["email"],
+            expires_in=cfg.expires_in,
+            extra_payload={"userId": user["id"]},
         )
         url = (
             f"{ctx.auth.base_url}{ctx.auth.base_path}/verify-email"

@@ -521,7 +521,17 @@ async def test_verify_email_legacy_update_branch():
         await auth.adapter.update(
             "user", [Where("id", data["user"]["id"])], {"emailVerified": True}
         )
+        # a link minted before 1.1.1 names no account and is refused
         token = sign_email_verification_token(auth.secret, SIGNUP["email"], update_to=NEW_EMAIL)
+        response = await client.get(f"/api/auth/verify-email?token={token}")
+        assert (response.status_code, response.json()["code"]) == (401, "INVALID_TOKEN")
+
+        token = sign_email_verification_token(
+            auth.secret,
+            SIGNUP["email"],
+            update_to=NEW_EMAIL,
+            extra_payload={"userId": data["user"]["id"]},
+        )
         response = await client.get(f"/api/auth/verify-email?token={token}")
         assert response.status_code == 200
         assert response.json()["user"]["email"] == NEW_EMAIL
