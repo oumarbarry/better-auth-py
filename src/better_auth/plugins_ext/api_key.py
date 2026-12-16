@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import math
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
@@ -39,7 +40,18 @@ from ..ip import get_request_ip
 from ..plugins import HookSet, Plugin, PluginHook, Route
 from ..schema import Field, Schema
 from ..session import get_session, utcnow
-from ..types import APIError, AuthResponse, Ctx
+from ..types import APIError, AuthResponse, Ctx, query_int
+
+logger = logging.getLogger("better_auth")
+
+_BODY_TYPES: dict[str, Any] = {
+    "keyId": str,
+    "configId": str,
+    "name": str,
+    "prefix": str,
+    "enabled": bool,
+    "expiresIn": (int, float),
+}
 
 # --- error codes (verbatim from error-codes.ts) --------------------------------------
 
@@ -393,7 +405,7 @@ class ApiKeyPlugin(Plugin):
         return await self._create(ctx, body, server=True)
 
     async def _route_create(self, ctx: Ctx) -> AuthResponse:
-        return AuthResponse(body=await self._create(ctx, ctx.body(), server=False))
+        return AuthResponse(body=await self._create(ctx, ctx.body(_BODY_TYPES), server=False))
 
     async def _create(self, ctx: Ctx, body: dict[str, Any], *, server: bool) -> dict[str, Any]:
         opts = self._resolve_config(body.get("configId"))
@@ -485,7 +497,7 @@ class ApiKeyPlugin(Plugin):
                     "KEY_DISABLED_EXPIRATION",
                     API_KEY_ERROR_CODES["KEY_DISABLED_EXPIRATION"],
                 )
-            days = expires_in / (60 * 60 * 24)
+            days = min(expires_in, 10**12) / (60 * 60 * 24)  # an int can be too big to divide
             if opts.min_expires_in > days:
                 raise APIError(
                     400,
@@ -803,7 +815,7 @@ class ApiKeyPlugin(Plugin):
         return AuthResponse(body=_strip_key(api_key))
 
     async def _route_update(self, ctx: Ctx) -> AuthResponse:
-        return AuthResponse(body=await self._update(ctx, ctx.body(), server=False))
+        return AuthResponse(body=await self._update(ctx, ctx.body(_BODY_TYPES), server=False))
 
     async def update_api_key(self, ctx: Ctx, **body: Any) -> dict[str, Any]:
         return await self._update(ctx, body, server=True)
@@ -858,7 +870,7 @@ class ApiKeyPlugin(Plugin):
                     API_KEY_ERROR_CODES["KEY_DISABLED_EXPIRATION"],
                 )
             if expires_in is not None:
-                days = expires_in / (60 * 60 * 24)
+                days = min(expires_in, 10**12) / (60 * 60 * 24)  # an int can be too big to divide
                 if days < opts.min_expires_in:
                     raise APIError(
                         400,
@@ -911,8 +923,9 @@ class ApiKeyPlugin(Plugin):
 
         try:
             result = await ctx.adapter.update("apikey", [Where("id", api_key["id"])], new_values)
-        except Exception as e:  # storage error -> 500 with raw message (delete/update-api-key.ts)
-            raise APIError(500, "INTERNAL_SERVER_ERROR", str(e)) from e
+        except Exception as e:  # TS answers with the raw message, which here holds the SQL
+            logger.exception("Failed to update API key")
+            raise APIError(500, "INTERNAL_SERVER_ERROR", "Failed to update API key") from e
         new_row = result or api_key
         await _delete_all_expired(ctx)
         return _strip_key(new_row)
@@ -921,14 +934,15 @@ class ApiKeyPlugin(Plugin):
         session = await ctx.require_session()
         if session["user"].get("banned") is True:
             raise APIError(401, "USER_BANNED", API_KEY_ERROR_CODES["USER_BANNED"])
-        body = ctx.body()
+        body = ctx.body(_BODY_TYPES)
         api_key, _opts = await self._lookup_and_own(
             ctx, body.get("keyId", ""), body.get("configId"), session["user"]["id"], "delete"
         )
         try:
             await ctx.adapter.delete("apikey", [Where("id", api_key["id"])])
         except Exception as e:
-            raise APIError(500, "INTERNAL_SERVER_ERROR", str(e)) from e
+            logger.exception("Failed to delete API key")
+            raise APIError(500, "INTERNAL_SERVER_ERROR", "Failed to delete API key") from e
         await _delete_all_expired(ctx)
         return AuthResponse(body={"success": True})
 
@@ -937,8 +951,8 @@ class ApiKeyPlugin(Plugin):
         query = ctx.request.query
         config_id = query.get("configId")
         organization_id = query.get("organizationId")
-        limit = int(query["limit"]) if query.get("limit") else None
-        offset = int(query["offset"]) if query.get("offset") else None
+        limit = query_int(query, "limit")
+        offset = query_int(query, "offset")
 
         if organization_id:
             await self._check_org_permission(ctx, session["user"]["id"], organization_id, "read")

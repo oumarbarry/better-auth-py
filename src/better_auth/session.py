@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 from .adapters.base import Where
 from .crypto import generate_id, sign_value, unsign_value
 from .ip import get_request_ip
-from .types import AuthRequest
+from .types import APIError, AuthRequest
 
 if TYPE_CHECKING:
     from .auth import BetterAuth
@@ -115,8 +115,11 @@ async def create_session(
         "createdAt": now,
         "updatedAt": now,
     }
-    await auth.internal.create("session", session)  # routes through databaseHooks
-    signed = sign_value(auth.secret, session["token"])
+    created = await auth.internal.create("session", session, ctx=ctx)  # runs databaseHooks
+    if created is None:  # a before-hook refused it: hand out no cookie for it
+        raise APIError(401, "FAILED_TO_CREATE_SESSION", "Failed to create session")
+    session = {**session, **created}
+    signed = sign_value(auth.secret, str(session["token"]))
     if remember_me:
         cookies = [
             build_cookie(auth, signed, auth.session_options.expires_in),

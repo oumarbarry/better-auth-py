@@ -112,7 +112,7 @@ class SQLAlchemyAdapter(BaseAdapter):
                 args: list[Any] = [_col_type(name, spec)]
                 if spec.references is not None:
                     ref = spec.references
-                    on_delete = ref.on_delete.upper() if ref.on_delete else None
+                    on_delete = (ref.on_delete or "cascade").upper()  # TS get-migration.ts default
                     args.append(ForeignKey(f"{ref.model}.{ref.field}", ondelete=on_delete))
                 columns.append(
                     Column(
@@ -322,6 +322,8 @@ class SQLAlchemyAdapter(BaseAdapter):
             return None
         table = self._table(model)
         row = self._in(model, data, "update")
+        if not row:  # ``UPDATE ... SET`` with nothing after it is a syntax error
+            return await self.find_one(model, where)
         values = {k: _to_storage(v) for k, v in row.items()}
         cond = self._condition(table, where)
         stmt = table.update().values(**values)

@@ -60,7 +60,7 @@ from datetime import timedelta
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from ..access_control import ORG_DEFAULT_ROLES, AccessControl, Role
-from ..adapters.base import Where
+from ..adapters.base import BaseAdapter, Where
 from ..cookie_cache import set_cookie_cache_async
 from ..crypto import b64url_encode_nopad
 from ..endpoints import validate_email
@@ -68,7 +68,7 @@ from ..internal_adapter import _call_hook
 from ..plugins import Plugin, Route
 from ..schema import Field, Reference, Schema, filter_output_fields
 from ..session import cookie_name, refresh_session_cookie, utcnow
-from ..types import APIError, AuthResponse, Ctx
+from ..types import APIError, AuthResponse, Ctx, query_int
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -214,6 +214,22 @@ def _required_nonempty_str(body: dict[str, Any], key: str) -> str:
     return value
 
 
+#: the ones a single query-string value can answer (``in`` wants a list)
+_FILTER_OPERATORS = ("eq", "ne", "gt", "gte", "lt", "lte", "contains", "starts_with", "ends_with")
+
+_BODY_TYPES: dict[str, Any] = {
+    "organizationId": str,
+    "organizationSlug": str,
+    "teamId": (str, list),
+    "permission": dict,
+    "permissions": dict,
+}
+
+#: for reads that decide something (a limit, the last owner): the adapter's default page of
+#: 100 rows would hide the rest. TS has the same cap there.
+_NO_LIMIT = 2**31 - 1
+
+
 def parse_role_list(roles: Any) -> list[str]:
     """TS v1.7.30 ``parseRoleList`` (organization/roles.ts): the trimmed, non-empty role
     names of a comma-separated string or a list. Every comparison and every write of a role
@@ -297,7 +313,7 @@ async def has_permission(
         # until after those checks, so re-reading the DB yields the identical role set. Add the
         # cache back if per-request DB round-trips ever matter.
         rows = await ctx.adapter.find_many(
-            "organizationRole", [Where("organizationId", organization_id)]
+            "organizationRole", [Where("organizationId", organization_id)], limit=_NO_LIMIT
         )
         for row in rows:
             role_name = row["role"]
@@ -785,11 +801,23 @@ class OrganizationPlugin(Plugin):
                 await self._remove_team_member_row(ctx, team["id"], user_id)
 
     async def _delete_org(self, ctx: Ctx, org_id: str) -> None:
-        # ponytail: TS wraps this in a transaction for atomicity; MemoryAdapter isn't
-        # concurrent, so a plain cascade suffices — wrap it when a real adapter needs it.
-        await ctx.adapter.delete_many("member", [Where("organizationId", org_id)])
-        await ctx.adapter.delete_many("invitation", [Where("organizationId", org_id)])
-        await ctx.adapter.delete("organization", [Where("id", org_id)])
+        # TS leaves teams and roles to ``ON DELETE CASCADE``. Databases created before 1.1.1
+        # have none, where the organization's own delete then failed halfway.
+        async def delete(adapter: BaseAdapter) -> None:
+            in_org = [Where("organizationId", org_id)]
+            if self._teams_enabled:
+                teams = await adapter.find_many("team", in_org, limit=_NO_LIMIT)
+                if teams:
+                    ids = [team["id"] for team in teams]
+                    await adapter.delete_many("teamMember", [Where("teamId", ids, "in")])
+                await adapter.delete_many("team", in_org)
+            if self._dac_enabled:
+                await adapter.delete_many("organizationRole", in_org)
+            await adapter.delete_many("member", in_org)
+            await adapter.delete_many("invitation", in_org)
+            await adapter.delete("organization", [Where("id", org_id)])
+
+        await ctx.adapter.transaction(delete)
 
     # --- invitation adapter helpers (adapter.ts invitation methods) --------------------
 
@@ -828,7 +856,9 @@ class OrganizationPlugin(Plugin):
 
     async def _find_pending_invitations(self, ctx: Ctx, org_id: str) -> list[dict[str, Any]]:
         rows = await ctx.adapter.find_many(
-            "invitation", [Where("organizationId", org_id), Where("status", "pending")]
+            "invitation",
+            [Where("organizationId", org_id), Where("status", "pending")],
+            limit=_NO_LIMIT,
         )
         now = utcnow()
         return [self._filter_invitation(r) for r in rows if r["expiresAt"] > now]
@@ -908,16 +938,16 @@ class OrganizationPlugin(Plugin):
             raise APIError(401, "UNAUTHORIZED", "Not authenticated")
         return session
 
-    async def _org_limit_reached(self, user: dict[str, Any], user_orgs: list[Any]) -> bool:
+    async def _org_limit_reached(self, ctx: Ctx, user: dict[str, Any]) -> bool:
         limit = self.organization_limit
         if isinstance(limit, bool) or limit is None:
             return False  # bool isn't a numeric cap; None is unlimited
         if isinstance(limit, int):
-            return len(user_orgs) >= limit
+            return await ctx.adapter.count("member", [Where("userId", user["id"])]) >= limit
         return bool(await _maybe_await(limit(user)))  # callable(user) -> hasReached
 
     async def _create(self, ctx: Ctx) -> AuthResponse:
-        body = ctx.body()
+        body = ctx.body(_BODY_TYPES)
         name = _required_nonempty_str(body, "name")
         slug = _required_nonempty_str(body, "slug")
         metadata = body.get("metadata")
@@ -934,8 +964,7 @@ class OrganizationPlugin(Plugin):
         if not can_create:
             raise _err(403, "YOU_ARE_NOT_ALLOWED_TO_CREATE_A_NEW_ORGANIZATION")
 
-        user_orgs = await self._list_orgs(ctx, user["id"])
-        if await self._org_limit_reached(user, user_orgs):
+        if await self._org_limit_reached(ctx, user):
             raise _err(403, "YOU_HAVE_REACHED_THE_MAXIMUM_NUMBER_OF_ORGANIZATIONS")
 
         if await self._find_org_by_slug(ctx, slug):
@@ -1022,13 +1051,13 @@ class OrganizationPlugin(Plugin):
         return AuthResponse(body={**organization, "members": [member]})
 
     async def _check_slug(self, ctx: Ctx) -> AuthResponse:
-        slug = _required_str(ctx.body(), "slug")
+        slug = _required_str(ctx.body(_BODY_TYPES), "slug")
         if await self._find_org_by_slug(ctx, slug) is None:
             return AuthResponse(body={"status": True})
         raise _err(400, "ORGANIZATION_SLUG_ALREADY_TAKEN")
 
     async def _update(self, ctx: Ctx) -> AuthResponse:
-        body = ctx.body()
+        body = ctx.body(_BODY_TYPES)
         data = body.get("data")
         if not isinstance(data, dict):
             raise APIError(400, "INVALID_BODY", "data is required")
@@ -1087,7 +1116,7 @@ class OrganizationPlugin(Plugin):
                 404, "ORGANIZATION_DELETION_DISABLED", "Organization deletion is disabled"
             )
         session = await self._require_session(ctx)
-        org_id = ctx.body().get("organizationId")
+        org_id = ctx.body(_BODY_TYPES).get("organizationId")
         if not org_id:
             raise _err(400, "ORGANIZATION_NOT_FOUND")
         member = await self._find_member_by_org(ctx, session["user"]["id"], org_id)
@@ -1148,7 +1177,7 @@ class OrganizationPlugin(Plugin):
 
     async def _set_active(self, ctx: Ctx) -> AuthResponse:
         session = await self._require_session(ctx)
-        body = ctx.body()
+        body = ctx.body(_BODY_TYPES)
         token = session["session"]["token"]
         active_org = session["session"].get("activeOrganizationId")
         org_id = body.get("organizationId")
@@ -1221,13 +1250,15 @@ class OrganizationPlugin(Plugin):
 
     async def _leave(self, ctx: Ctx) -> AuthResponse:
         session = await self._require_session(ctx)
-        org_id = _required_str(ctx.body(), "organizationId")
+        org_id = _required_str(ctx.body(_BODY_TYPES), "organizationId")
         member = await self._find_member_by_org(ctx, session["user"]["id"], org_id)
         if member is None:
             raise _err(400, "MEMBER_NOT_FOUND")
         creator_role = self.creator_role or "owner"
         if creator_role in parse_role_list(member["role"]):
-            members = await ctx.adapter.find_many("member", [Where("organizationId", org_id)])
+            members = await ctx.adapter.find_many(
+                "member", [Where("organizationId", org_id)], limit=_NO_LIMIT
+            )
             owners = [m for m in members if creator_role in parse_role_list(m["role"])]
             if len(owners) <= 1:
                 raise _err(400, "YOU_CANNOT_LEAVE_THE_ORGANIZATION_AS_THE_ONLY_OWNER")
@@ -1249,6 +1280,8 @@ class OrganizationPlugin(Plugin):
             raise _err(400, "NO_ACTIVE_ORGANIZATION")
         if await self._find_member_by_org(ctx, session["user"]["id"], org_id) is None:
             raise _err(403, "YOU_ARE_NOT_A_MEMBER_OF_THIS_ORGANIZATION")
+        if query.get("filterOperator") not in (None, "", *_FILTER_OPERATORS):
+            raise APIError(400, "BAD_REQUEST", "Unknown filterOperator")
         member_filter = (
             {
                 "field": query["filterField"],
@@ -1261,8 +1294,8 @@ class OrganizationPlugin(Plugin):
         result = await self._list_members(
             ctx,
             org_id,
-            limit=int(query["limit"]) if query.get("limit") else None,
-            offset=int(query["offset"]) if query.get("offset") else None,
+            limit=query_int(query, "limit"),
+            offset=query_int(query, "offset"),
             sort_by=query.get("sortBy"),
             sort_order=query.get("sortDirection"),
             member_filter=member_filter,
@@ -1271,7 +1304,7 @@ class OrganizationPlugin(Plugin):
 
     async def _remove_member(self, ctx: Ctx) -> AuthResponse:
         session = await self._require_session(ctx)
-        body = ctx.body()
+        body = ctx.body(_BODY_TYPES)
         org_id = body.get("organizationId") or session["session"].get("activeOrganizationId")
         if not org_id:
             raise _err(400, "NO_ACTIVE_ORGANIZATION")
@@ -1292,8 +1325,10 @@ class OrganizationPlugin(Plugin):
             actor_roles = parse_role_list(actor["role"])
             if creator_role not in actor_roles:
                 raise _err(400, "YOU_CANNOT_LEAVE_THE_ORGANIZATION_AS_THE_ONLY_OWNER")
-            listed = await self._list_members(ctx, org_id)
-            owners = [m for m in listed["members"] if creator_role in parse_role_list(m["role"])]
+            members = await ctx.adapter.find_many(
+                "member", [Where("organizationId", org_id)], limit=_NO_LIMIT
+            )
+            owners = [m for m in members if creator_role in parse_role_list(m["role"])]
             if len(owners) <= 1:
                 raise _err(400, "YOU_CANNOT_LEAVE_THE_ORGANIZATION_AS_THE_ONLY_OWNER")
 
@@ -1335,7 +1370,7 @@ class OrganizationPlugin(Plugin):
 
     async def _update_member_role(self, ctx: Ctx) -> AuthResponse:
         session = await self._require_session(ctx)
-        body = ctx.body()
+        body = ctx.body(_BODY_TYPES)
         raw_role = body.get("role")
         if not raw_role:
             raise APIError(400, "INVALID_BODY", "role is required")
@@ -1369,7 +1404,9 @@ class OrganizationPlugin(Plugin):
             raise _err(403, "YOU_ARE_NOT_ALLOWED_TO_UPDATE_THIS_MEMBER")
 
         if updater_is_creator and actor["id"] == to_update["id"]:
-            members = await ctx.adapter.find_many("member", [Where("organizationId", org_id)])
+            members = await ctx.adapter.find_many(
+                "member", [Where("organizationId", org_id)], limit=_NO_LIMIT
+            )
             owners = [m for m in members if creator_role in parse_role_list(m["role"])]
             if len(owners) <= 1 and not is_setting_creator:
                 raise _err(400, "YOU_CANNOT_LEAVE_THE_ORGANIZATION_WITHOUT_AN_OWNER")
@@ -1441,7 +1478,7 @@ class OrganizationPlugin(Plugin):
 
     async def _has_permission(self, ctx: Ctx) -> AuthResponse:
         session = await self._require_session(ctx)
-        body = ctx.body()
+        body = ctx.body(_BODY_TYPES)
         org_id = body.get("organizationId") or session["session"].get("activeOrganizationId")
         if not org_id:
             raise _err(400, "NO_ACTIVE_ORGANIZATION")
@@ -1478,7 +1515,7 @@ class OrganizationPlugin(Plugin):
     async def _invite_member(self, ctx: Ctx) -> AuthResponse:
         session = await self._require_session(ctx)
         user = session["user"]
-        body = ctx.body()
+        body = ctx.body(_BODY_TYPES)
         org_id = body.get("organizationId") or session["session"].get("activeOrganizationId")
         if not org_id:
             raise _err(400, "ORGANIZATION_NOT_FOUND")
@@ -1569,13 +1606,9 @@ class OrganizationPlugin(Plugin):
                     raise _err(400, "TEAM_NOT_FOUND")
             if (self.teams or {}).get("maximum_members_per_team") is not None:
                 for tid in team_ids:
-                    team = await self._find_team_by_id(
-                        ctx, tid, org_id=org_id, include_members=True
-                    )
-                    if team is None:
-                        raise _err(400, "TEAM_NOT_FOUND")
                     resolved = await self._resolve_max_members_per_team(tid, org_id, session)
-                    if resolved is not None and len(team["members"]) >= resolved:
+                    size = await ctx.adapter.count("teamMember", [Where("teamId", tid)])
+                    if resolved is not None and size >= resolved:
                         raise _err(403, "TEAM_MEMBER_LIMIT_REACHED")
 
         invitation_data: dict[str, Any] = {"role": roles, "email": email, "organizationId": org_id}
@@ -1636,7 +1669,7 @@ class OrganizationPlugin(Plugin):
     async def _accept_invitation(self, ctx: Ctx) -> AuthResponse:
         session = await self._require_session(ctx)
         user = session["user"]
-        invitation_id = _required_str(ctx.body(), "invitationId")
+        invitation_id = _required_str(ctx.body(_BODY_TYPES), "invitationId")
         invitation = await self._find_invitation_by_id(ctx, invitation_id)
         if (
             invitation is None
@@ -1737,7 +1770,7 @@ class OrganizationPlugin(Plugin):
     async def _reject_invitation(self, ctx: Ctx) -> AuthResponse:
         session = await self._require_session(ctx)
         user = session["user"]
-        invitation_id = _required_str(ctx.body(), "invitationId")
+        invitation_id = _required_str(ctx.body(_BODY_TYPES), "invitationId")
         invitation = await self._find_invitation_by_id(ctx, invitation_id)
         # reject does not check expiry — only that it is still pending (TS parity).
         if invitation is None or invitation["status"] != "pending":
@@ -1763,7 +1796,7 @@ class OrganizationPlugin(Plugin):
     async def _cancel_invitation(self, ctx: Ctx) -> AuthResponse:
         session = await self._require_session(ctx)
         user = session["user"]
-        invitation_id = _required_str(ctx.body(), "invitationId")
+        invitation_id = _required_str(ctx.body(_BODY_TYPES), "invitationId")
         invitation = await self._find_invitation_by_id(ctx, invitation_id)
         if invitation is None:
             raise _err(400, "INVITATION_NOT_FOUND")
@@ -2141,7 +2174,7 @@ class OrganizationPlugin(Plugin):
 
     async def _create_team_route(self, ctx: Ctx) -> AuthResponse:
         session = await self._require_session(ctx)
-        body = ctx.body()
+        body = ctx.body(_BODY_TYPES)
         org_id = body.get("organizationId") or session["session"].get("activeOrganizationId")
         if not org_id:
             raise _err(400, "NO_ACTIVE_ORGANIZATION")
@@ -2158,9 +2191,9 @@ class OrganizationPlugin(Plugin):
         ):
             raise _err(403, "YOU_ARE_NOT_ALLOWED_TO_CREATE_TEAMS_IN_THIS_ORGANIZATION")
 
-        existing_teams = await self._list_teams(ctx, org_id)
         maximum = await self._resolve_maximum_teams(ctx, org_id, session)
-        if maximum and len(existing_teams) >= maximum:
+        existing = await ctx.adapter.count("team", [Where("organizationId", org_id)])
+        if maximum and existing >= maximum:
             raise _err(400, "YOU_HAVE_REACHED_THE_MAXIMUM_NUMBER_OF_TEAMS")
 
         organization = await self._find_org_by_id(ctx, org_id)
@@ -2194,7 +2227,7 @@ class OrganizationPlugin(Plugin):
 
     async def _update_team_route(self, ctx: Ctx) -> AuthResponse:
         session = await self._require_session(ctx)
-        body = ctx.body()
+        body = ctx.body(_BODY_TYPES)
         team_id = _required_str(body, "teamId")
         data = body.get("data")
         if not isinstance(data, dict):
@@ -2243,7 +2276,7 @@ class OrganizationPlugin(Plugin):
 
     async def _remove_team_route(self, ctx: Ctx) -> AuthResponse:
         session = await self._require_session(ctx)
-        body = ctx.body()
+        body = ctx.body(_BODY_TYPES)
         team_id = _required_str(body, "teamId")
         org_id = body.get("organizationId") or session["session"].get("activeOrganizationId")
         if not org_id:
@@ -2295,7 +2328,7 @@ class OrganizationPlugin(Plugin):
 
     async def _set_active_team_route(self, ctx: Ctx) -> AuthResponse:
         session = await self._require_session(ctx)
-        body = ctx.body()
+        body = ctx.body(_BODY_TYPES)
         token = session["session"]["token"]
 
         # explicit null → unset (only if there is an active team to clear)
@@ -2308,6 +2341,8 @@ class OrganizationPlugin(Plugin):
             return resp
 
         team_id = body.get("teamId")
+        if team_id is not None and not isinstance(team_id, str):
+            raise APIError(400, "INVALID_BODY", "teamId must be a string")
         if not team_id:
             active = session["session"].get("activeTeamId")
             if not active:
@@ -2400,7 +2435,7 @@ class OrganizationPlugin(Plugin):
 
     async def _add_team_member_route(self, ctx: Ctx) -> AuthResponse:
         session = await self._require_session(ctx)
-        body = ctx.body()
+        body = ctx.body(_BODY_TYPES)
         org_id = body.get("organizationId") or session["session"].get("activeOrganizationId")
         if not org_id:
             raise _err(400, "NO_ACTIVE_ORGANIZATION")
@@ -2459,7 +2494,7 @@ class OrganizationPlugin(Plugin):
 
     async def _remove_team_member_route(self, ctx: Ctx) -> AuthResponse:
         session = await self._require_session(ctx)
-        body = ctx.body()
+        body = ctx.body(_BODY_TYPES)
         org_id = body.get("organizationId") or session["session"].get("activeOrganizationId")
         if not org_id:
             raise _err(400, "NO_ACTIVE_ORGANIZATION")
@@ -2612,7 +2647,7 @@ class OrganizationPlugin(Plugin):
     async def _create_role(self, ctx: Ctx) -> AuthResponse:
         session = await self._require_session(ctx)
         user = session["user"]
-        body = ctx.body()
+        body = ctx.body(_BODY_TYPES)
         role_name = body.get("role")
         if not isinstance(role_name, str):
             raise APIError(400, "INVALID_BODY", "role is required")
@@ -2675,7 +2710,7 @@ class OrganizationPlugin(Plugin):
     async def _delete_role(self, ctx: Ctx) -> AuthResponse:
         session = await self._require_session(ctx)
         user = session["user"]
-        body = ctx.body()
+        body = ctx.body(_BODY_TYPES)
         org_id = body.get("organizationId") or session["session"].get("activeOrganizationId")
         if not org_id:
             raise _err(400, "NO_ACTIVE_ORGANIZATION")
@@ -2770,7 +2805,7 @@ class OrganizationPlugin(Plugin):
     async def _update_role(self, ctx: Ctx) -> AuthResponse:
         session = await self._require_session(ctx)
         user = session["user"]
-        body = ctx.body()
+        body = ctx.body(_BODY_TYPES)
         if self.ac is None:
             raise _err(501, "MISSING_AC_INSTANCE")
         org_id = body.get("organizationId") or session["session"].get("activeOrganizationId")

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
 import os
 from collections.abc import Awaitable, Callable, Mapping
@@ -30,7 +32,12 @@ from .crypto import hash_password, resolve_secret_config
 from .endpoints import ROUTES
 from .internal_adapter import InternalAdapter, VerificationOptions
 from .oauth import PROVIDER_REGISTRY, OAuthProvider
-from .origin import check_origin, matches_origin_pattern
+from .origin import (
+    _REQUEST_ORIGINS,
+    check_origin,
+    matches_origin_pattern,
+    resolve_trusted_origins,
+)
 from .plugins import Plugin
 from .rate_limit import RateLimiter
 from .schema import (
@@ -334,8 +341,8 @@ class BetterAuth:
         return cfg.domain or (urlsplit(self.base_url).hostname or None)
 
     def _sync_trusted_origins(self) -> list[str]:
-        """Base origin + static configured origins (callable form is resolved async in
-        the router middleware; the sync redirect-guard uses the static list only)."""
+        """Base origin + configured origins. The callable form is resolved once at request
+        entry (:meth:`_bind_trusted_origins`); outside a request only the base counts."""
         origins: list[str] = list(self._dynamic_origins)
         if self._dynamic_base_url is None:
             parts = urlsplit(self.base_url)
@@ -343,7 +350,22 @@ class BetterAuth:
                 origins.append(f"{parts.scheme}://{parts.netloc}")
         if not callable(self._trusted_origins):
             origins.extend(self._trusted_origins)
+        elif (bound := _REQUEST_ORIGINS.get()) is not None and bound[0] is self:
+            origins.extend(bound[1])
         return origins
+
+    @contextlib.asynccontextmanager
+    async def _bind_trusted_origins(self, request: AuthRequest):
+        """Resolve a callable ``trusted_origins`` for the request, so the redirect guards
+        of the endpoints see the same list as the origin check."""
+        if not callable(self._trusted_origins):
+            yield
+            return
+        token = _REQUEST_ORIGINS.set((self, await resolve_trusted_origins(self, request)))
+        try:
+            yield
+        finally:
+            _REQUEST_ORIGINS.reset(token)
 
     def is_trusted_url(self, url: str) -> bool:
         """Relative paths and URLs matching a base/trusted origin (wildcards honoured)."""
@@ -369,7 +391,7 @@ class BetterAuth:
         appending a check in ``init``."""
         for check in self.password_checks:
             await check(password, path)
-        return hash_password(password)
+        return await asyncio.to_thread(hash_password, password)  # scrypt: ~50 ms of CPU
 
     # --- dispatch ---------------------------------------------------------------------
 
@@ -380,7 +402,8 @@ class BetterAuth:
     async def handle(self, request: AuthRequest) -> AuthResponse:
         try:
             with self._bind_base_url(request):
-                return await self._dispatch(request)
+                async with self._bind_trusted_origins(request):
+                    return await self._dispatch(request)
         except APIError as error:
             return await self._on_api_error(request, error, error.status, error.code, error.message)
         except Exception as exc:

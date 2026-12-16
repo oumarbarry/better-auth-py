@@ -279,7 +279,7 @@ def _decode_sync(auth: BetterAuth, value: str) -> Decoded | None:
     if not isinstance(expires_at, (int, float)) or isinstance(expires_at, bool):
         return None
     expected = sign_hmac_b64url(auth.secret, _dumps({**payload, "expiresAt": expires_at}))
-    if not hmac.compare_digest(signature, expected):
+    if not hmac.compare_digest(signature.encode(), expected.encode()):
         return None
     parsed = parse_cookie_cache_payload(payload)
     return (parsed, expires_at) if parsed is not None else None

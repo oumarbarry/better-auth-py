@@ -54,9 +54,11 @@ async def _verified_domain_providers(
     """Persisted providers whose proven domain set covers ``domain`` (TS
     ``findVerifiedDomainProviders``, internal, never exposed as a route).
 
-    ponytail: one unbounded read; TS pages 100 rows at a time only because its adapters
-    cap ``findMany`` at 100 by default. Page here too if this table grows large."""
-    providers = await ctx.adapter.find_many(plugin.model_name, [Where("domainVerified", True)])
+    ponytail: one unbounded read; TS pages 100 rows at a time. Page here too if this table
+    grows large."""
+    providers = await ctx.adapter.find_many(
+        plugin.model_name, [Where("domainVerified", True)], limit=2**31 - 1
+    )
     return [p for p in providers if domain_matches(domain, p["domain"])]
 
 

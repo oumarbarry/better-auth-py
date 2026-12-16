@@ -123,11 +123,11 @@ class MemoryAdapter(BaseAdapter):
         if not where:  # fail-closed: bulk writes must use update_many
             return None
         row = self._in(model, data, "update")
-        for stored in self._store[model]:
-            if _matches(stored, where):
-                stored.update(row)
-                return self._out(model, dict(stored))
-        return None
+        # every match, like an SQL UPDATE; the first one is returned
+        matches = [stored for stored in self._store[model] if _matches(stored, where)]
+        for stored in matches:
+            stored.update(row)
+        return self._out(model, dict(matches[0])) if matches else None
 
     async def update_many(self, model: str, where: list[Where], data: dict[str, Any]) -> int:
         row = self._in(model, data, "update")

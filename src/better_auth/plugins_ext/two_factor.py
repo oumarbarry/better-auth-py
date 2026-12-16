@@ -25,6 +25,7 @@ the HTTP router (a POST to their path 404s), mirroring TS ``createAuthEndpoint.s
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import hmac
 import inspect
@@ -39,6 +40,7 @@ from ..crypto import (
     generate_random_string,
     generate_totp,
     otpauth_url,
+    same_text,
     sign_hmac_b64url,
     sign_value,
     symmetric_decrypt,
@@ -135,7 +137,7 @@ async def _password_valid(auth: BetterAuth, user_id: str, password: str) -> bool
     account = await _find_credential_account(auth, user_id)
     if not account or not account.get("password"):
         return False
-    return verify_password(account["password"], password)
+    return await asyncio.to_thread(verify_password, account["password"], password)
 
 
 #: the request's ``(required, trust cookie)``, see ``requires_second_factor``
@@ -448,9 +450,9 @@ class TwoFactorPlugin(Plugin):
     async def _compare_otp(self, stored: str, provided: str) -> bool:
         store = self._otp_store
         if store == "hashed":
-            return hmac.compare_digest(stored, default_key_hasher(provided))
+            return same_text(stored, default_key_hasher(provided))
         if isinstance(store, dict) and "hash" in store:
-            return hmac.compare_digest(stored, await _maybe_await(store["hash"](provided)))
+            return same_text(stored, await _maybe_await(store["hash"](provided)))
         if isinstance(store, dict) and "decrypt" in store:
             plain = await _maybe_await(store["decrypt"](stored))
             return hmac.compare_digest(plain.encode(), provided.encode())

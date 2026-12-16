@@ -164,7 +164,7 @@ async def get_provider(ctx: Ctx, provider_id: str | None) -> ProviderConfig | No
     """The registered provider for ``provider_id``, or None. A provider exposing an async
     ``ensure_ready(http) -> bool`` (generic-oauth discovery) is skipped while it cannot
     resolve its endpoints (TS v1.7.6 generic-oauth/index.ts:214-256, 5fe5bc21d)."""
-    provider = ctx.auth.social_providers.get(provider_id or "")
+    provider = ctx.auth.social_providers.get(provider_id) if isinstance(provider_id, str) else None
     if provider is None:
         return None
     ensure_ready = getattr(provider, "ensure_ready", None)

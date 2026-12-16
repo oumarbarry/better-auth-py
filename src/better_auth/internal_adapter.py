@@ -22,9 +22,11 @@ import json
 import logging
 import unicodedata
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from weakref import WeakValueDictionary
 
 from .adapters.base import BaseAdapter, Where
 from .crypto import b64url_encode_nopad, default_key_hasher, generate_id
@@ -33,6 +35,11 @@ from .secondary_storage import SecondaryStorage
 from .types import APIError, BetterAuthError
 
 logger = logging.getLogger("better_auth")
+
+#: ``(owner, after-hooks waiting for the commit)`` of the transaction in progress
+_AFTER_QUEUE: ContextVar[tuple[object, list[Callable[[], Awaitable[None]]]] | None] = ContextVar(
+    "_AFTER_QUEUE", default=None
+)
 
 DAY = 60 * 60 * 24
 
@@ -46,6 +53,10 @@ _warned_non_atomic_consume = False
 
 # A single database-hook entry: {model: {op: {"before"|"after": callable}}}.
 DatabaseHooks = dict[str, Any]
+
+
+class _DeleteVetoedError(Exception):
+    """A before-hook refused a user's deletion inside its transaction."""
 
 
 def _now() -> datetime:
@@ -252,10 +263,18 @@ class InternalAdapter:
         #: ``options.verification.storeInDatabase`` — keep the DB copy even when a
         #: secondary store is configured (default: secondary-only).
         self.verification_store_in_database = verification_store_in_database
-        #: non-None while inside ``transaction`` — after-hooks are deferred until commit
-        self._after_queue: list[Callable[[], Awaitable[None]]] | None = None
-        #: per-identifier locks serializing consume_verification_value (TS consume lock)
-        self._consume_locks: dict[str, asyncio.Lock] = {}
+        #: names this adapter (and its transaction copies) in ``_AFTER_QUEUE``
+        self._queue_owner: object = self
+        #: per-identifier locks serializing consume_verification_value (TS consume lock);
+        #: an entry lives as long as someone holds or waits for its lock
+        self._consume_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+
+    @property
+    def _after_queue(self) -> list[Callable[[], Awaitable[None]]] | None:
+        """Non-None while the current request is inside :meth:`transaction`: after-hooks
+        wait for the commit. Context-local, since requests run side by side."""
+        current = _AFTER_QUEUE.get()
+        return current[1] if current is not None and current[0] is self._queue_owner else None
 
     # --- with-hooks core ---------------------------------------------------------------
 
@@ -362,7 +381,8 @@ class InternalAdapter:
     async def _delete_many(self, model: str, where: list[Where], ctx: Any = None) -> int | None:
         """Rows deleted, or None when a before-hook aborted (TS ``deleteManyWithHooks``)."""
         try:
-            entities = await self.adapter.find_many(model, where)
+            # every row: the default page of 100 would leave the others without their hooks
+            entities = await self.adapter.find_many(model, where, limit=2**31 - 1)
         except Exception:
             entities = []
         for entity in entities:
@@ -401,8 +421,7 @@ class InternalAdapter:
     async def transaction(self, callback: Callable[[InternalAdapter], Awaitable[Any]]) -> Any:
         """Run ``callback`` in a DB transaction, flushing after-hooks once it commits."""
         outermost = self._after_queue is None
-        if outermost:
-            self._after_queue = []
+        queue: list[Callable[[], Awaitable[None]]] = []
 
         async def _cb(tx_adapter: BaseAdapter) -> Any:
             tx = InternalAdapter(
@@ -417,20 +436,18 @@ class InternalAdapter:
             )
             tx.hooks = self.hooks
             tx.validate_user_info = self.validate_user_info
-            tx._after_queue = self._after_queue
+            tx._queue_owner = self._queue_owner
             return await callback(tx)
 
+        if not outermost:
+            return await self.adapter.transaction(_cb)
+        token = _AFTER_QUEUE.set((self._queue_owner, queue))
         try:
             result = await self.adapter.transaction(_cb)
-        except Exception:
-            if outermost:
-                self._after_queue = None
-            raise
-        if outermost:
-            queued = self._after_queue or []
-            self._after_queue = None
-            for run in queued:
-                await run()
+        finally:
+            _AFTER_QUEUE.reset(token)
+        for run in queue:
+            await run()
         return result
 
     # --- user --------------------------------------------------------------------------
@@ -517,12 +534,18 @@ class InternalAdapter:
         # user owns its whole session cleanup, KV side included. The KV sessions seen
         # before the delete go only once the user row is actually gone, so a vetoing
         # before-hook keeps them and a session created by a later hook survives.
+        if self._after_queue is None:  # all or nothing: a refused delete keeps the account
+            with contextlib.suppress(_DeleteVetoedError):
+                await self.transaction(lambda tx: tx.delete_user(user_id, ctx=ctx))
+            return
         references = await self._active_session_references(user_id)
         if self._database_stores_sessions:
             await self._delete_many("session", [Where("userId", user_id)], ctx)
         await self._delete_many("account", [Where("userId", user_id)], ctx)
         if await self._delete("user", [Where("id", user_id)], ctx):
             await self._queue_cached_session_deletion(user_id, references)
+        elif await self.adapter.find_one("user", [Where("id", user_id)]) is not None:
+            raise _DeleteVetoedError  # roll back: the user keeps a way to sign in
 
     async def list_users(
         self,

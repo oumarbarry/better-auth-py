@@ -14,14 +14,19 @@ plugin for in-process/server use.
 
 from __future__ import annotations
 
-import hmac
 import inspect
 import logging
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from ..cookie_cache import set_cookie_cache_async
-from ..crypto import default_key_hasher, generate_otp, symmetric_decrypt, symmetric_encrypt
+from ..crypto import (
+    default_key_hasher,
+    generate_otp,
+    same_text,
+    symmetric_decrypt,
+    symmetric_encrypt,
+)
 from ..endpoints import require_fields, validate_email, validate_password
 from ..origin import validate_form_csrf
 from ..plugins import HookSet, Plugin, PluginHook, RateLimitRule
@@ -182,14 +187,14 @@ class EmailOTPPlugin(Plugin):
     async def _verify_stored(self, stored: str, otp: str) -> bool:
         store = self.store_otp
         if store == "encrypted":
-            return hmac.compare_digest(symmetric_decrypt(self.auth.secret, stored), otp)
+            return same_text(symmetric_decrypt(self.auth.secret, stored), otp)
         if store == "hashed":
-            return hmac.compare_digest(default_key_hasher(otp), stored)
+            return same_text(default_key_hasher(otp), stored)
         if isinstance(store, dict) and "hash" in store:
-            return hmac.compare_digest(await _maybe_await(store["hash"](otp)), stored)
+            return same_text(await _maybe_await(store["hash"](otp)), stored)
         if isinstance(store, dict) and "decrypt" in store:
-            return hmac.compare_digest(await _maybe_await(store["decrypt"](stored)), otp)
-        return hmac.compare_digest(otp, stored)
+            return same_text(await _maybe_await(store["decrypt"](stored)), otp)
+        return same_text(otp, stored)
 
     async def _retrieve(self, stored: str) -> str | None:
         """Plain-text OTP from a stored value, or None if unrecoverable (hashed/custom-hash)."""

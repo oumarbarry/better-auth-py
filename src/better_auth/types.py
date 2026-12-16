@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from datetime import datetime
-from http.cookies import SimpleCookie
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -53,6 +52,10 @@ def json_default(value: Any) -> str:
     raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
 
 
+def _refuse_constant(name: str) -> None:
+    raise ValueError(f"{name} is not JSON")
+
+
 def dump_json(body: Any) -> bytes:
     return json.dumps(body, default=json_default, separators=(",", ":")).encode()
 
@@ -72,23 +75,42 @@ class AuthRequest:
     url: str | None = None
 
     def cookies(self) -> dict[str, str]:
-        raw = self.headers.get("cookie", "")
-        if not raw:
-            return {}
-        jar: SimpleCookie = SimpleCookie()
-        jar.load(raw)
-        return {name: morsel.value for name, morsel in jar.items()}
+        """The request's cookies. Not ``http.cookies.SimpleCookie``: it stops at the first
+        pair it finds malformed, so another application's ``prefs={"theme":"dark"}`` on the
+        same domain would sign the user out."""
+        jar: dict[str, str] = {}
+        for pair in self.headers.get("cookie", "").split(";"):
+            name, separator, value = pair.partition("=")
+            value = value.strip()
+            if len(value) > 1 and value[0] == value[-1] == '"':
+                value = value[1:-1]
+            if separator and name.strip():
+                jar[name.strip()] = value
+        return jar
 
     def json(self) -> dict[str, Any]:
         if not self.body:
             return {}
         try:
-            data = json.loads(self.body)
-        except ValueError:
+            # JSON.parse has no NaN or Infinity either
+            data = json.loads(self.body, parse_constant=_refuse_constant)
+            if b"\\ud" in self.body.lower():  # half a surrogate pair: no database stores it
+                json.dumps(data, ensure_ascii=False).encode()
+        except (ValueError, RecursionError):
             raise APIError(400, "INVALID_BODY", "Invalid JSON body") from None
         if not isinstance(data, dict):
             raise APIError(400, "INVALID_BODY", "Expected a JSON object")
         return data
+
+
+def query_int(query: dict[str, str], name: str) -> int | None:
+    """``name`` as a whole number, None when it is absent or empty, 400 when it is not one."""
+    raw = query.get(name)
+    if not raw:
+        return None
+    if not (raw.isascii() and raw.isdigit() and len(raw) < 16):
+        raise APIError(400, "BAD_REQUEST", f"'{name}' must be a positive whole number")
+    return int(raw)
 
 
 @dataclass
@@ -134,9 +156,18 @@ class Ctx:
         """The InternalAdapter seam — core writes route through it so databaseHooks fire."""
         return self.auth.internal
 
-    def body(self) -> dict[str, Any]:
+    def body(self, types: dict[str, Any] | None = None) -> dict[str, Any]:
+        """The JSON body. ``types`` maps a field to the type(s) it must have when it is
+        there and not null; anything else answers 400 instead of failing in the database."""
         if self._body is None:
             self._body = self.request.json()
+        for name, expected in (types or {}).items():
+            value = self._body.get(name)
+            if value is None:
+                continue
+            is_bool = isinstance(value, bool)  # bool is an int in Python, not in JSON
+            if not isinstance(value, expected) or (is_bool and expected is not bool):
+                raise APIError(400, "INVALID_BODY", f"'{name}' has the wrong type")
         return self._body
 
     async def get_session(self) -> dict[str, Any] | None:

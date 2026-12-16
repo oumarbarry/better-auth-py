@@ -97,6 +97,11 @@ def dummy_verify(password: str) -> None:
     verify_password(_DUMMY_HASH, password)
 
 
+def same_text(a: str, b: str) -> bool:
+    """Constant-time equality; ``hmac.compare_digest`` refuses non-ASCII strings."""
+    return hmac.compare_digest(a.encode(), b.encode())
+
+
 def _signature(secret: str, value: str) -> str:
     digest = hmac.new(secret.encode(), value.encode(), hashlib.sha256).digest()
     return base64.b64encode(digest).decode()  # standard base64 WITH padding (44 chars)
@@ -127,7 +132,7 @@ def unsign_value(secret: str, signed: str) -> str | None:
     value, _, signature = decoded.rpartition(".")
     if not value or len(signature) != 44 or not signature.endswith("="):
         return None
-    if not hmac.compare_digest(signature, _signature(secret, value)):
+    if not same_text(signature, _signature(secret, value)):
         return None
     return value
 

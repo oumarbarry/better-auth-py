@@ -439,6 +439,7 @@ async def invalidate_refresh_family(ctx: Ctx, client_id: str, user_id: str) -> N
     refresh_rows = await ctx.adapter.find_many(
         "oauthRefreshToken",
         [Where("clientId", client_id), Where("userId", user_id)],
+        limit=2**31 - 1,  # the default page of 100 would leave later access tokens alive
     )
     if refresh_rows:
         await ctx.adapter.delete_many(

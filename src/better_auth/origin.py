@@ -13,7 +13,8 @@ from __future__ import annotations
 import inspect
 import ipaddress
 import re
-from typing import TYPE_CHECKING
+from contextvars import ContextVar
+from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qsl, unquote, urlsplit
 
 from .types import APIError, Ctx
@@ -195,6 +196,12 @@ def matches_origin_pattern(url: str, pattern: str, allow_relative: bool = False)
     return parsed[2] == parsed_pattern[2] or parsed[2].startswith(parsed_pattern[2] + "/")
 
 
+#: ``(auth, origins)`` a callable ``trusted_origins`` gave for the current request
+_REQUEST_ORIGINS: ContextVar[tuple[Any, list[str]] | None] = ContextVar(
+    "_REQUEST_ORIGINS", default=None
+)
+
+
 async def resolve_trusted_origins(auth: BetterAuth, request) -> list[str]:
     """Base-URL origin + configured origins (+ callable form, which may be async)."""
     # helpers.ts:108-133 — a dynamic baseURL contributes every allowed host (wildcards
@@ -217,7 +224,11 @@ async def resolve_trusted_origins(auth: BetterAuth, request) -> list[str]:
 
 
 async def is_trusted_origin(auth: BetterAuth, request, url: str, *, allow_relative: bool) -> bool:
-    origins = await resolve_trusted_origins(auth, request)
+    bound = _REQUEST_ORIGINS.get()
+    if bound is not None and bound[0] is auth:
+        origins = bound[1]
+    else:
+        origins = await resolve_trusted_origins(auth, request)
     return any(matches_origin_pattern(url, o, allow_relative) for o in origins)
 
 
@@ -335,13 +346,17 @@ def _should_skip_origin_check(auth: BetterAuth, path: str) -> bool:
 def _body_for_origin_check(ctx: Ctx) -> dict[str, object]:
     """TS parses the body per content-type, so a form-encoded POST (e.g. an OAuth
     ``response_mode=form_post`` callback) simply has no ``callbackURL`` — it must not
-    die with INVALID_BODY here. Parse forms; keep strict JSON errors for JSON."""
+    die with INVALID_BODY here. The endpoints read JSON whatever the content type says, so
+    a JSON body announced as a form is checked as the JSON they will read."""
     request = ctx.request
     if not request.body:
         return {}
     content_type = (request.headers.get("content-type") or "").split(";")[0].strip().lower()
     if content_type == "application/x-www-form-urlencoded":
-        return dict(parse_qsl(request.body.decode("utf-8", "replace")))
+        try:
+            return ctx.body()
+        except APIError:
+            return dict(parse_qsl(request.body.decode("utf-8", "replace")))
     return ctx.body()
 
 

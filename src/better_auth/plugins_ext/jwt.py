@@ -465,7 +465,7 @@ class JWTPlugin(Plugin):
         if self.define_payload is not None:
             base = await _maybe_await(self.define_payload(session))
         else:
-            base = session["user"]
+            base = self.auth.parse_user_output(session["user"])
         sub = None
         if self.get_subject is not None:
             sub = await _maybe_await(self.get_subject(session))

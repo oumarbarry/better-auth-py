@@ -127,7 +127,12 @@ class OneTimeTokenPlugin(Plugin):
         if session is None:
             raise APIError(400, "BAD_REQUEST", "Session not found")
 
-        response = AuthResponse(body=session)
+        response = AuthResponse(
+            body={
+                "session": ctx.auth.parse_session_output(session["session"]),
+                "user": ctx.auth.parse_user_output(session["user"]),
+            }
+        )
         if not self.disable_set_session_cookie:
             response.set_cookie(
                 refresh_session_cookie(ctx.auth, ctx.request, session["session"]["token"])

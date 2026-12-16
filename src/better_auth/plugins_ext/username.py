@@ -28,6 +28,7 @@ write. On ``/update-user`` the core already carries the fields through
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import re
 from collections.abc import Callable
@@ -61,7 +62,7 @@ ERROR_CODES: dict[str, str] = {
 # TS validates + normalizes in the HTTP before-hooks for these paths, so the
 # databaseHooks skip validation there to avoid double work (index.ts:145).
 _HTTP_HOOK_PATHS = ("/sign-up/email", "/update-user")
-_DEFAULT_USERNAME_RE = re.compile(r"^[a-zA-Z0-9_.]+$")
+_DEFAULT_USERNAME_RE = re.compile(r"^[a-zA-Z0-9_.]+\Z")
 
 
 async def _maybe_await(value: Any) -> Any:
@@ -341,6 +342,8 @@ class UsernamePlugin(Plugin):
                 401, "INVALID_USERNAME_OR_PASSWORD", ERROR_CODES["INVALID_USERNAME_OR_PASSWORD"]
             )
         password = body["password"]
+        if not isinstance(body["username"], str) or not isinstance(password, str):
+            raise APIError(400, "INVALID_BODY", "'username' and 'password' must be strings")
         username = (
             self._normalize(body["username"])
             if self._vo("username") == "pre-normalization"
@@ -357,7 +360,7 @@ class UsernamePlugin(Plugin):
         user = await ctx.adapter.find_one("user", [Where("username", self._normalize(username))])
         if user is None:
             # hash a dummy password so the response time doesn't reveal valid usernames
-            dummy_verify(password)
+            await asyncio.to_thread(dummy_verify, password)
             raise APIError(
                 401, "INVALID_USERNAME_OR_PASSWORD", ERROR_CODES["INVALID_USERNAME_OR_PASSWORD"]
             )
@@ -365,10 +368,11 @@ class UsernamePlugin(Plugin):
             "account", [Where("userId", user["id"]), Where("providerId", "credential")]
         )
         if account is None or not account.get("password"):
+            await asyncio.to_thread(dummy_verify, password)
             raise APIError(
                 401, "INVALID_USERNAME_OR_PASSWORD", ERROR_CODES["INVALID_USERNAME_OR_PASSWORD"]
             )
-        if not verify_password(account["password"], password):
+        if not await asyncio.to_thread(verify_password, account["password"], password):
             raise APIError(
                 401, "INVALID_USERNAME_OR_PASSWORD", ERROR_CODES["INVALID_USERNAME_OR_PASSWORD"]
             )
@@ -416,7 +420,7 @@ class UsernamePlugin(Plugin):
         return response
 
     async def _is_available(self, ctx: Ctx) -> dict[str, Any]:
-        body = ctx.body()
+        body = ctx.body({"username": str})
         username = body.get("username")
         if not username:
             raise APIError(422, "INVALID_USERNAME", ERROR_CODES["INVALID_USERNAME"])

@@ -14,13 +14,14 @@ gets ``None`` and is rejected — so one code can never satisfy two verification
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import logging
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from ..adapters.base import Where
-from ..crypto import generate_otp, verify_password
+from ..crypto import dummy_verify, generate_otp, verify_password
 from ..endpoints import assert_password_not_too_long, validate_password
 from ..plugins import HookSet, Plugin, PluginHook, RateLimitRule, Route
 from ..schema import Field, Schema
@@ -325,6 +326,7 @@ class PhoneNumberPlugin(Plugin):
 
         user = await ctx.adapter.find_one("user", [Where("phoneNumber", phone)])
         if user is None:
+            await asyncio.to_thread(dummy_verify, password)  # no timing hint on who exists
             raise _err("INVALID_PHONE_NUMBER_OR_PASSWORD", 401)
 
         if self.require_verification and not user.get(_VERIFIED_FIELD):
@@ -346,7 +348,7 @@ class PhoneNumberPlugin(Plugin):
             raise _err("INVALID_PHONE_NUMBER_OR_PASSWORD", 401)
         if not account.get("password"):
             raise _err("UNEXPECTED_ERROR", 401)
-        if not verify_password(account["password"], password):
+        if not await asyncio.to_thread(verify_password, account["password"], password):
             raise _err("INVALID_PHONE_NUMBER_OR_PASSWORD", 401)
 
         remember_me = body.get("rememberMe") is not False

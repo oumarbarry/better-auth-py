@@ -104,6 +104,22 @@ def _not_found() -> APIError:
     return APIError(404, "USER_NOT_FOUND", "User not found")
 
 
+def _filter_value(ctx: Ctx, name: str, value: str) -> Any:
+    """The query string's text as the column's type: SQL compares no boolean, number or date
+    with a string."""
+    field = ctx.auth.schema["user"].get(name)
+    try:
+        if field is not None and field.type == "boolean" and value in ("true", "false"):
+            return value == "true"
+        if field is not None and field.type == "number":
+            return float(value)
+        if field is not None and field.type == "datetime":
+            return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        pass
+    return value
+
+
 def _parse_roles(roles: str | list[str]) -> str:
     return ",".join(roles) if isinstance(roles, list) else roles
 
@@ -447,7 +463,7 @@ class AdminPlugin(Plugin):
             where.append(
                 Where(
                     q.get("filterField") or "email",
-                    q["filterValue"],
+                    _filter_value(ctx, q.get("filterField") or "email", q["filterValue"]),
                     q.get("filterOperator") or "eq",
                 )
             )

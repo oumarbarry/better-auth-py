@@ -40,23 +40,29 @@ _HEADER_RE = re.compile(
     r"^(?:([a-zA-Z][a-zA-Z0-9+.-]*)://)?(\S+) "
     r"wants you to sign in with your Ethereum account:$"
 )
-_ADDRESS_RE = re.compile(r"^0x[a-fA-F0-9]{40}$")
+_ADDRESS_RE = re.compile(r"^0x[a-fA-F0-9]{40}\Z")
 _FIELD_RE = re.compile(r"^([A-Za-z ]+): (.*)$")
 
 # TS v1.7.6 index.ts:43-59: nonces are stored under ``siwe:<nonce>`` and must be
 # ERC-4361 nonces short enough for a 255-character verification identifier.
 _NONCE_PREFIX = "siwe:"
 _NONCE_MAX_LENGTH = 255 - len(_NONCE_PREFIX)
-_NONCE_RE = re.compile(r"^[a-zA-Z0-9]+$")
+_NONCE_RE = re.compile(r"^[a-zA-Z0-9]+\Z")
 # Pre-1.7 body fields, accepted and ignored only with ``accept_legacy_wallet_fields``.
 _LEGACY_FIELDS = frozenset({"walletAddress", "address", "chainId"})
 #: TS ``createPlaceholderEmail`` domain (core/utils/email.ts, RFC 6761 section 6.4).
 _PLACEHOLDER_EMAIL_DOMAIN = "placeholder.invalid"
-_MISMATCH = APIError(
-    401,
-    "UNAUTHORIZED_SIWE_MESSAGE_MISMATCH",
-    "Unauthorized: SIWE message does not match the expected nonce, domain, address, or chain ID",
-)
+
+
+def _mismatch() -> APIError:
+    """A new one each time: a shared exception keeps the traceback, hence the request, of
+    every raise alive."""
+    return APIError(
+        401,
+        "UNAUTHORIZED_SIWE_MESSAGE_MISMATCH",
+        "Unauthorized: SIWE message does not match the expected nonce, domain, address, "
+        "or chain ID",
+    )
 
 
 @dataclass
@@ -314,7 +320,7 @@ class SiwePlugin(Plugin):
             # from the signed message (TS v1.7.6 index.ts:126-138).
             parsed = parse_siwe_message(message)
             if not _is_valid_nonce(parsed.nonce):
-                raise _MISMATCH
+                raise _mismatch()
             nonce = parsed.nonce
             # Atomically consume the single-use nonce before any signature work or
             # state mutation: the first concurrent request wins, every racer gets
@@ -341,7 +347,7 @@ class SiwePlugin(Plugin):
                 normalize_siwe_domain(parsed.domain) == normalize_siwe_domain(self.domain)
             )
             if not wallet_address or chain_id is None or chain_id <= 0 or not domain_matches:
-                raise _MISMATCH
+                raise _mismatch()
 
             now = utcnow()
             if parsed.expiration_time:

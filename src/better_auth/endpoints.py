@@ -54,13 +54,15 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("better_auth")
 
-EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+\Z")
 
 
 def require_fields(body: dict[str, Any], *names: str) -> None:
     for name in names:
         if body.get(name) in (None, ""):
             raise APIError(400, "INVALID_BODY", f"'{name}' is required")
+        if not isinstance(body[name], str):
+            raise APIError(400, "INVALID_BODY", f"'{name}' must be a string")
 
 
 def validate_email(email: str) -> str:
@@ -145,6 +147,7 @@ async def sign_up_email(ctx: Ctx) -> AuthResponse:
     require_fields(body, "name", "email", "password")
     email = validate_email(body["email"])
     validate_password(ctx, body["password"])
+    extra = ctx.auth.parse_user_input(body, "create")  # configured additionalFields
 
     # sign-up.ts:235 — enumeration protection: when verification is required or
     # auto-sign-in is disabled, an existing email must be indistinguishable from
@@ -157,6 +160,7 @@ async def sign_up_email(ctx: Ctx) -> AuthResponse:
         if should_return_generic_duplicate:
             now = utcnow()
             synthetic_user = {
+                **extra,
                 "id": generate_id(),
                 "name": body["name"],
                 "email": email,
@@ -177,6 +181,7 @@ async def sign_up_email(ctx: Ctx) -> AuthResponse:
     # leave an orphaned user row (TS sign-up.ts hashes first)
     password_hash = await ctx.auth.hash_password_checked(body["password"], ctx.request.path)
     user = {
+        **extra,
         "id": generate_id(),
         "name": body["name"],
         "email": email,
@@ -245,13 +250,13 @@ async def sign_in_email(ctx: Ctx) -> AuthResponse:
 
     user = await ctx.internal.find_user_by_email(email)
     if user is None:
-        dummy_verify(password)  # timing equalization, like better-auth
+        await asyncio.to_thread(dummy_verify, password)  # timing equalization, like better-auth
         raise APIError(401, "INVALID_EMAIL_OR_PASSWORD", "Invalid email or password")
     account = await _credential_account(ctx, user["id"])
     if account is None or not account.get("password"):
-        dummy_verify(password)
+        await asyncio.to_thread(dummy_verify, password)
         raise APIError(401, "INVALID_EMAIL_OR_PASSWORD", "Invalid email or password")
-    if not verify_password(account["password"], password):
+    if not await asyncio.to_thread(verify_password, account["password"], password):
         raise APIError(401, "INVALID_EMAIL_OR_PASSWORD", "Invalid email or password")
 
     if ctx.auth.email_and_password.require_email_verification and not user["emailVerified"]:
@@ -404,7 +409,7 @@ async def list_sessions(ctx: Ctx) -> AuthResponse:
         "session",
         [Where("userId", result["user"]["id"]), Where("expiresAt", utcnow(), "gt")],
     )
-    return AuthResponse(body=sessions)
+    return AuthResponse(body=[ctx.auth.parse_session_output(s) for s in sessions])
 
 
 async def revoke_session(ctx: Ctx) -> AuthResponse:
@@ -415,24 +420,25 @@ async def revoke_session(ctx: Ctx) -> AuthResponse:
     require_fields(body, "token")
     session = await ctx.adapter.find_one("session", [Where("token", body["token"])])
     if session is not None and session["userId"] == result["user"]["id"]:
-        await ctx.adapter.delete_many("session", [Where("token", body["token"])])
+        await ctx.internal.delete_many("session", [Where("token", body["token"])], ctx=ctx)
     return AuthResponse(body={"status": True})
 
 
 async def revoke_sessions(ctx: Ctx) -> AuthResponse:
     result = await ctx.require_authoritative_session()
-    await ctx.adapter.delete_many("session", [Where("userId", result["user"]["id"])])
+    await ctx.internal.delete_many("session", [Where("userId", result["user"]["id"])], ctx=ctx)
     return AuthResponse(body={"status": True})
 
 
 async def revoke_other_sessions(ctx: Ctx) -> AuthResponse:
     result = await ctx.require_authoritative_session()
-    await ctx.adapter.delete_many(
+    await ctx.internal.delete_many(
         "session",
         [
             Where("userId", result["user"]["id"]),
             Where("token", result["session"]["token"], "ne"),
         ],
+        ctx=ctx,
     )
     return AuthResponse(body={"status": True})
 
@@ -507,7 +513,7 @@ async def change_password(ctx: Ctx) -> AuthResponse:
     account = await _credential_account(ctx, user["id"])
     if account is None or not account.get("password"):
         raise APIError(400, "CREDENTIAL_ACCOUNT_NOT_FOUND", "Credential account not found")
-    if not verify_password(account["password"], body["currentPassword"]):
+    if not await asyncio.to_thread(verify_password, account["password"], body["currentPassword"]):
         raise APIError(400, "INVALID_PASSWORD", "Invalid password")
 
     await ctx.internal.update(
@@ -586,7 +592,7 @@ async def verify_password_handler(ctx: Ctx) -> AuthResponse:
     account = await _credential_account(ctx, result["user"]["id"])
     if account is None or not account.get("password"):
         raise APIError(400, "CREDENTIAL_ACCOUNT_NOT_FOUND", "Credential account not found")
-    if not verify_password(account["password"], body["password"]):
+    if not await asyncio.to_thread(verify_password, account["password"], body["password"]):
         raise APIError(400, "INVALID_PASSWORD", "Invalid password")
     return AuthResponse(body={"status": True})
 
@@ -602,6 +608,8 @@ async def request_password_reset(ctx: Ctx) -> AuthResponse:
     if cfg.send_reset_password is None:
         raise APIError(400, "RESET_PASSWORD_NOT_ENABLED", "Reset password isn't enabled")
 
+    redirect_to = body.get("redirectTo") or "/"
+    ctx.auth.ensure_trusted_url(redirect_to)  # before the lookup: a refusal names nobody
     user = await ctx.internal.find_user_by_email(body["email"])
     if user is None:
         # constant response — no user enumeration
@@ -615,8 +623,6 @@ async def request_password_reset(ctx: Ctx) -> AuthResponse:
             "expiresAt": utcnow() + timedelta(seconds=cfg.reset_password_token_expires_in),
         }
     )
-    redirect_to = body.get("redirectTo") or "/"
-    ctx.auth.ensure_trusted_url(redirect_to)
     url = (
         f"{ctx.auth.base_url}{ctx.auth.base_path}/reset-password/{token}"
         f"?callbackURL={quote(redirect_to, safe='')}"
@@ -1035,7 +1041,7 @@ async def delete_user(ctx: Ctx) -> AuthResponse:
         account = await _credential_account(ctx, user["id"])
         if account is None or not account.get("password"):
             raise APIError(400, "CREDENTIAL_ACCOUNT_NOT_FOUND", "Credential account not found")
-        if not verify_password(account["password"], body["password"]):
+        if not await asyncio.to_thread(verify_password, account["password"], body["password"]):
             raise APIError(400, "INVALID_PASSWORD", "Invalid password")
 
     if body.get("token"):
