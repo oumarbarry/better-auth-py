@@ -372,6 +372,15 @@ class OrganizationPlugin(Plugin):
     def _extra(self, model: str) -> dict[str, Field]:
         return dict(self._additional_fields.get(model, {}))
 
+    def _client_fields(self, model: str, data: dict[str, Any]) -> dict[str, Any]:
+        """The configured additionalFields a client may set, taken from its payload
+        (``input=False`` ones are skipped; the adapter applies their default)."""
+        return {
+            key: data[key]
+            for key, field in self._extra(model).items()
+            if key in data and field.input is not False
+        }
+
     def _build_schema(self) -> Schema:
         return {
             "organization": {
@@ -926,9 +935,7 @@ class OrganizationPlugin(Plugin):
             org_data["logo"] = body["logo"]
         if metadata is not None:
             org_data["metadata"] = metadata
-        for key in self._extra("organization"):
-            if key in body:
-                org_data[key] = body[key]
+        org_data.update(self._client_fields("organization", body))
 
         merged = await self._run_before_hook(
             "before_create_organization", {"organization": org_data, "user": user}
@@ -1024,8 +1031,10 @@ class OrganizationPlugin(Plugin):
             and not isinstance(data["metadata"], dict)
         ):
             raise APIError(400, "INVALID_BODY", "metadata must be an object")
-        allowed = {"name", "slug", "logo", "metadata", *self._extra("organization")}
-        data = {k: v for k, v in data.items() if k in allowed}
+        data = {
+            **{k: data[k] for k in ("name", "slug", "logo", "metadata") if k in data},
+            **self._client_fields("organization", data),
+        }
 
         session = await self._require_session(ctx)
         org_id = body.get("organizationId") or session["session"].get("activeOrganizationId")
@@ -1551,9 +1560,7 @@ class OrganizationPlugin(Plugin):
                         raise _err(403, "TEAM_MEMBER_LIMIT_REACHED")
 
         invitation_data: dict[str, Any] = {"role": roles, "email": email, "organizationId": org_id}
-        for key in self._extra("invitation"):
-            if key in body:
-                invitation_data[key] = body[key]
+        invitation_data.update(self._client_fields("invitation", body))
         merged = await self._run_before_hook(
             "before_create_invitation",
             {
@@ -2116,7 +2123,7 @@ class OrganizationPlugin(Plugin):
         if organization is None:
             raise _err(400, "ORGANIZATION_NOT_FOUND")
 
-        extra = {k: v for k, v in body.items() if k in self._extra("team")}
+        extra = self._client_fields("team", body)
         team_data = {
             "name": name,
             "organizationId": org_id,
@@ -2168,7 +2175,9 @@ class OrganizationPlugin(Plugin):
         organization = await self._find_org_by_id(ctx, org_id)
         if organization is None:
             raise _err(400, "ORGANIZATION_NOT_FOUND")
-        updates = {k: v for k, v in data.items() if k not in ("organizationId", "id")}
+        updates = self._client_fields("team", data)
+        if "name" in data:
+            updates["name"] = _required_str(data, "name")
         merged = await self._run_before_hook(
             "before_update_team",
             {
@@ -2477,17 +2486,6 @@ class OrganizationPlugin(Plugin):
             return m
         return await _maybe_await(m(org_id))
 
-    def _role_additional_from_body(self, additional: dict[str, Any]) -> dict[str, Any]:
-        """Client-settable additionalFields present in the payload (``input:false`` skipped;
-        the adapter applies their default)."""
-        result: dict[str, Any] = {}
-        for key, field in self._extra("organizationRole").items():
-            if field.input is False:
-                continue
-            if key in additional:
-                result[key] = additional[key]
-        return result
-
     def _check_role_name_taken_by_predefined(self, role_name: str) -> None:
         if role_name in self._predefined_role_names():
             raise _err(400, "ROLE_NAME_IS_ALREADY_TAKEN")
@@ -2622,7 +2620,7 @@ class OrganizationPlugin(Plugin):
             "role": role_name,
             "permission": _json_dumps(permission),
             "createdAt": utcnow(),
-            **self._role_additional_from_body(additional),
+            **self._client_fields("organizationRole", additional),
         }
         created = await ctx.adapter.create("organizationRole", row)
         role_data = {**self._filter_role(created), "permission": permission}
@@ -2760,8 +2758,9 @@ class OrganizationPlugin(Plugin):
         new_permission = data.get("permission")
         new_role_name = data.get("roleName")
 
-        update_data = self._role_additional_from_body(
-            {k: v for k, v in data.items() if k not in ("permission", "roleName")}
+        update_data = self._client_fields(
+            "organizationRole",
+            {k: v for k, v in data.items() if k not in ("permission", "roleName")},
         )
         if new_permission is not None:
             self._check_invalid_resources(new_permission)

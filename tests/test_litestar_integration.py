@@ -157,12 +157,12 @@ def test_to_response_json_body_is_dumped():
     assert dict(response.encode_headers())[b"content-type"] == b"application/json"
 
 
-def test_to_auth_request_prefers_forwarded_ip():
+def test_to_auth_request_client_ip_is_the_socket_peer():
     request = RequestFactory().get(
         "/api/auth/get-session", headers={"X-Forwarded-For": "203.0.113.7, 10.0.0.1"}
     )
     auth_request = _to_auth_request(request, "/get-session", b"")
-    assert auth_request.client_ip == "203.0.113.7"
+    assert auth_request.client_ip == "test.org"
     assert auth_request.headers["x-forwarded-for"] == "203.0.113.7, 10.0.0.1"
     assert auth_request.path == "/get-session"
     # the absolute URL feeds the null-Origin inference (origin-check.ts:253-269)

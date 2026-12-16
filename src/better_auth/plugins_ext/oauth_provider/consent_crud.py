@@ -77,9 +77,13 @@ async def update_consent_endpoint(ctx: Ctx, opts: Any) -> dict[str, Any]:
         raise OAuthError(404, "not_found", "client not found")
 
     allowed_scopes = client.get("scopes") or getattr(opts, "scopes", None) or []
-    updates = dict(body.get("update") or {})
-    scopes = updates.get("scopes")
-    if scopes is not None and not all(sc in allowed_scopes for sc in scopes):
+    # Only the scopes are the user's to change. Writing the whole ``update`` object would
+    # let them move the consent to another user, who would then never be asked.
+    update = body.get("update")
+    scopes = update.get("scopes") if isinstance(update, dict) else None
+    if not isinstance(scopes, list) or not all(isinstance(sc, str) for sc in scopes):
+        raise APIError(400, "INVALID_BODY", "'update.scopes' must be a list of strings")
+    if not all(sc in allowed_scopes for sc in scopes):
         raise OAuthError(
             400,
             "invalid_request",
@@ -88,5 +92,5 @@ async def update_consent_endpoint(ctx: Ctx, opts: Any) -> dict[str, Any]:
 
     now = datetime.fromtimestamp(int(utcnow().timestamp()), tz=timezone.utc)
     return await ctx.adapter.update(
-        "oauthConsent", [Where("id", consent_id)], {**updates, "updatedAt": now}
+        "oauthConsent", [Where("id", consent_id)], {"scopes": scopes, "updatedAt": now}
     )

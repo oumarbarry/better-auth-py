@@ -32,8 +32,6 @@ how better-auth defends against CSRF on every framework.
 
 from __future__ import annotations
 
-import asyncio
-import threading
 from typing import Any
 
 try:
@@ -48,6 +46,7 @@ except ModuleNotFoundError as exc:  # pragma: no cover
 
 from ..auth import BetterAuth
 from ..types import AuthRequest, AuthResponse, dump_json
+from ._loop import LoopThread
 
 
 def _absolute_url(request: HttpRequest) -> str | None:
@@ -61,10 +60,8 @@ def _absolute_url(request: HttpRequest) -> str | None:
 
 def _to_auth_request(request: HttpRequest, path: str, body: bytes) -> AuthRequest:
     headers = {k.lower(): v for k, v in request.headers.items()}
+    # the socket peer; forwarded headers are client input, ``get_request_ip`` judges them
     client_ip = request.META.get("REMOTE_ADDR")
-    forwarded = headers.get("x-forwarded-for")
-    if forwarded:
-        client_ip = forwarded.split(",")[0].strip()
     return AuthRequest(
         method=request.method or "GET",
         path=path,
@@ -122,12 +119,7 @@ class BetterAuthDjango:
 
     def __init__(self, auth: BetterAuth):
         self.auth = auth
-        # ponytail: no close()/shutdown seam — the daemon thread lives with the
-        # process; add a close() method if teardown ever matters.
-        self._loop = asyncio.new_event_loop()
-        threading.Thread(
-            target=self._loop.run_forever, name="better-auth-django", daemon=True
-        ).start()
+        self._loop = LoopThread("better-auth-django")
 
         base = auth.base_path.strip("/")  # Django route patterns carry no leading slash
         route = f"{base}/<path:rest>" if base else "<path:rest>"
@@ -142,7 +134,7 @@ class BetterAuthDjango:
         self.urls = [path(route, handle, name="better-auth")]
 
     def _run(self, coro: Any) -> Any:
-        return asyncio.run_coroutine_threadsafe(coro, self._loop).result()
+        return self._loop.run(coro)
 
     def session(self, request: HttpRequest) -> dict[str, Any] | None:
         """Read the request's session: ``{"session": ..., "user": ...}`` or None."""

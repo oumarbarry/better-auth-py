@@ -21,8 +21,6 @@ Usage::
 
 from __future__ import annotations
 
-import asyncio
-import threading
 from typing import Any
 
 try:
@@ -34,14 +32,13 @@ except ModuleNotFoundError as exc:  # pragma: no cover
 
 from ..auth import BetterAuth
 from ..types import AuthRequest, AuthResponse, dump_json
+from ._loop import LoopThread
 
 
 def _to_auth_request(request: Any, path: str, body: bytes) -> AuthRequest:
     headers = {k.lower(): v for k, v in request.headers.items()}
+    # the socket peer; forwarded headers are client input, ``get_request_ip`` judges them
     client_ip = request.remote_addr
-    forwarded = headers.get("x-forwarded-for")
-    if forwarded:
-        client_ip = forwarded.split(",")[0].strip()
     return AuthRequest(
         method=request.method,
         path=path,
@@ -86,12 +83,7 @@ class BetterAuthFlask:
 
     def __init__(self, auth: BetterAuth):
         self.auth = auth
-        # ponytail: no close()/shutdown seam — the daemon thread lives with the
-        # process; add a close() method if teardown ever matters.
-        self._loop = asyncio.new_event_loop()
-        threading.Thread(
-            target=self._loop.run_forever, name="better-auth-flask", daemon=True
-        ).start()
+        self._loop = LoopThread("better-auth-flask")
 
         self.blueprint = Blueprint("better-auth", __name__)
         base = auth.base_path.rstrip("/")
@@ -102,7 +94,7 @@ class BetterAuthFlask:
             return _to_response(self._run(auth.handle(auth_request)))
 
     def _run(self, coro: Any) -> Any:
-        return asyncio.run_coroutine_threadsafe(coro, self._loop).result()
+        return self._loop.run(coro)
 
     def session(self) -> dict[str, Any] | None:
         """Read the current request's session: ``{"session": ..., "user": ...}`` or None."""

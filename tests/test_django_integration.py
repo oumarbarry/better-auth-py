@@ -199,7 +199,7 @@ def test_loop_persists_across_requests():
         session = response.json()
         assert session is not None
         assert session["user"]["email"] == SIGNUP["email"]
-        assert ba._run(running_loop()) is first_loop is ba._loop
+        assert ba._run(running_loop()) is first_loop
     finally:
         ba._run(engine.dispose())
 
@@ -247,12 +247,12 @@ def test_to_response_json_body_is_dumped():
     assert response["content-type"] == "application/json"
 
 
-def test_to_auth_request_prefers_forwarded_ip():
+def test_to_auth_request_client_ip_is_the_socket_peer():
     request = RequestFactory().get(
         "/api/auth/get-session", headers={"x-forwarded-for": "203.0.113.7, 10.0.0.1"}
     )
     auth_request = _to_auth_request(request, "/get-session", b"")
-    assert auth_request.client_ip == "203.0.113.7"
+    assert auth_request.client_ip == "127.0.0.1"
     assert auth_request.headers["x-forwarded-for"] == "203.0.113.7, 10.0.0.1"
     assert auth_request.path == "/get-session"
     # the absolute URL feeds the null-Origin inference (origin-check.ts:253-269)

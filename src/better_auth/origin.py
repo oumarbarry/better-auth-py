@@ -11,6 +11,7 @@ TS error codes.
 from __future__ import annotations
 
 import inspect
+import ipaddress
 import re
 from typing import TYPE_CHECKING
 from urllib.parse import parse_qsl, unquote, urlsplit
@@ -23,6 +24,7 @@ if TYPE_CHECKING:
 # trusted-origins.ts:4-6 (v1.7.6)
 _CONTROL_CHARACTER = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _ENCODED_PATH_SEPARATOR = re.compile(r"%2[fF]|%5[cC]")
+_IP_WILDCARD_HOST = re.compile(r"^(?=.*\d)[\d*?.]+\Z", re.ASCII)
 _MALFORMED_PERCENT = re.compile(r"%(?![0-9a-fA-F]{2})")
 
 _FORM_CSRF_PREFIXES = ("/sign-in", "/sign-up")
@@ -30,20 +32,41 @@ _FORM_CSRF_PREFIXES = ("/sign-in", "/sign-up")
 
 def _get_origin(url: str) -> str | None:
     """``scheme://host[:port]`` for http(s) URLs, else None (non-web schemes → browser 'null')."""
-    parts = urlsplit(url)
-    if parts.scheme in ("http", "https") and parts.netloc:
-        return f"{parts.scheme}://{parts.netloc}"
-    return None
+    host = _get_host(url)
+    protocol = _get_protocol(url)
+    return f"{protocol}//{host}" if host and protocol in ("http:", "https:") else None
 
 
 def _get_protocol(url: str) -> str | None:
-    parts = urlsplit(url)
-    return f"{parts.scheme}:" if parts.scheme else None
+    try:
+        scheme = urlsplit(url).scheme
+    except ValueError:
+        return None
+    return f"{scheme}:" if scheme else None
 
 
 def _get_host(url: str) -> str | None:
-    parts = urlsplit(url)
-    return parts.netloc or None
+    """``host[:port]``, or None for a URL Python cannot parse or that names a user. A
+    browser sends ``http://localhost:x@evil.example`` to evil.example, while a wildcard
+    such as ``http://localhost:*`` matches its text; no redirect needs a user part."""
+    try:
+        parts = urlsplit(url)
+        _ = parts.port  # raises on a port that is not a number
+    except ValueError:
+        return None
+    return None if "@" in parts.netloc else parts.netloc or None
+
+
+def _is_allowed_ipv4_host(pattern_authority: str, authority: str) -> bool:
+    """A wildcard host of digits and dots (``192.168.*.*``) names an address range, so it
+    admits only an IPv4 address, never ``192.168.evil.com`` (trusted-origins.ts:19-27)."""
+    if not _IP_WILDCARD_HOST.match(pattern_authority.split(":")[0]):
+        return True
+    try:
+        ipaddress.IPv4Address(authority.split(":")[0])
+    except ValueError:
+        return False
+    return True
 
 
 def _wildcard_to_regex(pattern: str) -> re.Pattern[str]:
@@ -64,7 +87,7 @@ def _wildcard_to_regex(pattern: str) -> re.Pattern[str]:
         else:
             out.append(re.escape(char))
         i += 1
-    out.append("$")
+    out.append(r"\Z")
     return re.compile("".join(out))
 
 
@@ -86,8 +109,11 @@ def _normalize_path(path: str) -> str:
     return "/" + "/".join(segments) if segments else ""
 
 
-def _parse_custom_scheme_origin(value: str) -> tuple[str, str, str] | None:
-    """``(scheme, authority, path)`` by plain string ops (trusted-origins.ts:45-73)."""
+def _parse_custom_scheme_origin(
+    value: str, wildcard_pattern: bool = False
+) -> tuple[str, str, str] | None:
+    """``(scheme, authority, path)`` by plain string ops (trusted-origins.ts:60-99). In a
+    wildcard pattern ``?`` stands for a character, not for a query."""
     if _CONTROL_CHARACTER.search(value):
         return None
     scheme_end = value.find(":")
@@ -98,9 +124,9 @@ def _parse_custom_scheme_origin(value: str) -> tuple[str, str, str] | None:
     authority = ""
     if rest.startswith("//"):
         rest = rest[2:]
-        end = re.search(r"[/?#]", rest)
+        end = re.search(r"[/#]" if wildcard_pattern else r"[/?#]", rest)
         authority, rest = (rest, "") if end is None else (rest[: end.start()], rest[end.start() :])
-    path_end = re.search(r"[?#]", rest)
+    path_end = re.search(r"#" if wildcard_pattern else r"[?#]", rest)
     path = _normalize_path(rest if path_end is None else rest[: path_end.start()])
     return scheme, authority.lower(), path
 
@@ -122,25 +148,46 @@ def _is_safe_relative_url(value: str) -> bool:
 
 
 def matches_origin_pattern(url: str, pattern: str, allow_relative: bool = False) -> bool:
-    """Whether ``url`` matches an origin ``pattern`` (trusted-origins.ts:116-165, v1.7.6)."""
+    """Whether ``url`` matches an origin ``pattern`` (trusted-origins.ts:143-236, v1.7.30)."""
     if url.startswith("/"):
         return allow_relative and _is_safe_relative_url(url)
 
-    if "*" in pattern or "?" in pattern:
-        if "://" in pattern:
-            return bool(_wildcard_to_regex(pattern).match(_get_origin(url) or url))
+    wildcard = "*" in pattern or "?" in pattern
+    if wildcard and "://" not in pattern:
         host = _get_host(url)
-        return bool(host and _wildcard_to_regex(pattern).match(host))
+        return bool(
+            host
+            and _wildcard_to_regex(pattern).match(host)
+            and _is_allowed_ipv4_host(pattern, host)
+        )
 
     protocol = _get_protocol(url)
     if protocol in ("http:", "https:") or protocol is None:
-        return pattern == _get_origin(url)
+        origin = _get_origin(url)
+        if not wildcard:
+            return origin is not None and pattern == origin
+        return bool(
+            origin
+            and _wildcard_to_regex(pattern).match(origin)
+            and _is_allowed_ipv4_host(pattern.split("://", 1)[1], origin.split("://", 1)[1])
+        )
     # Custom schemes: same scheme, the exact authority when the pattern pins one, and
     # the pattern path or a path beneath it (trusted-origins.ts:143-164).
     parsed = _parse_custom_scheme_origin(url)
-    parsed_pattern = _parse_custom_scheme_origin(pattern)
+    parsed_pattern = _parse_custom_scheme_origin(pattern, wildcard)
     if parsed is None or parsed_pattern is None or parsed[0] != parsed_pattern[0]:
         return False
+    if wildcard:
+        if "@" in parsed[1]:
+            return False
+        if parsed_pattern[1] and not (
+            _wildcard_to_regex(parsed_pattern[1]).match(parsed[1])
+            and _is_allowed_ipv4_host(parsed_pattern[1], parsed[1])
+        ):
+            return False
+        return not parsed_pattern[2] or bool(
+            _wildcard_to_regex(parsed_pattern[2]).match(parsed[2] or "/")
+        )
     if parsed_pattern[1] and parsed[1] != parsed_pattern[1]:
         return False
     if not parsed_pattern[2]:

@@ -10,6 +10,7 @@ are a strict subset, and consent CRUD ownership + scope-subset validation.
 from __future__ import annotations
 
 import time
+from datetime import datetime, timezone
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 from httpx import ASGITransport, AsyncClient
@@ -411,3 +412,31 @@ async def test_delete_consent_owner_only():
         ok = await owner2.post("/api/auth/oauth2/delete-consent", json={"id": cid})
         assert ok.status_code == 200, ok.text
         assert await auth.adapter.find_one("oauthConsent", [Where("id", cid)]) is None
+
+
+async def test_consent_cannot_be_moved_to_another_user():
+    """Writing anything but the scopes let a client owner forge a victim's consent."""
+    auth = provider_auth()
+    now = datetime.now(timezone.utc)
+    async with make_client(auth) as client:
+        await sign_up(client)
+        await seed_client(auth)
+        consent = await auth.adapter.create(
+            "oauthConsent",
+            {
+                "clientId": "client-1",
+                "userId": await user_id(auth),
+                "scopes": ["openid"],
+                "createdAt": now,
+                "updatedAt": now,
+            },
+        )
+        url = "/api/auth/oauth2/update-consent"
+        for update in ({"userId": "victim"}, {"scopes": "openid"}, None):
+            r = await client.post(url, json={"id": consent["id"], "update": update})
+            assert r.status_code == 400, update
+        both = {"userId": "victim", "scopes": ["openid"]}
+        r = await client.post(url, json={"id": consent["id"], "update": both})
+        assert r.status_code == 200
+        rows = await auth.adapter.find_many("oauthConsent")
+        assert [row["userId"] for row in rows] == [consent["userId"]]

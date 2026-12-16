@@ -8,6 +8,8 @@ the loop-persistence regression test for the WSGI→async bridge.
 from __future__ import annotations
 
 import asyncio
+import subprocess
+import sys
 from typing import Any
 
 import pytest
@@ -169,7 +171,7 @@ def test_loop_persists_across_requests():
         session = response.json
         assert session is not None
         assert session["user"]["email"] == SIGNUP["email"]
-        assert ba._run(running_loop()) is first_loop is ba._loop
+        assert ba._run(running_loop()) is first_loop
     finally:
         ba._run(engine.dispose())
 
@@ -196,14 +198,16 @@ def test_to_response_json_body_is_dumped():
     assert response.headers["content-type"] == "application/json"
 
 
-def test_to_auth_request_prefers_forwarded_ip():
+def test_to_auth_request_client_ip_is_the_socket_peer():
     app = Flask(__name__)
     context = app.test_request_context(
-        "/api/auth/get-session", headers={"X-Forwarded-For": "203.0.113.7, 10.0.0.1"}
+        "/api/auth/get-session",
+        headers={"X-Forwarded-For": "203.0.113.7, 10.0.0.1"},
+        environ_base={"REMOTE_ADDR": "10.0.0.9"},
     )
     with context:
         auth_request = _to_auth_request(flask_request, "/get-session", b"")
-    assert auth_request.client_ip == "203.0.113.7"
+    assert auth_request.client_ip == "10.0.0.9"
     assert auth_request.headers["x-forwarded-for"] == "203.0.113.7, 10.0.0.1"
     assert auth_request.path == "/get-session"
     # the absolute URL feeds the null-Origin inference (origin-check.ts:253-269)
@@ -216,3 +220,23 @@ def test_to_auth_request_query_last_value_wins():
     with app.test_request_context("/api/auth/x?a=1&a=2&b=only"):
         auth_request = _to_auth_request(flask_request, "/x", b"")
     assert auth_request.query == {"a": "2", "b": "only"}
+
+
+def test_worker_forked_after_the_app_was_loaded_answers():
+    """uWSGI and ``gunicorn --preload``: the loop thread does not survive a fork."""
+    script = """
+import os, signal, sys
+from flask import Flask
+from better_auth import BetterAuth
+from better_auth.integrations.flask import BetterAuthFlask
+app = Flask(__name__)
+app.register_blueprint(BetterAuthFlask(BetterAuth(secret="s" * 32, base_url="http://localhost")).blueprint)
+get = lambda: app.test_client().get("/api/auth/ok").status_code
+assert get() == 200
+pid = os.fork()
+if pid == 0:
+    signal.alarm(10)
+    os._exit(0 if get() == 200 else 1)
+sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
+"""
+    assert subprocess.run([sys.executable, "-c", script], timeout=30).returncode == 0

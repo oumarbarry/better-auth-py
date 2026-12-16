@@ -6,12 +6,15 @@ import pytest
 
 from better_auth import EmailAndPassword, MemoryAdapter, MemorySecondaryStorage
 from better_auth.adapters.base import Where
-from better_auth.config import CookieCache, EmailVerification, SessionOptions
+from better_auth.config import CookieCache, EmailVerification, RateLimit, SessionOptions
 from better_auth.crypto import sign_email_verification_token
+from better_auth.origin import matches_origin_pattern
 from better_auth.plugins_ext.admin import AdminPlugin
 from better_auth.plugins_ext.device_authorization import DeviceAuthorizationPlugin
 from better_auth.plugins_ext.email_otp import EmailOTPPlugin
+from better_auth.plugins_ext.organization import OrganizationPlugin
 from better_auth.plugins_ext.phone_number import PhoneNumberPlugin
+from better_auth.schema import Field
 from better_auth.types import APIError
 from conftest import SIGNUP, make_auth, make_client, sign_up
 
@@ -165,10 +168,10 @@ async def test_look_alike_email_is_not_the_account():
     class Collating(MemoryAdapter):
         """MySQL's default collation: ``\u00ed`` equals ``i``."""
 
-        async def find_one(self, model, where):
+        async def find_one(self, model, where, *, select=None):
             if model == "user" and where[0].field == "email":
                 where = [Where("email", where[0].value.replace("\u00ed", "i"))]
-            return await super().find_one(model, where)
+            return await super().find_one(model, where, select=select)
 
     auth = make_auth(adapter=Collating())
     async with make_client(auth) as client:
@@ -241,3 +244,69 @@ async def test_checked_email_code_stays_usable_once():
             (await client.post(f"{BASE}/sign-in/email-otp", json=signin)).status_code,
         ]
         assert statuses == [200, 200, 400]
+
+
+# --- client-supplied fields, origins and addresses ---------------------------------------
+
+
+async def test_organization_input_false_fields_are_not_writable():
+    closed = {"plan": Field("string", input=False, default="free")}
+    auth = make_auth(
+        plugins=[
+            OrganizationPlugin(
+                teams={"enabled": True},
+                additional_fields={"organization": closed, "team": closed, "invitation": closed},
+            )
+        ]
+    )
+    org = f"{BASE}/organization"
+    paid = {"plan": "enterprise"}
+    async with make_client(auth) as client:
+        await sign_up(client)
+        created = await client.post(f"{org}/create", json={"name": "a", "slug": "a", **paid})
+        scope = {"organizationId": created.json()["id"]}
+        await client.post(f"{org}/update", json={**scope, "data": {"name": "b", **paid}})
+        team = await client.post(f"{org}/create-team", json={**scope, "name": "t", **paid})
+        await client.post(
+            f"{org}/update-team",
+            json={"teamId": team.json()["id"], "data": {**scope, "memberCount": -5, **paid}},
+        )
+        invite = {**scope, "email": "x@x.co", "role": "member", **paid}
+        assert (await client.post(f"{org}/invite-member", json=invite)).status_code == 200
+    for model in ("organization", "team", "invitation"):
+        rows = await auth.adapter.find_many(model)
+        assert rows and {row.get("plan") for row in rows} == {"free"}, model
+        assert all(row.get("memberCount") != -5 for row in rows)
+
+
+@pytest.mark.parametrize(
+    ("url", "pattern", "trusted"),
+    [
+        ("http://localhost:3000/cb", "http://localhost:*", True),
+        ("http://localhost:x@evil.example/cb", "http://localhost:*", False),
+        ("https://myapp-x@evil.example", "https://myapp-*", False),
+        ("http://localhost:x@evil.example", "localhost:*", False),
+        ("http://192.168.1.4/cb", "http://192.168.*.*", True),
+        ("http://192.168.evil.com/cb", "http://192.168.*.*", False),
+        ("192.168.evil.com", "192.168.*.*", False),
+        ("myapp://a.dev/cb", "myapp://*.dev", True),
+        ("myapp://a.dev@evil/cb", "myapp://*", False),
+        ("http://[", "http://localhost:*", False),
+        ("http://[", "http://localhost", False),
+    ],
+)
+def test_wildcard_origins_name_the_real_host(url, pattern, trusted):
+    assert matches_origin_pattern(url, pattern) is trusted
+
+
+async def test_forged_forwarded_header_does_not_reset_the_rate_limit():
+    auth = make_auth(rate_limit=RateLimit(enabled=True))
+    async with make_client(auth) as client:
+        statuses = []
+        for i in range(8):
+            headers = {"x-forwarded-for": f"1.1.1.{i}, 203.0.113.9"}
+            r = await client.post(
+                f"{BASE}/sign-in/email", json={"email": "a@x.co", "password": "p"}, headers=headers
+            )
+            statuses.append(r.status_code)
+        assert statuses[-1] == 429

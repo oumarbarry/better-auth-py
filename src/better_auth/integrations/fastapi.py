@@ -26,10 +26,8 @@ from ..types import AuthRequest, AuthResponse, dump_json
 
 def _to_auth_request(request: Request, path: str, body: bytes) -> AuthRequest:
     headers = {k.lower(): v for k, v in request.headers.items()}
+    # the socket peer; forwarded headers are client input, ``get_request_ip`` judges them
     client_ip = request.client.host if request.client else None
-    forwarded = headers.get("x-forwarded-for")
-    if forwarded:
-        client_ip = forwarded.split(",")[0].strip()
     return AuthRequest(
         method=request.method,
         path=path,
