@@ -260,13 +260,15 @@ def _is_valid_role_permission(value: Any) -> bool:
 
 
 def _resolve_roles(options: OrganizationPlugin) -> dict[str, Role]:
-    """The static role table: defaults overridden by ``options.roles`` (custom ac/roles).
+    """The static role table: ``options.roles`` when configured, else the defaults. Custom
+    roles replace the defaults (TS has-permission.ts:53), so a default name the app did not
+    define grants nothing. Such a name is still accepted as a role value, as in TS.
 
     Dynamic ``organizationRole`` rows are merged on top of this in :func:`has_permission`
     (the async resolver that has ``ctx`` / ``organization_id`` to query the DB), mirroring
     TS ``has-permission.ts``. This returns a fresh mutable dict so that merge can layer in.
     """
-    return {**ORG_DEFAULT_ROLES, **(options.roles or {})}
+    return dict(options.roles or ORG_DEFAULT_ROLES)
 
 
 def _has_permission_fn(
@@ -1425,7 +1427,7 @@ class OrganizationPlugin(Plugin):
         # `member:update` permission: checking it earlier would let anyone with a session
         # probe which role names exist in an organization they cannot manage (crud-members.ts
         # "avoid organization role lookup leak", v1.7.6).
-        valid_static = set(_resolve_roles(self).keys())
+        valid_static = {*ORG_DEFAULT_ROLES, *(self.roles or {})}
         unknown = [r for r in role_to_set if r not in valid_static]
         if unknown:
             # DAC: consult organizationRole rows before rejecting (crud-members.ts:576-602).
@@ -1542,7 +1544,7 @@ class OrganizationPlugin(Plugin):
         if not roles_array:
             raise _err(400, "ROLE_NOT_FOUND")
         roles = parse_roles(roles_array)
-        valid_static = set(_resolve_roles(self).keys())
+        valid_static = {*ORG_DEFAULT_ROLES, *(self.roles or {})}
         unknown = [r for r in roles_array if r not in valid_static]
         if unknown:
             # DAC: consult organizationRole rows before rejecting (crud-invites.ts:299-322).
@@ -2644,6 +2646,13 @@ class OrganizationPlugin(Plugin):
             return Where("id", source["roleId"])
         raise _err(400, "ROLE_NOT_FOUND")
 
+    @staticmethod
+    def _check_permission_shape(permission: Any) -> None:
+        """The TS body schema (crud-access-control.ts:69). A stored row of another shape
+        makes every later permission check of the organization fail."""
+        if not _is_valid_role_permission(permission):
+            raise APIError(400, "INVALID_BODY", "permission must map resources to lists of actions")
+
     async def _create_role(self, ctx: Ctx) -> AuthResponse:
         session = await self._require_session(ctx)
         user = session["user"]
@@ -2654,6 +2663,7 @@ class OrganizationPlugin(Plugin):
         permission = body.get("permission")
         if not isinstance(permission, dict):
             raise APIError(400, "INVALID_BODY", "permission is required")
+        self._check_permission_shape(permission)
         additional = body.get("additionalFields") or {}
 
         if self.ac is None:
@@ -2842,6 +2852,7 @@ class OrganizationPlugin(Plugin):
             {k: v for k, v in data.items() if k not in ("permission", "roleName")},
         )
         if new_permission is not None:
+            self._check_permission_shape(new_permission)
             self._check_invalid_resources(new_permission)
             await self._check_member_has_permission(
                 ctx,

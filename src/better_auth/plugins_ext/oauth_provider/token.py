@@ -278,7 +278,10 @@ async def _create_jwt_access_token(
             f'auto-mints only one key matching keyPairConfig.alg="{jwt_plugin._alg()}".'
         )
     return await jwt_plugin.sign_jwt(
-        payload=payload, header={"typ": "at+jwt"}, signing_key_id=signing_key_id
+        payload=payload,
+        header={"typ": "at+jwt"},
+        signing_key_id=signing_key_id,
+        signing_algorithm=signing_algorithm,
     )
 
 
@@ -378,7 +381,7 @@ async def _create_id_token(
         else None
     )
     disabled = getattr(opts, "disable_jwt_plugin", False)
-    alg = "HS256" if disabled else get_jwt_plugin(ctx.auth)._alg()
+    alg = "HS256" if disabled else await get_jwt_plugin(ctx.auth)._signing_alg()
     emit_sid = bool(client.get("enableEndSession") or client.get("backchannelLogoutUri"))
     payload: dict[str, Any] = {
         **_ID_TOKEN_SCOPE_CLAIM_GUARDS,
@@ -484,6 +487,9 @@ async def _create_refresh_token(
     parent's ``revoked=null`` guard (loser -> ``invalid_grant``) that also stamps ``rotatedAt``
     and, with a reuse interval, ``rotationReplayExpiresAt``, TS ``createRefreshToken``
     (token.ts:593)."""
+    # The row keeps the session it was issued in, even after that session ended (TS v1.7.30
+    # token.ts:692).
+    session_id = (original_refresh or {}).get("sessionId") or session_id
     gen = getattr(opts, "generate_refresh_token", None)
     tok = await _await(gen()) if gen else generate_random_string(32, _TOKEN_ALPHABET)
     new_row = {
@@ -1237,6 +1243,14 @@ async def handle_client_credentials_grant(ctx: Ctx, opts: Any, body: dict[str, A
 # --- refresh_token grant (token.ts:1782) ---------------------------------------------
 
 
+async def _find_active_session_id(ctx: Ctx, session_id: str | None) -> str | None:
+    """TS v1.7.30 ``findActiveSessionId`` (utils/index.ts:279)."""
+    if not session_id:
+        return None
+    session = await ctx.adapter.find_one("session", [Where("id", session_id)])
+    return session_id if session and session["expiresAt"] >= utcnow() else None
+
+
 async def handle_refresh_token_grant(ctx: Ctx, opts: Any, body: dict[str, Any]):
     creds = await authenticate_client(ctx, opts, body, "/oauth2/token")
     client_id = creds["client_id"]
@@ -1287,6 +1301,16 @@ async def handle_refresh_token_grant(ctx: Ctx, opts: Any, body: dict[str, Any]):
         auth_method=creds["auth_method"],
     )
 
+    # Resolve the session now, not at sign-out only (TS v1.7.30 resolveRefreshTokenSession).
+    # A session-bound token ends with its session. An offline_access token outlives it.
+    session_id = await _find_active_session_id(ctx, refresh_token.get("sessionId"))
+    if (
+        session_id is None
+        and "offline_access" not in (scopes or [])
+        and (refresh_token.get("sessionId") or refresh_token.get("authorizationCodeId"))
+    ):
+        raise OAuthError(400, "invalid_grant", "invalid refresh token")
+
     if refresh_token.get("revoked"):
         if _within_reuse_interval(refresh_token):
             request = await _resolve_replay_request(
@@ -1323,7 +1347,7 @@ async def handle_refresh_token_grant(ctx: Ctx, opts: Any, body: dict[str, Any]):
         user=user,
         grant_type="refresh_token",
         reference_id=refresh_token.get("referenceId"),
-        session_id=refresh_token.get("sessionId"),
+        session_id=session_id,
         refresh_token=refresh_token,
         auth_time=auth_time,
         authorization_code_id=refresh_token.get("authorizationCodeId"),

@@ -11,7 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from ..machinery import get_primary_client_id, oauth_fetch
+from ..machinery import exchange_code, get_primary_client_id, oauth_fetch
 from ..models import OAuthTokens, OAuthUserInfo
 from ..providers import ProviderConfig
 
@@ -49,6 +49,29 @@ class VK(ProviderConfig):
     def __post_init__(self) -> None:
         if self.profile_mapper is None:
             self.profile_mapper = _map
+
+    async def exchange(
+        self,
+        http: httpx.AsyncClient,
+        *,
+        code: str,
+        redirect_uri: str,
+        code_verifier: str | None = None,
+        device_id: str | None = None,
+    ) -> OAuthTokens:
+        """VK ID wants the callback's ``device_id`` back (vk.ts:57-70)."""
+        return await exchange_code(
+            http,
+            token_endpoint=self.token_endpoint,
+            code=code,
+            redirect_uri=redirect_uri,
+            client_id=self.client_id,
+            client_secret=self.client_secret,
+            code_verifier=code_verifier if self.use_pkce else None,
+            authentication=self.authentication,
+            device_id=device_id,
+            token_endpoint_auth=self.token_endpoint_auth,
+        )
 
     async def fetch_user(self, tokens: OAuthTokens, http: httpx.AsyncClient) -> OAuthUserInfo:
         response = await oauth_fetch(

@@ -70,6 +70,7 @@ ADMIN_ERROR_CODES: dict[str, str] = {
     "YOU_ARE_NOT_ALLOWED_TO_SET_USERS_PHONE_NUMBER": (
         "You are not allowed to update users phone number"
     ),
+    "USER_ID_CANNOT_BE_UPDATED": "User id cannot be updated",
     "PASSWORD_CANNOT_BE_UPDATED_VIA_UPDATE_USER": (
         "Password cannot be updated through update-user. Use the set-user-password endpoint instead"
     ),
@@ -397,6 +398,10 @@ class AdminPlugin(Plugin):
             raise _err(400, "NO_DATA_TO_UPDATE")
         if "password" in data:
             raise _err(400, "PASSWORD_CANNOT_BE_UPDATED_VIA_UPDATE_USER")
+        # The id is the primary key and what admin_user_ids checks (TS v1.7.30
+        # admin/routes.ts:576).
+        if "id" in data:
+            raise _err(400, "USER_ID_CANNOT_BE_UPDATED")
 
         user_id = str(body["userId"])
 

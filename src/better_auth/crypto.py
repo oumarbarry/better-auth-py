@@ -23,6 +23,7 @@ from urllib.parse import quote, unquote, urlencode
 
 import jwt
 from nacl import bindings as sodium
+from nacl.exceptions import CryptoError
 
 # better-auth scrypt config (@better-auth/utils/password)
 _SCRYPT_N = 16384
@@ -490,15 +491,27 @@ def generate_ed25519_jwk_pair() -> tuple[dict[str, str], dict[str, str]]:
     return public_jwk, private_jwk
 
 
-def encode_jwk_private_key(secret: str, private_jwk: dict[str, str]) -> str:
+def encode_jwk_private_key(secret: SecretLike, private_jwk: dict[str, str]) -> str:
     """The jwks table ``privateKey`` column (TS ``plugins/jwt/utils.ts:63-81``):
     ``JSON.stringify(symmetricEncrypt(JSON.stringify(privateJWK)))`` — a JSON-quoted string wrapping
-    the XChaCha20 ciphertext. Uses the plain-string-secret path (bare hex); the port has no
-    ``SecretConfig`` yet."""
+    the XChaCha20 ciphertext, in a versioned envelope with a :class:`SecretConfig`."""
     return json.dumps(symmetric_encrypt(secret, json.dumps(private_jwk)))
 
 
-def decode_jwk_private_key(secret: str, stored: str) -> dict[str, str]:
+def decode_jwk_private_key(secret: SecretLike, stored: str) -> dict[str, str]:
     """Inverse of :func:`encode_jwk_private_key` (TS on read: ``JSON.parse`` → ``symmetricDecrypt``
-    → ``JSON.parse``)."""
-    return json.loads(symmetric_decrypt(secret, json.loads(stored)))
+    → ``JSON.parse``).
+
+    A row from before ``secrets`` was configured names no version. TS reads it with the legacy
+    secret only. This also tries each versioned secret, since the legacy one may be the new
+    secret already; the cipher is authenticated, so a wrong key cannot give a wrong result."""
+    payload = json.loads(stored)
+    if isinstance(secret, str) or parse_envelope(payload) is not None:
+        return json.loads(symmetric_decrypt(secret, payload))
+    candidates = dict.fromkeys(filter(None, [secret.legacy_secret, *secret.keys.values()]))
+    for candidate in candidates:
+        try:
+            return json.loads(_raw_decrypt(candidate, payload))
+        except CryptoError:
+            continue
+    raise ValueError("No configured secret decrypts this private key")

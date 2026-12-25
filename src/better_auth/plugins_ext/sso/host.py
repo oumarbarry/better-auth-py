@@ -20,6 +20,8 @@ additionally reports ``literal`` (ipv4/ipv6/fqdn), consumed by the DNS resolve-c
 from __future__ import annotations
 
 import ipaddress
+import re
+import socket
 from dataclasses import dataclass
 
 # Cloud provider instance-metadata FQDNs (host.ts CLOUD_METADATA_HOSTS). Their IPs
@@ -106,6 +108,10 @@ def _ip_kind(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> str:
     return "reserved"
 
 
+#: WHATWG URL: a host whose last label is a number is an IPv4 address or invalid
+_NUMERIC_HOST = re.compile(r"(?:.*\.)?(?:[0-9]+|0x[0-9a-f]*)")
+
+
 def classify_host(host: str) -> HostClassification:
     """Classify a host per RFC 6890 / RFC 6761. Never raises — an unparseable
     FQDN is reported ``{kind: "public", literal: "fqdn"}`` (structural validation is
@@ -120,6 +126,14 @@ def classify_host(host: str) -> HostClassification:
     try:
         ip = ipaddress.ip_address(lowered)
     except ValueError:
+        # WHATWG URL reads "127.1", "0x7f000001" and "2130706433" as IPv4 addresses, and so
+        # does the socket layer. ``ipaddress`` does not.
+        if _NUMERIC_HOST.fullmatch(lowered):
+            try:
+                numeric = ipaddress.IPv4Address(socket.inet_aton(lowered))
+            except OSError:
+                return HostClassification("reserved", "ipv4", lowered)
+            return HostClassification(_ip_kind(numeric), "ipv4", str(numeric))
         if lowered == "localhost" or lowered.endswith(".localhost"):
             return HostClassification("localhost", "fqdn", lowered)
         if lowered in CLOUD_METADATA_HOSTS:

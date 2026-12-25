@@ -11,17 +11,26 @@ largest plugin in the set). Mirrors the TS `organization()` plugin.
 
 ```python
 from better_auth import BetterAuth
-from better_auth.access_control import create_access_control
+from better_auth.access_control import (
+    ORG_DEFAULT_ROLES,
+    ORG_DEFAULT_STATEMENTS,
+    create_access_control,
+)
 from better_auth.plugins_ext import OrganizationPlugin
 
-ac = create_access_control({"project": ["create", "share", "update", "delete"]})
+ac = create_access_control(
+    {**ORG_DEFAULT_STATEMENTS, "project": ["create", "share", "update", "delete"]}
+)
+admin = ac.new_role(
+    {**ORG_DEFAULT_ROLES["admin"].statements, "project": ["create", "update", "delete"]}
+)
 
 auth = BetterAuth(
     secret="a-strong-32-character-minimum-secret",
     plugins=[
         OrganizationPlugin(
             ac=ac,
-            roles={"admin": ac.new_role({"project": ["create", "update", "delete"]})},
+            roles={**ORG_DEFAULT_ROLES, "admin": admin},
             creator_role="owner",
         )
     ],
@@ -37,7 +46,7 @@ auth = BetterAuth(
 | `creator_role` | `str` | `"owner"` | Role given to the creating member. |
 | `membership_limit` | `int \| callable` | `100` | Max members per organization. |
 | `ac` | `AccessControl \| None` | `None` | Access-control statement set backing `roles`. |
-| `roles` | `dict[str, Role] \| None` | `None` | Custom role definitions. |
+| `roles` | `dict[str, Role] \| None` | `None` | Custom role definitions. They replace the default `owner`, `admin` and `member` roles: include `ORG_DEFAULT_ROLES` to keep them. |
 | `dynamic_access_control` | `dict \| None` | `None` | Enable per-organization roles stored in the database. |
 | `disable_organization_deletion` | `bool` | `False` | Reject `/organization/delete`. |
 | `invitation_expires_in` | `int` | `172800` | Invitation lifetime in seconds (2 days). |

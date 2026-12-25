@@ -236,6 +236,8 @@ async def test_apple_callback_form_post_user_sets_name():
             data={"code": "apple-code", "state": state, "id_token": id_token, "user": user_data},
         )
         assert response.status_code == 302
+        response = await client.get(response.headers["location"])  # form_post becomes a GET
+        assert response.status_code == 302
         assert "error" not in response.headers["location"]
 
         session = (await client.get("/api/auth/get-session")).json()
@@ -255,6 +257,8 @@ async def test_apple_callback_without_user_falls_back_to_id_token_name():
             data={"code": "apple-code", "state": state, "id_token": id_token},
         )
         assert response.status_code == 302
+        response = await client.get(response.headers["location"])  # form_post becomes a GET
+        assert response.status_code == 302
         session = (await client.get("/api/auth/get-session")).json()
         assert session["user"]["name"] == "Fallback Name"
 
@@ -271,6 +275,8 @@ async def test_apple_callback_malformed_user_json_ignored():
             "/api/auth/callback/apple",
             data={"code": "apple-code", "state": state, "id_token": id_token, "user": "{not json"},
         )
+        assert response.status_code == 302
+        response = await client.get(response.headers["location"])  # form_post becomes a GET
         assert response.status_code == 302
         assert "error" not in response.headers["location"]
         session = (await client.get("/api/auth/get-session")).json()

@@ -111,8 +111,7 @@ class BetterAuth:
             )
         self.secret = secret
         #: TS create-context.ts:169-186 — versioned SecretConfig when ``secrets`` given,
-        #: else the plain string. Consumers still read ``.secret``; threading
-        #: ``.secret_config`` into encrypt call sites lands with the HS256 follow-up.
+        #: else the plain string. Signing still reads ``.secret``.
         self.secret_config = resolve_secret_config(secret, secrets)
         # create-context.ts:134-141 — a dynamic config with no allowed host can never
         # resolve, so it fails at construction rather than on the first request.

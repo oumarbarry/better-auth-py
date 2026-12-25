@@ -7,6 +7,12 @@ and the package adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+### Security
+
+- `set_bearer()` drops the cookies received so far. The server read them before
+  the token, so a client used for several users could return the session of the
+  previous one. Cookies passed to the constructor are kept.
+
 ## [1.0.1] - 2026-09-04
 
 ### Fixed

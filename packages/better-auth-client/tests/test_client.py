@@ -14,7 +14,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
-from better_auth_client import CATALOG, APIError
+from better_auth_client import CATALOG, APIError, AuthClient
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
 
@@ -95,6 +95,30 @@ async def test_bearer_capture_and_set_bearer(client: Any, client_factory: Any, r
     other.set_bearer(client._bearer)
     session = await res(other.get_session())
     assert session["user"]["email"] == SIGNUP["email"]
+
+
+async def test_set_bearer_drops_the_previous_session(
+    client: Any, client_factory: Any, res: Any
+) -> None:
+    await sign_up(res, client)
+    other = client_factory()
+    await sign_up(res, other, email="other@example.com")
+    service = client_factory()
+    # a refreshed session answers a bearer request with cookies
+    service._http.cookies.update(client._http.cookies)
+
+    service.set_bearer(other._bearer)
+    assert not service._http.cookies
+    assert (await res(service.get_session()))["user"]["email"] == "other@example.com"
+    service.set_bearer("garbage")
+    assert await res(service.get_session()) is None
+
+
+def test_set_bearer_keeps_the_callers_own_cookies() -> None:
+    client = AuthClient("http://testserver", cookies={"route": "blue"})
+    client._http.cookies.set("better-auth.session_token", "x")
+    client.set_bearer("t")
+    assert dict(client._http.cookies) == {"route": "blue"}
 
 
 # --- two-factor ------------------------------------------------------------------------

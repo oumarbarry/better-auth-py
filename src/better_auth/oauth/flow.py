@@ -38,6 +38,7 @@ from .machinery import RESERVED_AUTHORIZATION_PARAMS, OAuthFetchError
 from .models import OAuthTokens, OAuthUserInfo
 from .providers import (
     ProviderConfig,
+    call_exchange,
     call_refresh,
     call_verify_id_token,
     is_valid_account_subject,
@@ -898,16 +899,21 @@ def _error_redirect(
     return AuthResponse(redirect_to=append_query_params(target, params))
 
 
+#: TS callback.ts ``schema``: what a POST callback carries over to the GET
+_CALLBACK_KEYS = ("code", "error", "device_id", "error_description", "state", "user", "iss")
+
+
 def _callback_params(ctx: Ctx) -> dict[str, str]:
     """Callback params — from the query, plus (for a POST) the urlencoded body, so a
-    ``response_mode=form_post`` provider (Apple) that POSTs code/state works."""
+    ``response_mode=form_post`` provider (Apple) that POSTs code/state works. The query wins
+    (TS callback.ts:66)."""
     params = dict(ctx.request.query)
     if ctx.request.method == "POST" and ctx.request.body:
         from urllib.parse import parse_qsl
 
         content_type = ctx.request.headers.get("content-type", "")
         if "application/x-www-form-urlencoded" in content_type:
-            params.update(dict(parse_qsl(ctx.request.body.decode())))
+            params = {**dict(parse_qsl(ctx.request.body.decode(errors="replace"))), **params}
     return params
 
 
@@ -1003,6 +1009,12 @@ async def oauth_callback(ctx: Ctx) -> AuthResponse:
     subject, link branch, email, sign-in/register."""
     provider_id = ctx.params.get("provider", "")
     params = _callback_params(ctx)
+    if ctx.request.method == "POST":
+        # Browsers leave the SameSite=Lax state cookie out of a cross-site POST (Apple's
+        # form_post). A redirect to the same path as a GET sends it (TS callback.ts:60-73).
+        target = f"{ctx.auth.base_url}{ctx.auth.base_path}{quote(ctx.request.path)}"
+        kept = {key: params[key] for key in _CALLBACK_KEYS if key in params}
+        return AuthResponse(redirect_to=append_query_params(target, kept))
     state = params.get("state")
     if state is None and params.get("code"):
         idp_provider = await get_provider(ctx, provider_id)
@@ -1051,11 +1063,13 @@ async def _complete_callback(
         raise _CallbackError("nonce_binding_missing")
 
     try:
-        tokens = await provider.exchange(
+        tokens = await call_exchange(
+            provider,
             ctx.auth.http,
             code=code,
             redirect_uri=_redirect_uri(ctx, provider),
             code_verifier=data.get("codeVerifier"),
+            device_id=params.get("device_id"),
         )
     except Exception:
         logger.exception("OAuth code exchange failed")

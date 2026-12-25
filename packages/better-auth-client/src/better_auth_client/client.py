@@ -87,6 +87,8 @@ class _BaseClient:
         # check rejects cookie-carrying POSTs without it (MISSING_OR_NULL_ORIGIN).
         headers = {"origin": base_url, **(httpx_kwargs.pop("headers", None) or {})}
         self._http = self._make_http(base_url + base_path, headers, httpx_kwargs)
+        #: the caller's own cookies, kept when set_bearer() drops the session ones
+        self._initial_cookies = httpx.Cookies(self._http.cookies)
         self._build_namespaces()
         self.device.flow = self._device_flow
 
@@ -97,8 +99,12 @@ class _BaseClient:
 
     def set_bearer(self, token: str | None) -> None:
         """Use ``Authorization: Bearer <token>`` on subsequent requests (e.g. a
-        forwarded ``set-auth-token`` value in service-to-service validation)."""
+        forwarded ``set-auth-token`` value in service-to-service validation).
+
+        Cookies received so far are dropped: they belong to the previous session, and the
+        server would read them before the token."""
         self._bearer = token
+        self._http.cookies = httpx.Cookies(self._initial_cookies)
 
     # --- generation -----------------------------------------------------------------
 

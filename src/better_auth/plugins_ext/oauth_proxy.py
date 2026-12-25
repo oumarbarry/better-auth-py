@@ -70,7 +70,7 @@ from ..oauth.flow import (
     link_oauth_account,
 )
 from ..oauth.models import OAuthTokens, OAuthUserInfo
-from ..oauth.providers import ProviderConfig
+from ..oauth.providers import ProviderConfig, call_exchange
 from ..origin import is_trusted_origin
 from ..plugins import HookSet, Plugin, PluginHook, Route
 from ..session import create_session
@@ -396,11 +396,13 @@ class OAuthProxyPlugin(Plugin):
 
         redirect_uri = f"{ctx.auth.base_url}{ctx.auth.base_path}/callback/{provider.provider_id}"
         try:
-            tokens = await provider.exchange(
+            tokens = await call_exchange(
+                provider,
                 ctx.auth.http,
                 code=code,
                 redirect_uri=redirect_uri,
                 code_verifier=state_data.get("codeVerifier"),
+                device_id=params.get("device_id"),
             )
         except Exception as error:
             logger.error("Failed to validate authorization code: %s", error)
