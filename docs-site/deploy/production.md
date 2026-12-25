@@ -106,14 +106,16 @@ auth = BetterAuth(
     secret=...,
     ip_address=IPAddressOptions(
         ip_address_headers=["cf-connecting-ip", "x-forwarded-for"],
-        trusted_proxies=["10.0.0.0/8"],     # only these may set the header
+        trusted_proxies=["10.0.0.0/8"],     # hops to skip in the header
     ),
 )
 ```
 
 List the CIDR ranges of your own proxies in `trusted_proxies`. The chain is
 walked from the right, and the first address outside the trusted set is the
-client. Without `trusted_proxies`, a header with several addresses is ignored
+client. The server does not check that the connection itself comes from one of
+these proxies: close the app port to everything else, or a client that reaches
+it directly can forge its address. Without `trusted_proxies`, a header with several addresses is ignored
 and the address of the connection is used, so every client behind the proxy
 shares one rate limit. Set `disable_ip_tracking=True` if you would rather not store IPs at
 all.

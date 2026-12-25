@@ -7,6 +7,14 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+### Documentation
+
+- Corrected the 1.1.1 notes below: the phone number cleanup on MySQL, passkey
+  origins with a wildcard host, two phone number changes that were missing, and
+  what is said about email change links and phone sign-in.
+- `trusted_proxies` does not check who opened the connection. The docs now say
+  to close the app port to everything except the proxy.
+
 ## [1.1.1] - 2026-12-16
 
 A security release. Upgrade from any earlier version. It carries the security
@@ -23,8 +31,17 @@ found in an audit of its code. There are no new tables or columns.
 - If you pass your own `ac` and `roles` to `AdminPlugin`, grant `set-phone` on
   `user` to the roles that may change a phone number.
 - Earlier versions stored phone numbers before they were verified. To clear
-  them: `UPDATE "user" SET "phoneNumber" = NULL WHERE "phoneNumberVerified" IS
-  NOT TRUE;`
+  them on PostgreSQL or SQLite: `UPDATE "user" SET "phoneNumber" = NULL WHERE
+  "phoneNumberVerified" IS NOT TRUE;`. On MySQL, quote the names with
+  backticks: ``UPDATE `user` SET `phoneNumber` = NULL WHERE
+  `phoneNumberVerified` IS NOT TRUE;``. This clears every unverified number,
+  including those an admin or your own code set on purpose. Those users can no
+  longer sign in or reset a password by phone until they have a number again,
+  so exclude the rows you want to keep.
+- If you use `PasskeyPlugin(rp_id=...)` without `origin`, and a wildcard in
+  `DynamicBaseURL.allowed_hosts` covers that `rp_id`, list each exact origin in
+  `origin` or `trusted_origins`. Otherwise passkey registration and sign-in
+  fail.
 - Foreign keys created by `create_tables()` without an explicit rule now use
   `ON DELETE CASCADE`, as better-auth does. Existing tables are not altered.
   Until you recreate those constraints in a migration, a database that
@@ -41,7 +58,10 @@ found in an audit of its code. There are no new tables or columns.
 - OAuth provider: `/oauth2/update-consent` let a client's owner move a consent
   to another user. It now changes the scopes only.
 - Email verification and email change links are tied to the account they were
-  sent for, work once, and an email change link no longer opens a session.
+  sent for, and an email change link no longer opens a session. As in
+  better-auth, email change links are not single-use: until it expires, a link
+  works again if the account returns to the address it had when the link was
+  sent.
 - Two-factor: a sign-in that still waits for its second factor no longer gives
   out the session token through the bearer, one-time token or multi-session
   plugins.
@@ -65,8 +85,12 @@ found in an audit of its code. There are no new tables or columns.
 - `returned=False` fields no longer appear in `/list-sessions`, the JWT from
   `/token` and one-time token answers, and API key errors no longer contain
   the SQL statement.
-- Sign-in with a username or phone number takes the same time whether the
-  account exists or not.
+- Sign-in with a username takes the same time whether the account exists or
+  not. Sign-in with a phone number does so for an unknown number and for an
+  account without a credential. As in better-auth, two cases still answer
+  differently: an unverified number with `require_verification`
+  (`PHONE_NUMBER_NOT_VERIFIED`) and a credential without a password
+  (`UNEXPECTED_ERROR`).
 
 ### Changed
 
@@ -83,6 +107,16 @@ found in an audit of its code. There are no new tables or columns.
   without it, all clients of the proxy share one rate limit.
 - `PasskeyPlugin(origin=...)` defaults to the origin of `base_url`. An app on
   another origin lists that exact origin in `trusted_origins` or in `origin`.
+  The `base_url` default does not apply when a wildcard in
+  `DynamicBaseURL.allowed_hosts` covers `rp_id`: only exact origins count then.
+- With `PhoneNumberPlugin`, `/sign-up/email` answers
+  `400 PHONE_NUMBER_CANNOT_BE_SET` when the body has a `phoneNumber`. Create the
+  user first, then verify the number with `/phone-number/verify` and
+  `updatePhoneNumber`.
+- With `PhoneNumberPlugin(require_verification=True)`,
+  `/phone-number/request-password-reset` sends no code to an unverified number,
+  and `/phone-number/reset-password` answers
+  `400 PHONE_NUMBER_PENDING_VERIFICATION` for it.
 - Deleting a user also deletes its accounts and runs the database hooks for
   each deleted row. The delete runs in one transaction, so a refused one
   changes nothing.
