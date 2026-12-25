@@ -12,6 +12,7 @@ move that responsibility. ``force_allow_id`` is accepted for signature parity.
 from __future__ import annotations
 
 import json
+import logging
 import uuid
 from datetime import datetime
 from typing import Any
@@ -19,6 +20,8 @@ from typing import Any
 from ..config import AdvancedDatabase
 from ..crypto import generate_id
 from ..schema import Field, Schema
+
+logger = logging.getLogger("better_auth")
 
 
 class Caps:
@@ -66,6 +69,16 @@ def _coerce_input(value: Any, field: Field, caps: Caps) -> Any:
     return value
 
 
+def _load_json(value: str) -> Any:
+    """TS ``safeJSONParse`` (core/src/utils/json.ts): text that is not JSON reads as null, so
+    one bad value does not make its whole row unreadable."""
+    try:
+        return json.loads(value)
+    except ValueError:
+        logger.error("A stored JSON value is not valid JSON; reading it as null")
+        return None
+
+
 def _coerce_output(value: Any, field: Field, caps: Caps) -> Any:
     if value is None:
         return None
@@ -74,9 +87,9 @@ def _coerce_output(value: Any, field: Field, caps: Caps) -> Any:
     if not caps.dates and field.type == "datetime" and isinstance(value, str):
         return datetime.fromisoformat(value)
     if not caps.json and field.type == "json" and isinstance(value, str):
-        return json.loads(value)
+        return _load_json(value)
     if not caps.arrays and field.type in ("string[]", "number[]") and isinstance(value, str):
-        return json.loads(value)
+        return _load_json(value)
     return value
 
 

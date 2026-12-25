@@ -404,7 +404,9 @@ async def sign_out(ctx: Ctx) -> AuthResponse:
 
 
 async def list_sessions(ctx: Ctx) -> AuthResponse:
-    result = await ctx.require_session()
+    # The answer holds usable session tokens, so an old session may not read it
+    # (TS session.ts:626, freshSessionMiddleware).
+    result = await _require_fresh_session(ctx)
     sessions = await ctx.adapter.find_many(
         "session",
         [Where("userId", result["user"]["id"]), Where("expiresAt", utcnow(), "gt")],
@@ -459,10 +461,16 @@ async def update_session(ctx: Ctx) -> AuthResponse:
     if not updates:
         raise APIError(400, "BAD_REQUEST", "No fields to update")
     updates["updatedAt"] = utcnow()
-    updated = await ctx.internal.update(
-        "session", [Where("token", result["session"]["token"])], updates, ctx=ctx
-    )
-    new_session = updated or {**result["session"], **updates}
+    new_session = await ctx.internal.update_session(result["session"]["token"], updates, ctx=ctx)
+    if new_session is None:
+        # The cookie cache answered for a session that was revoked or has expired: do not
+        # mint new cookies from stale data (TS update-session.ts:88).
+        raise APIError(
+            401,
+            "FAILED_TO_GET_SESSION",
+            "Failed to get session",
+            headers=[("set-cookie", cookie) for cookie in delete_session_cookies(ctx.auth)],
+        )
     response = AuthResponse(body={"session": ctx.auth.parse_session_output(new_session)})
     for cookie in await set_session_cookies(ctx.auth, ctx.request, new_session, result["user"]):
         response.set_cookie(cookie)
@@ -483,7 +491,9 @@ async def update_user(ctx: Ctx) -> AuthResponse:
     error code is unreachable through this stack and is intentionally not
     duplicated here.
     """
-    result = await ctx.require_session()
+    # Stricter than TS, which reads the cookie cache here: new cookies are minted below, and
+    # those would keep a revoked session alive. A live session sees no difference.
+    result = await ctx.require_authoritative_session()
     body = ctx.body()
     if body.get("email"):
         raise APIError(400, "EMAIL_CAN_NOT_BE_UPDATED", "Email can not be updated")

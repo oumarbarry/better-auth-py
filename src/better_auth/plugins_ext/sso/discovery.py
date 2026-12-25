@@ -24,7 +24,9 @@ Security posture ported verbatim:
 
 from __future__ import annotations
 
+import asyncio
 import inspect
+import socket
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, cast
@@ -189,19 +191,10 @@ def validate_discovery_url(url: str, is_trusted_origin: IsTrustedOrigin) -> None
 
 
 async def _default_resolve_host(host: str) -> list[str]:
-    """Resolve A/AAAA records via dnspython's async resolver."""
-    import dns.asyncresolver  # lazy: keep the dep off the import path
-
-    addresses: list[str] = []
-    for rdtype in ("A", "AAAA"):
-        try:
-            answer = await dns.asyncresolver.resolve(host, rdtype)
-        except Exception:
-            continue
-        addresses.extend(str(record) for record in answer)
-    if not addresses:
-        raise OSError(f"no addresses resolved for {host}")
-    return addresses
+    """Resolve through the operating system, as the HTTP client does when it connects (TS
+    ``dns.lookup``). A DNS library can disagree: it skips the hosts file and search domains."""
+    infos = await asyncio.get_running_loop().getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    return [str(info[4][0]) for info in infos]
 
 
 async def assert_endpoint_resolves_public(

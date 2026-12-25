@@ -1078,7 +1078,9 @@ class InternalAdapter:
             return sessions
         return await self.adapter.find_many("session", [Where("userId", user_id)])
 
-    async def update_session(self, token: str, values: dict[str, Any]) -> dict[str, Any] | None:
+    async def update_session(
+        self, token: str, values: dict[str, Any], *, ctx: Any = None
+    ) -> dict[str, Any] | None:
         custom_fn: CustomFn | None = None
         if self._session_storage:
 
@@ -1086,7 +1088,9 @@ class InternalAdapter:
                 return await self._update_session_kv(token, data)
 
             custom_fn = {"fn": _fn, "execute_main_fn": self.store_session_in_database}
-        return await self._update("session", [Where("token", token)], values, custom_fn=custom_fn)
+        return await self._update(
+            "session", [Where("token", token)], values, custom_fn=custom_fn, ctx=ctx
+        )
 
     async def _update_session_kv(self, token: str, data: dict[str, Any]) -> dict[str, Any] | None:
         ss = self._session_storage

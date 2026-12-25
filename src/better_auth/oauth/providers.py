@@ -297,6 +297,24 @@ async def call_verify_id_token(
     return await fn(http, token, nonce)
 
 
+async def call_exchange(
+    provider: ProviderConfig,
+    http: httpx.AsyncClient,
+    *,
+    code: str,
+    redirect_uri: str,
+    code_verifier: str | None,
+    device_id: str | None,
+) -> OAuthTokens:
+    """Invoke ``provider.exchange``, passing the callback's ``device_id`` only to overrides
+    that accept it (TS callback.ts:173 hands ``deviceId`` to every provider)."""
+    fn: Any = provider.exchange
+    extra = {"device_id": device_id} if "device_id" in inspect.signature(fn).parameters else {}
+    return await fn(
+        http, code=code, redirect_uri=redirect_uri, code_verifier=code_verifier, **extra
+    )
+
+
 async def call_refresh(
     provider: ProviderConfig, http: httpx.AsyncClient, refresh_token: str, ctx: Ctx | None
 ) -> OAuthTokens:

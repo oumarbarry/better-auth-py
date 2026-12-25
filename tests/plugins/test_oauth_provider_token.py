@@ -10,6 +10,7 @@ the introspection azp/token-type-confusion gate.
 from __future__ import annotations
 
 import asyncio
+from datetime import timedelta
 
 import jwt as pyjwt
 from httpx import ASGITransport, AsyncClient
@@ -20,6 +21,7 @@ from better_auth.crypto import default_key_hasher
 from better_auth.oauth.machinery import code_challenge
 from better_auth.plugins_ext.jwt import JWTPlugin
 from better_auth.plugins_ext.oauth_provider import OAuthProviderPlugin
+from better_auth.session import utcnow
 from conftest import make_app, make_auth, sign_up
 
 LOGIN = "https://app.example.com/login"
@@ -902,3 +904,40 @@ async def test_introspect_reads_signing_keys_once(monkeypatch):
         await introspect(c, client_id="client-1", client_secret=SECRET, token=at)
         await introspect(c, client_id="client-1", client_secret=SECRET, token=at)
         assert calls["n"] <= 1  # keys fetched once, then cached per plugin instance
+
+
+async def test_offline_access_outlives_an_expired_session():
+    """TS v1.7.30 resolveRefreshTokenSession: the new tokens are not tied to a dead session."""
+    auth = make_auth(
+        base_url=ORIGIN,
+        plugins=[JWTPlugin(), OAuthProviderPlugin(login_page=LOGIN, consent_page=CONSENT)],
+    )
+    await seed(auth)
+    client_auth = {"client_id": "client-1", "client_secret": SECRET}
+    async with make_client(auth) as client:
+        await sign_up(client)
+        code = await get_code(client, scope="openid offline_access", verifier=VERIFIER)
+        issued = await token(
+            client,
+            grant_type="authorization_code",
+            code=code,
+            redirect_uri=CB,
+            code_verifier=VERIFIER,
+            **client_auth,
+        )
+        session = await auth.adapter.find_one("session", [])
+        assert session is not None
+        await auth.adapter.update(
+            "session",
+            [Where("id", session["id"])],
+            {"expiresAt": utcnow() - timedelta(seconds=5)},
+        )
+        refresh = issued.json()["refresh_token"]
+        for _ in range(2):  # and the rotated token works again
+            answer = await token(
+                client, grant_type="refresh_token", refresh_token=refresh, **client_auth
+            )
+            assert answer.status_code == 200, answer.text
+            refresh = answer.json()["refresh_token"]
+            active = await introspect(client, token=answer.json()["access_token"], **client_auth)
+            assert active.json()["active"] is True

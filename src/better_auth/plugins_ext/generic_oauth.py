@@ -348,6 +348,7 @@ class _GenericProvider(ProviderConfig):
         code: str,
         redirect_uri: str,
         code_verifier: str | None = None,
+        device_id: str | None = None,
     ) -> OAuthTokens:
         """TS index.ts:396-428."""
         c = self.config
@@ -359,7 +360,7 @@ class _GenericProvider(ProviderConfig):
                         "code": code,
                         "redirectURI": redirect_uri,
                         "codeVerifier": code_verifier,
-                        "deviceId": None,
+                        "deviceId": device_id,
                     }
                 )
             )

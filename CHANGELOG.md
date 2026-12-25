@@ -7,6 +7,46 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+### Before you upgrade
+
+- `OrganizationPlugin(roles=...)` now replaces the default roles, as in
+  better-auth. If you pass `roles` without `owner`, `admin` or `member` and use
+  those names, add them: `roles={**ORG_DEFAULT_ROLES, ...}`, with
+  `ORG_DEFAULT_ROLES` from `better_auth.access_control`. Without that, members
+  with those roles lose their permissions.
+
+### Security
+
+- `/admin/update-user` refuses an `id` in `data`
+  (`400 USER_ID_CANNOT_BE_UPDATED`).
+- Organization roles that the app did not configure no longer grant the default
+  permissions.
+- SSO: the check that refuses private addresses reads numeric host names as IP
+  addresses, and resolves names the way the HTTP client does.
+- `/list-sessions` needs a fresh session (`403 SESSION_NOT_FRESH` otherwise),
+  because its answer contains session tokens.
+- With the cookie cache on, `/update-session` and `/update-user` answer 401 for
+  a revoked session. They used to renew its cookies.
+
+### Fixed
+
+- Sign in with Apple works in browsers: a POST to `/callback/:provider` answers
+  with a redirect to the same URL as a GET, so the state cookie is sent.
+- `UsernamePlugin` no longer refuses new users whose provider posts a form.
+- VK sign-in sends the `device_id` of the callback to the token endpoint.
+- JWT plugin: a key keeps its own algorithm when `key_pair_config` changes.
+  `/token` and `/get-session` answered 500.
+- JWT plugin: private keys are encrypted with `secrets` when it is set, and keys
+  stored before a rotation stay readable. `/token` and `/get-session` answered
+  500.
+- `/organization/create-role` and `/organization/update-role` refuse a
+  `permission` that is not a map of lists of strings. Such a role made every
+  permission check of the organization answer 500.
+- A stored value that is not valid JSON in a `json`, `string[]` or `number[]`
+  field reads as null. It made the user's row unreadable.
+- OAuth provider: a refresh token with `offline_access` gives working access
+  tokens after the user's session has expired.
+
 ## [1.1.1] - 2026-12-16
 
 A security release. Upgrade from any earlier version. It carries the security

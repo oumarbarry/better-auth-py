@@ -210,11 +210,10 @@ class UsernamePlugin(Plugin):
         return await self._db_before(data, ctx, is_update=True)
 
     async def _db_before(self, data: dict[str, Any], ctx: Ctx | None, *, is_update: bool) -> Any:
-        body = ctx.body() if ctx is not None else {}
-        username = data["username"] if "username" in data else body.get("username")
-        display = (
-            data["displayUsername"] if "displayUsername" in data else body.get("displayUsername")
-        )
+        # Only the data being written counts (TS username/index.ts:245): the request body may
+        # be a provider's form post, or belong to a route that does not set a username.
+        username = data.get("username")
+        display = data.get("displayUsername")
         skip = ctx is not None and ctx.request.path in _HTTP_HOOK_PATHS
 
         if isinstance(username, str) and username:

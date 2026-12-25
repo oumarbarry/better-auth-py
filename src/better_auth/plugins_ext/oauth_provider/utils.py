@@ -778,7 +778,7 @@ class JwsAccessTokenClaimInvalid(Exception):
     """Signature verified but issuer/audience mismatch — inactive (TS ``JWTInvalid``)."""
 
 
-#: Instance-keyed cache of verify keys ({kid: public key}) so repeated introspections
+#: Instance-keyed cache of verify keys ({kid: (public key, algorithm)}) so repeated introspections
 #: read the signing keys once per jwt-plugin instance (TS ``jwksCacheKey: jwtPlugin``).
 _verify_key_cache: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
@@ -788,7 +788,8 @@ async def _load_verify_keys(jwt_plugin: Any, *, refresh: bool = False) -> dict[s
     if cache is None:
         cache = {}
         for key in await jwt_plugin._get_all_keys():
-            cache[key["id"]] = key_from_jwk(json.loads(key["publicKey"]))
+            public_key = key_from_jwk(json.loads(key["publicKey"]))
+            cache[key["id"]] = (public_key, jwt_plugin._key_alg(key))
         _verify_key_cache[jwt_plugin] = cache
     return cache
 
@@ -814,12 +815,13 @@ async def verify_jws_access_token(
         raise JwsAccessTokenInvalid("missing kid")
 
     keys = await _load_verify_keys(jwt_plugin)
-    public_key = keys.get(kid)
-    if public_key is None:  # key rotated in since last cache -> refetch once
+    found = keys.get(kid)
+    if found is None:  # key rotated in since last cache -> refetch once
         keys = await _load_verify_keys(jwt_plugin, refresh=True)
-        public_key = keys.get(kid)
-    if public_key is None:
+        found = keys.get(kid)
+    if found is None:
         raise JwsAccessTokenInvalid("unknown kid")
+    public_key, algorithm = found
 
     # ``audience=None`` verifies signature + issuer only; the caller checks ``aud`` (TS 1.7).
     auds = list(audience) if isinstance(audience, (list, tuple)) else audience
@@ -827,7 +829,7 @@ async def verify_jws_access_token(
         return pyjwt.decode(
             token,
             public_key,
-            algorithms=[jwt_plugin._alg()],
+            algorithms=[algorithm],
             audience=auds,
             issuer=issuer,
             options={"verify_aud": audience is not None},

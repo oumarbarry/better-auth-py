@@ -7,9 +7,8 @@ Storage fidelity is the prime directive: a ``jwks`` row written here must be rea
 by a TS app sharing the DB and vice-versa. The columns are exactly TS ``schema.ts``
 (``publicKey``, ``privateKey``, ``createdAt``, ``expiresAt`` + the ``id`` PK); the
 ``privateKey`` codec is ``crypto.encode/decode_jwk_private_key`` (already TS-verified).
-``alg``/``crv`` are NOT persisted (TS ``schema.ts`` declares no such columns) — they are
-reconstructed on read from ``key_pair_config`` and the public JWK, exactly like TS
-``getJwks`` (``keySet.alg ?? config.alg ?? "EdDSA"`` and the ``...publicKey`` spread).
+TS also has nullable ``alg``/``crv`` columns, which this port does not write. The algorithm of
+a key is read from the key itself, as TS v1.7.30 ``getKeyAlg`` does for rows without ``alg``.
 
 The whole TS ``JWKOptions`` union is supported (``types.ts:176-196``): EdDSA/Ed25519 (the
 default), ES256 (P-256), ES512 (P-521), PS256 and RS256 (``modulusLength`` default 2048).
@@ -61,10 +60,14 @@ logger = logging.getLogger("better_auth")
 _DEFAULT_KEY_PAIR_CONFIG: dict[str, Any] = {"alg": "EdDSA", "crv": "Ed25519"}
 #: TS ``JWKOptions`` types the curve into the alg — no ``crv`` config (types.ts:181-188).
 _EC_CURVES: dict[str, type[ec.EllipticCurve]] = {"ES256": ec.SECP256R1, "ES512": ec.SECP521R1}
+_RSA_ALGS = ("PS256", "RS256")
 _DEFAULT_GRACE_PERIOD = 60 * 60 * 24 * 30  # 30 days (TS DEFAULT_GRACE_PERIOD)
 
-#: TS ``schema.ts`` — the jwks table (``date`` -> port ``datetime``). ``alg``/``crv`` are
-#: intentionally absent (TS declares no such columns); they are reconstructed on read.
+_CURVE_ALGS = {"Ed25519": "EdDSA", "P-256": "ES256", "P-521": "ES512"}
+
+#: TS ``schema.ts`` — the jwks table (``date`` -> port ``datetime``).
+#: ponytail: without TS's nullable ``alg``/``crv`` columns, an RSA key of another algorithm
+#: than the configured one (RS256 or PS256) cannot be told apart. Add them with a migration.
 _SCHEMA: Schema = {
     "jwks": {
         "id": Field("string", required=True, unique=True),
@@ -152,7 +155,7 @@ def generate_exported_key_pair(
     if alg in _EC_CURVES:
         ec_key = ec.generate_private_key(_EC_CURVES[alg]())
         return _export_jwk(ECAlgorithm, ec_key.public_key()), _export_jwk(ECAlgorithm, ec_key), alg
-    if alg in ("PS256", "RS256"):
+    if alg in _RSA_ALGS:
         rsa_key = rsa.generate_private_key(65537, cfg.get("modulusLength") or 2048)
         return (
             _export_jwk(RSAAlgorithm, rsa_key.public_key()),
@@ -211,7 +214,7 @@ class _CookieCacheSigner:
         return pyjwt.encode(
             claims,
             key_from_jwk(plugin._decode_private(key)),
-            algorithm=plugin._alg(),
+            algorithm=plugin._key_alg(key),
             headers={"kid": key["id"], "typ": SESSION_COOKIE_JWT_TYPE},
         )
 
@@ -225,7 +228,7 @@ class _CookieCacheSigner:
             key = next((k for k in await plugin._get_all_keys() if k["id"] == kid), None)
             if key is None:
                 return None
-            alg = key.get("alg") or plugin._alg()
+            alg = plugin._key_alg(key)
             claims = pyjwt.decode(
                 token,
                 key_from_jwk(json.loads(key["publicKey"])),
@@ -357,23 +360,39 @@ class JWTPlugin(Plugin):
         cfg = self.key_pair_config or {}
         return cfg.get("alg") or "EdDSA"
 
-    def _crv_default(self) -> str | None:
-        cfg = self.key_pair_config
-        return cfg.get("crv") if cfg and "crv" in cfg else None
+    def _key_alg(self, key: dict[str, Any]) -> str:
+        """TS v1.7.30 ``getKeyAlg`` (adapter.ts:33): a stored key keeps its own algorithm
+        when ``key_pair_config`` changes. An RSA key does not name one."""
+        if key.get("alg"):
+            return key["alg"]
+        public_jwk = json.loads(key["publicKey"])
+        alg = _CURVE_ALGS.get(public_jwk.get("crv", ""))
+        if alg is None and public_jwk.get("kty") == "RSA" and self._alg() not in _RSA_ALGS:
+            return "RS256"
+        return alg or self._alg()
+
+    async def _signing_alg(self) -> str:
+        """The algorithm the next token without a pinned key is signed with."""
+        if self.sign is not None:
+            return self._alg()
+        return self._key_alg(await self._get_latest_or_new_key())
 
     # --- jwks adapter (default DB-backed; TS adapter.ts) ------------------------------
 
     async def _get_all_keys(self) -> list[dict[str, Any]]:
         return await self.auth.adapter.find_many("jwks")
 
-    async def _get_latest_or_new_key(self) -> dict[str, Any]:
-        """TS ``getLatestKey`` + the ``sign.ts`` rotation guard: newest key by
-        ``createdAt``; create a fresh one when there is none or it has expired."""
-        keys = await self._get_all_keys()
-        latest = max(keys, key=lambda k: k["createdAt"], default=None)
-        if latest is None or (latest.get("expiresAt") and latest["expiresAt"] < utcnow()):
-            latest = await self._create_jwk()
-        return latest
+    async def _get_latest_or_new_key(self, *, pinned: bool = False) -> dict[str, Any]:
+        """TS v1.7.30 ``resolveSigningKey`` (sign.ts:104): the newest live key of the
+        configured algorithm, else the newest live key, else a fresh one. ``pinned`` asks for
+        the configured algorithm and never settles for another."""
+        now = utcnow()
+        keys = sorted(await self._get_all_keys(), key=lambda k: k["createdAt"], reverse=True)
+        live = [k for k in keys if not k.get("expiresAt") or k["expiresAt"] > now]
+        primary = next((k for k in live if self._key_alg(k) == self._alg()), None)
+        if primary is None and live and not pinned:
+            return live[0]
+        return primary or await self._create_jwk()
 
     async def _create_jwk(self) -> dict[str, Any]:
         """TS ``createJwk`` — persist a new key. Writes only the TS ``schema.ts`` columns."""
@@ -390,14 +409,14 @@ class JWTPlugin(Plugin):
     def _encode_private(self, private_jwk: dict[str, str]) -> str:
         if self.disable_private_key_encryption:
             return json.dumps(private_jwk)
-        return encode_jwk_private_key(self.auth.secret, private_jwk)
+        return encode_jwk_private_key(self.auth.secret_config, private_jwk)
 
     def _decode_private(self, key: dict[str, Any]) -> dict[str, str]:
         stored = key["privateKey"]
         if self.disable_private_key_encryption:
             return json.loads(stored)
         try:
-            return decode_jwk_private_key(self.auth.secret, stored)
+            return decode_jwk_private_key(self.auth.secret_config, stored)
         except Exception as exc:  # nacl CryptoError / ValueError -> TS BetterAuthError message
             raise ValueError(_DECRYPT_ERROR) from exc
 
@@ -413,6 +432,7 @@ class JWTPlugin(Plugin):
         sign_fn: Any,
         header: dict[str, Any] | None = None,
         signing_key_id: str | None = None,
+        signing_algorithm: str | None = None,
     ) -> str:
         now_seconds = math.floor(time.time())
         iat = payload.get("iat")
@@ -446,7 +466,7 @@ class JWTPlugin(Plugin):
                     "be provisioned before it can be referenced."
                 )
         else:
-            key = await self._get_latest_or_new_key()
+            key = await self._get_latest_or_new_key(pinned=signing_algorithm is not None)
         priv = key_from_jwk(self._decode_private(key))
 
         # jose sets exp/iss/aud unconditionally; iat/sub/nbf/jti stay as provided in payload.
@@ -457,7 +477,7 @@ class JWTPlugin(Plugin):
         claims = json.loads(dump_json(claims))  # JSON-safe (dates -> ISO, like TS JSON.stringify)
         # Caller header first so the resolved alg/kid always win (TS sign.ts:337).
         headers = {**(header or {}), "kid": key["id"]}
-        return pyjwt.encode(claims, priv, algorithm=self._alg(), headers=headers)
+        return pyjwt.encode(claims, priv, algorithm=self._key_alg(key), headers=headers)
 
     async def _get_jwt_token(self, session: dict[str, Any]) -> str:
         """TS ``getJwtToken`` — payload from ``definePayload`` (default ``session.user``),
@@ -490,8 +510,6 @@ class JWTPlugin(Plugin):
 
         now = utcnow()
         grace = timedelta(seconds=self.grace_period)
-        alg_default = self._alg()
-        crv_default = self._crv_default()
 
         out: list[dict[str, Any]] = []
         for key in keys:
@@ -499,12 +517,9 @@ class JWTPlugin(Plugin):
             if expires_at is not None and expires_at + grace <= now:
                 continue  # past grace window (TS: keep while expiresAt + grace > now)
             public_jwk = json.loads(key["publicKey"])
-            # TS merges {alg, crv, ...publicKey, kid}: the publicKey spread supplies the real
-            # crv/kty/x and leaves alg (public JWK has none). Order: alg, crv, kty, x, kid.
-            entry = {"alg": alg_default, "crv": crv_default, **public_jwk, "kid": key["id"]}
-            if entry.get("crv") is None:
-                del entry["crv"]
-            out.append(entry)
+            # TS order: alg, crv, then the rest of the public key, then kid
+            crv = {"crv": public_jwk["crv"]} if "crv" in public_jwk else {}
+            out.append({"alg": self._key_alg(key), **crv, **public_jwk, "kid": key["id"]})
         return {"keys": out}
 
     # --- endpoints --------------------------------------------------------------------
@@ -547,10 +562,14 @@ class JWTPlugin(Plugin):
         override_options: dict[str, Any] | None = None,
         header: dict[str, Any] | None = None,
         signing_key_id: str | None = None,
+        signing_algorithm: str | None = None,
     ) -> str:
         """TS server-only ``signJWT``: sign ``payload`` with the newest key, or the key whose id
-        is ``signing_key_id``. ``override_options`` may override
+        is ``signing_key_id``. ``signing_algorithm`` requires a key of that algorithm: only the
+        configured one can be asked for. ``override_options`` may override
         ``issuer``/``audience``/``expiration_time``/``sign`` for this call."""
+        if signing_algorithm is not None and signing_algorithm != self._alg():
+            raise ValueError(f'signJWT: no key with alg "{signing_algorithm}" can be minted')
         o = override_options or {}
         return await self._sign(
             dict(payload),
@@ -560,6 +579,7 @@ class JWTPlugin(Plugin):
             sign_fn=o.get("sign", self.sign),
             header=header,
             signing_key_id=signing_key_id,
+            signing_algorithm=signing_algorithm,
         )
 
     async def verify_jwt(self, token: str, issuer: str | None = None) -> dict[str, Any] | None:
@@ -580,7 +600,7 @@ class JWTPlugin(Plugin):
         want_aud = self.audience if self.audience is not None else base_origin
         try:
             payload = pyjwt.decode(
-                token, pub, algorithms=[self._alg()], issuer=want_iss, audience=want_aud
+                token, pub, algorithms=[self._key_alg(key)], issuer=want_iss, audience=want_aud
             )
         except Exception:
             return None
