@@ -347,8 +347,11 @@ IPAddressOptions(
 )
 ```
 
-Without `trusted_proxies`, a header with a single address is believed, so a
-client that reaches the app directly can forge it. A header with several
+Close the app port to everything except your proxy. The server does not check
+that the connection comes from a trusted proxy, so a client that reaches the app
+directly can forge the header, with or without `trusted_proxies`.
+
+Without `trusted_proxies`, a header with a single address is believed. A header with several
 addresses is ignored and the address of the connection is used: behind a proxy
 that appends to the header, every client then shares one rate limit. See [Production deploy](/deploy/production#trust-your-proxy-not-the-client).
 

@@ -33,7 +33,7 @@ auth = BetterAuth(
 | `verify_otp` | `callable \| None` | `None` | `({"phoneNumber", "code"}, ctx) -> bool`, a custom verifier replacing the stored-code comparison. |
 | `send_password_reset_otp` | `callable \| None` | `None` | Separate sender for password-reset codes, same signature as `send_otp`. |
 | `phone_number_validator` | `callable \| None` | `None` | `(phone_number) -> bool` format check. |
-| `require_verification` | `bool` | `False` | Block `/sign-in/phone-number` until the number is verified. |
+| `require_verification` | `bool` | `False` | Block `/sign-in/phone-number` and password reset by phone until the number is verified. A reset request for an unverified number answers as usual but sends no code. |
 | `callback_on_verification` | `callable \| None` | `None` | Called after a successful verification. |
 | `sign_up_on_verification` | `dict \| None` | `None` | Auto-create a user on first verification (temp-email settings). |
 
