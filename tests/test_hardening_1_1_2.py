@@ -499,3 +499,42 @@ async def test_a_refreshed_id_token_for_the_same_subject_is_kept():
     assert r.status_code == 200, r.text
     account = await auth.adapter.find_one("account", [Where("id", "acc1")])
     assert account["idToken"] == fresh
+
+
+# --- account keys match exactly, whatever the database collation -----------------------
+
+
+def _case_insensitive_accounts():
+    from better_auth.adapters.memory import MemoryAdapter
+
+    class Collating(MemoryAdapter):
+        """A case-insensitive collation (MySQL's default) on ``account.accountId``."""
+
+        async def find_many(self, model, where=None, *, limit=None, **kwargs):
+            if model != "account" or not where:
+                return await super().find_many(model, where, limit=limit, **kwargs)
+            rows = await super().find_many(model, None, limit=10_000)
+            wanted = {w.field: str(w.value).lower() for w in where}
+            matched = [
+                r for r in rows if all(str(r.get(f)).lower() == v for f, v in wanted.items())
+            ]
+            return matched[: limit or 100]
+
+    return Collating()
+
+
+async def test_an_account_key_differing_only_in_case_is_another_account():
+    from conftest import make_auth
+
+    auth = make_auth(adapter=_case_insensitive_accounts())
+    async with make_client(auth) as client:
+        signup = await sign_up(client)
+    await _make_account(auth, signup["user"]["id"], id="a1", accountId="victim")
+    found = await auth.internal.find_account_by_key("github", "victim")
+    assert found is not None and found["id"] == "a1"
+    assert await auth.internal.find_account_by_key("github", "VICTIM") is None
+    assert await auth.internal.find_account_owner_by_key("github", "VICTIM") is None
+    # a real second account whose key differs only in case is no duplicate either
+    await _make_account(auth, signup["user"]["id"], id="a2", accountId="VICTIM")
+    found = await auth.internal.find_account_by_key("github", "VICTIM")
+    assert found is not None and found["id"] == "a2"

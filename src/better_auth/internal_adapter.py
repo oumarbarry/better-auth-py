@@ -47,6 +47,7 @@ DAY = 60 * 60 * 24
 _CLEANUP_LOCK_EXPIRES_S = 5.0
 _CLEANUP_LOCK_WAIT_S = 2.0
 _CLEANUP_LOCK_POLL_S = 0.25
+_ACCOUNT_KEY_SCAN_LIMIT = 1000  # TS exact-match.ts: 10 pages of 100
 
 # Warn at most once when a single-use value is consumed without getAndDelete.
 _warned_non_atomic_consume = False
@@ -583,21 +584,32 @@ class InternalAdapter:
         await self._delete("account", [Where("id", account_id)])
 
     async def find_account_by_key(self, provider_id: str, account_id: str) -> dict[str, Any] | None:
-        """The account for the exact ``(providerId, accountId)`` key (TS v1.7.6
-        ``findAccountByKey``, db/internal-adapter.ts:1192). Duplicate rows for one key
-        raise instead of picking one: the owner would be ambiguous."""
+        """The account for the exact ``(providerId, accountId)`` key (TS
+        ``findExactAccountByKey``, db/exact-match.ts, 18568e223). A case or accent
+        insensitive collation also returns look-alikes such as ``VICTIM`` for
+        ``victim``, so the rows are compared again here. Duplicate rows for one key
+        raise instead of picking one: the owner would be ambiguous.
+
+        ponytail: one query capped at 1000 candidates, failing closed past it; TS pages
+        by id up to the same cap. Page too if a provider ever needs more look-alikes."""
         rows = await self.adapter.find_many(
             "account",
             [Where("providerId", provider_id), Where("accountId", account_id)],
-            limit=2,
+            limit=_ACCOUNT_KEY_SCAN_LIMIT + 1,
         )
-        if len(rows) > 1:
+        if len(rows) > _ACCOUNT_KEY_SCAN_LIMIT:
+            raise BetterAuthError(
+                "Exceeded candidate account scan limit while resolving account key for "
+                f"provider {json.dumps(provider_id)}."
+            )
+        exact = [r for r in rows if r["providerId"] == provider_id and r["accountId"] == account_id]
+        if len(exact) > 1:
             raise BetterAuthError(
                 "Multiple accounts match the same accountId for provider "
                 f"{json.dumps(provider_id)}. Resolve duplicate account identities "
                 "before continuing."
             )
-        return rows[0] if rows else None
+        return exact[0] if exact else None
 
     async def find_account_owner_by_key(
         self, provider_id: str, account_id: str
@@ -608,7 +620,8 @@ class InternalAdapter:
         account = await self.find_account_by_key(provider_id, account_id)
         if account is None:
             return None
-        return account, await self.adapter.find_one("user", [Where("id", account["userId"])])
+        user = await self.adapter.find_one("user", [Where("id", account["userId"])])
+        return account, user if user is not None and user["id"] == account["userId"] else None
 
     async def update_password(self, user_id: str, password: str) -> None:
         """Set the password on a user's credential account (TS
