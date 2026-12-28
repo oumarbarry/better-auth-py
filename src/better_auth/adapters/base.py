@@ -18,6 +18,12 @@ from .transform import Caps, transform_input, transform_output
 
 SortBy = dict[str, str]  # {"field": ..., "direction": "asc" | "desc"}
 
+#: ``find_many(limit=NO_LIMIT)`` for a read that must see every row: without a limit the
+#: adapter returns ``default_find_many_limit`` (100) rows and row 101 onward is lost. Ours:
+#: TS fixed these reads with ``findAllPages`` then reverted it (bb3d38dab).
+#: ponytail: one query for all rows; page through when a table outgrows memory.
+NO_LIMIT = 2**31 - 1
+
 
 class Where:
     """A single condition.

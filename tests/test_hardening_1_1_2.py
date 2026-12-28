@@ -1469,3 +1469,93 @@ async def test_sso_admission_respects_the_membership_limit_and_hooks():
         assert len(rows) == expected == len(added), limit
         if rows:
             assert rows[0]["role"] == "admin" and rows[0]["organizationId"] == "org-1"
+
+
+# --- reads that must see every row, not the adapter's default page ----------------------
+#
+# Without a limit, find_many returns ``default_find_many_limit`` rows (100). A cap of 1
+# makes every such read visible with two rows.
+
+
+def _capped(**kwargs):
+    from better_auth import MemoryAdapter
+    from better_auth.config import AdvancedDatabase
+    from conftest import make_auth
+
+    return make_auth(adapter=MemoryAdapter(AdvancedDatabase(default_find_many_limit=1)), **kwargs)
+
+
+async def test_list_sessions_returns_every_session():
+    auth = _capped()
+    async with make_client(auth) as client, make_client(auth) as other:
+        uid = (await sign_up(client))["user"]["id"]
+        login = {"email": SIGNUP["email"], "password": SIGNUP["password"]}
+        await other.post("/api/auth/sign-in/email", json=login)
+        assert len((await client.get("/api/auth/list-sessions")).json()) == 2
+    assert len(await auth.internal.list_sessions(uid)) == 2
+
+
+async def test_account_routes_see_an_account_past_the_first_page():
+    auth = _capped()
+    async with make_client(auth) as client:
+        uid = (await sign_up(client))["user"]["id"]
+        await _make_account(auth, uid)  # the credential account comes first
+        assert len((await client.get("/api/auth/list-accounts")).json()) == 2
+        r = await client.post("/api/auth/unlink-account", json={"accountId": "acc1"})
+        assert r.status_code == 200, r.text
+
+
+async def test_refresh_token_finds_an_account_past_the_first_page():
+    auth = gh_auth(VERIFIED, adapter=_capped().adapter, refresh_response={"access_token": "f"})
+    async with make_client(auth) as client:
+        await _make_account(auth, (await sign_up(client))["user"]["id"])
+        r = await client.post("/api/auth/refresh-token", json={"accountId": "acc1"})
+        assert r.status_code == 200, r.text
+        r = await client.post("/api/auth/get-access-token", json={"accountId": "acc1"})
+        assert r.status_code == 200, r.text
+
+
+async def test_legacy_account_routes_see_an_account_past_the_first_page():
+    auth = gh_auth(
+        VERIFIED,
+        adapter=_capped().adapter,
+        account=AccountOptions(legacy_account_selection=True),
+        refresh_response={"access_token": "f"},
+    )
+    async with make_client(auth) as client:
+        await _make_account(auth, (await sign_up(client))["user"]["id"])
+        body = {"providerId": "github"}
+        assert (await client.post("/api/auth/refresh-token", json=body)).status_code == 200
+        r = await client.get("/api/auth/account-info?accountId=4242&providerId=github")
+        assert r.status_code != 400, r.text
+        r = await client.post("/api/auth/unlink-account", json=body)
+        assert r.status_code == 200, r.text
+
+
+async def test_sign_out_finds_a_logout_account_past_the_first_page():
+    from test_email_password import _LogoutProvider
+
+    _LogoutProvider.calls = []
+    auth = _capped(social_providers={"github": _LogoutProvider(client_id="c", client_secret="s")})
+    async with make_client(auth) as client:
+        await _make_account(auth, (await sign_up(client))["user"]["id"], idToken="id-hint")
+        await client.post("/api/auth/sign-out", json={})
+    assert _LogoutProvider.calls[0]["id_token"] == "id-hint"
+
+
+async def test_a_vetoed_update_session_signs_nothing():
+    from better_auth.config import CookieCache, SessionOptions
+    from better_auth.schema import Field
+    from conftest import make_auth
+
+    session = SessionOptions(
+        additional_fields={"role": Field("string")}, cookie_cache=CookieCache(enabled=True)
+    )
+    hooks = {"session": {"update": {"before": lambda data, ctx=None: False}}}
+    auth = make_auth(session=session, database_hooks=hooks)
+    async with make_client(auth) as client:
+        await sign_up(client)
+        r = await client.post("/api/auth/update-session", json={"role": "admin"})
+        assert r.status_code == 400 and r.json()["code"] == "FAILED_TO_UPDATE_SESSION", r.text
+        got = (await client.get("/api/auth/get-session")).json()
+    assert got["session"].get("role") is None

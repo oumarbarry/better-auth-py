@@ -21,7 +21,7 @@ from urllib.parse import quote, urlencode
 import httpx
 import jwt
 
-from ..adapters.base import Where
+from ..adapters.base import NO_LIMIT, Where
 from ..crypto import (
     derive_purpose_key,
     generate_id,
@@ -1364,10 +1364,11 @@ async def resolve_user_account(ctx: Ctx, user_id: str, selection: dict[str, Any]
     (``account.storeAccountCookie``) is not ported; resolve it here once it is.
     """
     if "accountId" in selection:
-        accounts = await ctx.adapter.find_many("account", [Where("userId", user_id)])
-        for account in accounts:
-            if account["id"] == selection["accountId"]:
-                return account
+        account = await ctx.adapter.find_one(
+            "account", [Where("id", selection["accountId"]), Where("userId", user_id)]
+        )
+        if account is not None:
+            return account
     raise APIError(400, "ACCOUNT_NOT_FOUND", "Account not found")
 
 
@@ -1389,7 +1390,9 @@ async def select_user_account(
             f"Provider {provider_id} does not support token refreshing.",
         )
     account_id = data.get("accountId")
-    for account in await ctx.adapter.find_many("account", [Where("userId", user_id)]):
+    for account in await ctx.adapter.find_many(
+        "account", [Where("userId", user_id)], limit=NO_LIMIT
+    ):
         if account["providerId"] == provider_id and (
             not account_id or account["accountId"] == account_id
         ):

@@ -28,7 +28,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 from weakref import WeakValueDictionary
 
-from .adapters.base import BaseAdapter, Where
+from .adapters.base import NO_LIMIT, BaseAdapter, Where
 from .crypto import b64url_encode_nopad, default_key_hasher, generate_id
 from .oauth.validate_user_info import assert_valid_user_info, assert_valid_user_info_source
 from .secondary_storage import SecondaryStorage
@@ -45,7 +45,6 @@ DAY = 60 * 60 * 24
 
 # TS v1.7.6 db/revoke-unproven-account-access.ts:5-7 (milliseconds there).
 _CLEANUP_LOCK_EXPIRES_S = 5.0
-_NO_LIMIT = 2**31 - 1
 #: plugin rows that let their holder in without the email, with their owner column, in
 #: delete order (an access token references its refresh token). Ours: TS strips only
 #: accounts and sessions when an email proof promotes an unverified user. A second factor
@@ -572,7 +571,7 @@ class InternalAdapter:
         ``keep_credential`` spares the credential account a password reset has just
         written."""
         for account in await self.adapter.find_many(
-            "account", [Where("userId", user_id)], limit=_NO_LIMIT
+            "account", [Where("userId", user_id)], limit=NO_LIMIT
         ):
             if not (keep_credential and account.get("providerId") == "credential"):
                 await self.delete_account(account["id"])
@@ -1145,7 +1144,7 @@ class InternalAdapter:
                     continue
                 sessions.append(_parse_dates(parsed["session"]))
             return sessions
-        return await self.adapter.find_many("session", [Where("userId", user_id)])
+        return await self.adapter.find_many("session", [Where("userId", user_id)], limit=NO_LIMIT)
 
     async def update_session(self, token: str, values: dict[str, Any]) -> dict[str, Any] | None:
         custom_fn: CustomFn | None = None

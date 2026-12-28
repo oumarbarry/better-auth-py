@@ -14,7 +14,7 @@ from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 import httpx
 import jwt as pyjwt
 
-from .adapters.base import Where
+from .adapters.base import NO_LIMIT, Where
 from .base_url import append_query_params
 from .config import UserOptions
 from .crypto import (
@@ -399,7 +399,7 @@ async def _provider_logout_url(ctx: Ctx, user_id: str, body: dict[str, Any]) -> 
     A provider opts in with ``async create_end_session_url(*, id_token,
     post_logout_redirect_uri, state) -> str | None`` (TS ``createEndSessionURL``).
     """
-    accounts = await ctx.adapter.find_many("account", [Where("userId", user_id)])
+    accounts = await ctx.adapter.find_many("account", [Where("userId", user_id)], limit=NO_LIMIT)
     providers = ctx.auth.social_providers
     logout_accounts = sorted(
         (
@@ -471,6 +471,7 @@ async def list_sessions(ctx: Ctx) -> AuthResponse:
     sessions = await ctx.adapter.find_many(
         "session",
         [Where("userId", result["user"]["id"]), Where("expiresAt", utcnow(), "gt")],
+        limit=NO_LIMIT,
     )
     # TS 352503768: session tokens stay out of caches
     return AuthResponse(
@@ -526,9 +527,20 @@ async def update_session(ctx: Ctx) -> AuthResponse:
     if not updates:
         raise APIError(400, "BAD_REQUEST", "No fields to update")
     updates["updatedAt"] = utcnow()
+    passed = False
+
+    def on_write(data: dict[str, Any]) -> bool:
+        nonlocal passed
+        passed = True
+        return True
+
     updated = await ctx.internal.update(
-        "session", [Where("token", result["session"]["token"])], updates, ctx=ctx
+        "session", [Where("token", result["session"]["token"])], updates, ctx=ctx, on_write=on_write
     )
+    if not passed:
+        # ours: TS signs the refused values into the cookie when a hook vetoes. Answer as
+        # update-user does for a veto (``_update_user_or_fail``).
+        raise APIError(400, "FAILED_TO_UPDATE_SESSION", "Failed to update session")
     new_session = updated or {**result["session"], **updates}
     response = AuthResponse(body={"session": ctx.auth.parse_session_output(new_session)})
     for cookie in await set_session_cookies(ctx.auth, ctx.request, new_session, result["user"]):
@@ -1187,7 +1199,9 @@ async def delete_user_callback(ctx: Ctx) -> AuthResponse:
 
 async def list_accounts(ctx: Ctx) -> AuthResponse:
     result = await ctx.require_session()
-    accounts = await ctx.adapter.find_many("account", [Where("userId", result["user"]["id"])])
+    accounts = await ctx.adapter.find_many(
+        "account", [Where("userId", result["user"]["id"])], limit=NO_LIMIT
+    )
     sanitized = []
     for account in accounts:
         # schema-driven output filter drops returned:false fields (tokens/password);
@@ -1219,7 +1233,9 @@ async def unlink_account(ctx: Ctx) -> AuthResponse:
         return await _legacy_unlink_account(ctx, result["user"]["id"], body)
     if set(body) != {"accountId"} or not isinstance(body["accountId"], str):
         raise APIError(400, "INVALID_BODY", "'accountId' is required")
-    accounts = await ctx.adapter.find_many("account", [Where("userId", result["user"]["id"])])
+    accounts = await ctx.adapter.find_many(
+        "account", [Where("userId", result["user"]["id"])], limit=NO_LIMIT
+    )
     if len(accounts) == 1 and not ctx.auth.account.account_linking.allow_unlinking_all:
         raise APIError(400, "FAILED_TO_UNLINK_LAST_ACCOUNT", "You can't unlink your last account")
     account = next((a for a in accounts if a["id"] == body["accountId"]), None)
@@ -1232,7 +1248,7 @@ async def unlink_account(ctx: Ctx) -> AuthResponse:
 async def _legacy_unlink_account(ctx: Ctx, user_id: str, body: dict[str, Any]) -> AuthResponse:
     """The 1.0 port's unlink (``account.legacy_account_selection``): every account of
     ``providerId``, narrowed by the provider's ``accountId`` when given."""
-    accounts = await ctx.adapter.find_many("account", [Where("userId", user_id)])
+    accounts = await ctx.adapter.find_many("account", [Where("userId", user_id)], limit=NO_LIMIT)
     matching = [
         account
         for account in accounts
@@ -1255,7 +1271,7 @@ async def _legacy_account_info_account(
     """The 1.0 port's /account-info lookup (``account.legacy_account_selection``): the
     Better Auth id first when no ``providerId`` is given, else the provider's
     ``accountId`` optionally narrowed by ``providerId``."""
-    accounts = await ctx.adapter.find_many("account", [Where("userId", user_id)])
+    accounts = await ctx.adapter.find_many("account", [Where("userId", user_id)], limit=NO_LIMIT)
     account_id = query.get("accountId")
     provider_id = query.get("providerId")
     if provider_id is None:
