@@ -57,7 +57,7 @@ import hashlib
 import inspect
 import json
 from datetime import timedelta
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, TypeGuard
 
 from ..access_control import ORG_DEFAULT_ROLES, AccessControl, Role
 from ..adapters.base import BaseAdapter, Where
@@ -249,7 +249,10 @@ def parse_roles(roles: str | list[str]) -> str:
 # --- permission resolution (has-permission.ts + permission.ts) --------------------
 
 
-def _is_valid_role_permission(value: Any) -> bool:
+_PERMISSION_SHAPE = "permission must map each resource to a list of actions"
+
+
+def _is_valid_role_permission(value: Any) -> TypeGuard[dict[str, list[str]]]:
     """TS ``z.record(z.string(), z.array(z.string()))`` shape guard for a parsed permission."""
     if not isinstance(value, dict):
         return False
@@ -2653,8 +2656,9 @@ class OrganizationPlugin(Plugin):
         if not isinstance(role_name, str):
             raise APIError(400, "INVALID_BODY", "role is required")
         permission = body.get("permission")
-        if not isinstance(permission, dict):
-            raise APIError(400, "INVALID_BODY", "permission is required")
+        if not _is_valid_role_permission(permission):
+            # a stored malformed permission would break every later check for the org
+            raise APIError(400, "INVALID_BODY", _PERMISSION_SHAPE)
         additional = body.get("additionalFields") or {}
 
         if self.ac is None:
@@ -2843,6 +2847,8 @@ class OrganizationPlugin(Plugin):
             {k: v for k, v in data.items() if k not in ("permission", "roleName")},
         )
         if new_permission is not None:
+            if not _is_valid_role_permission(new_permission):
+                raise APIError(400, "INVALID_BODY", _PERMISSION_SHAPE)
             self._check_invalid_resources(new_permission)
             await self._check_member_has_permission(
                 ctx,

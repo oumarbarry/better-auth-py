@@ -626,3 +626,42 @@ async def test_a_wildcard_origin_keeps_the_dns_check():
         exact.is_configured_origin,
         lambda _host: ["10.0.0.5"],
     )
+
+
+# --- a malformed role permission is refused, not stored ---------------------------------
+
+
+async def test_a_role_permission_must_map_resources_to_action_lists():
+    from better_auth.access_control import ORG_DEFAULT_STATEMENTS, create_access_control
+    from better_auth.plugins_ext.organization import OrganizationPlugin
+    from conftest import make_auth
+
+    plugin = OrganizationPlugin(
+        ac=create_access_control(ORG_DEFAULT_STATEMENTS), dynamic_access_control={"enabled": True}
+    )
+    auth = make_auth(plugins=[plugin])
+    async with make_client(auth) as client:
+        await sign_up(client)
+        org = (
+            await client.post("/api/auth/organization/create", json={"name": "A", "slug": "a"})
+        ).json()
+        base = {"organizationId": org["id"]}
+        for bad in ({"member": ""}, {"member": [1]}, {"member": None}):
+            r = await client.post(
+                "/api/auth/organization/create-role", json={**base, "role": "x", "permission": bad}
+            )
+            assert r.status_code == 400, r.text
+        ok = await client.post(
+            "/api/auth/organization/create-role",
+            json={**base, "role": "x", "permission": {"member": ["create"]}},
+        )
+        assert ok.status_code == 200, ok.text
+        bad = await client.post(
+            "/api/auth/organization/update-role",
+            json={**base, "roleName": "x", "data": {"permission": {"member": "create"}}},
+        )
+        assert bad.status_code == 400, bad.text
+        deleted = await client.post(
+            "/api/auth/organization/delete-role", json={**base, "roleName": "x"}
+        )
+        assert deleted.status_code == 200, deleted.text
