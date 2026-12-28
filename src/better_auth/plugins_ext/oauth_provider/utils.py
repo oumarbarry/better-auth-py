@@ -184,7 +184,7 @@ def sign_oauth_query(
     return urlencode(params, quote_via=quote_plus)
 
 
-def verify_oauth_query_params(oauth_query: str, secret: str) -> bool:
+def verify_oauth_query_params(oauth_query: str, secret: str | list[str]) -> bool:
     """Verify a signed query — TS ``verifyOAuthQueryParams``: exactly one ``sig``, constant-time
     match over the canonicalized remainder, and ``exp`` not in the past."""
     pairs = parse_query(oauth_query)
@@ -195,12 +195,13 @@ def verify_oauth_query_params(oauth_query: str, secret: str) -> bool:
     except ValueError:
         exp_ms = float("nan")  # JS Number("abc") -> NaN -> comparison is false
     remaining = [(k, v) for k, v in pairs if k != "sig"]
-    verify_sig = make_signature(canonicalize_oauth_query_params(remaining), secret)
+    canonical = canonicalize_oauth_query_params(remaining)
+    secrets = [secret] if isinstance(secret, str) else secret
     now_ms = utcnow().timestamp() * 1000
     return (
         len(sigs) == 1
         and bool(sigs[0])
-        and constant_time_equal(sigs[0], verify_sig)
+        and any(constant_time_equal(sigs[0], make_signature(canonical, key)) for key in secrets)
         and exp_ms >= now_ms
     )
 

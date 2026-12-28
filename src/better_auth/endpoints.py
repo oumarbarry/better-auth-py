@@ -771,7 +771,7 @@ async def verify_email(ctx: Ctx) -> AuthResponse:
     if not token:
         return fail("INVALID_TOKEN")
     try:
-        payload = decode_email_verification_token(ctx.auth.secret, token)
+        payload = decode_email_verification_token(ctx.auth.verification_secrets, token)
     except pyjwt.ExpiredSignatureError:
         return fail("TOKEN_EXPIRED")
     except pyjwt.InvalidTokenError:

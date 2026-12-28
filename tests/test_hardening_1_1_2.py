@@ -74,3 +74,84 @@ async def test_sign_out_hands_the_provider_the_id_token_in_clear():
         )
         await client.post("/api/auth/sign-out", json={})
     assert _LogoutProvider.calls[0]["id_token"] == "id-hint"
+
+
+# --- values signed or encrypted before a secret rotation keep working -------------------
+
+OLD = "old-secret-0123456789-0123456789-abcd"
+NEW = "new-secret-0123456789-0123456789-abcd"
+
+
+def _rotated(adapter, **kwargs):
+    """The same database after a rotation done as the docs say: ``secret`` is the new
+    value and the old one stays in ``secrets``."""
+    from conftest import make_auth
+
+    return make_auth(secret=NEW, secrets=[(2, NEW), (1, OLD)], adapter=adapter, **kwargs)
+
+
+async def test_session_cookie_signed_before_a_rotation_still_signs_in():
+    from conftest import make_auth
+
+    before = make_auth(secret=OLD)
+    async with make_client(before) as client:
+        await sign_up(client)
+        cookies = dict(client.cookies)
+    after = _rotated(before.adapter)
+    async with make_client(after) as client:
+        client.cookies.update(cookies)
+        session = (await client.get("/api/auth/get-session")).json()
+    assert session is not None and session["user"]["email"]
+
+
+async def test_cookie_cache_signed_before_a_rotation_is_accepted():
+    from better_auth.config import CookieCache, SessionOptions
+    from better_auth.cookie_cache import decode_cookie_cache
+    from conftest import make_auth
+
+    options = SessionOptions(cookie_cache=CookieCache(enabled=True))
+    before = make_auth(secret=OLD, session=options)
+    async with make_client(before) as client:
+        await sign_up(client)
+        cache = client.cookies["better-auth.session_data"]
+    after = _rotated(before.adapter, session=options)
+    assert await decode_cookie_cache(after, cache) is not None
+
+
+async def test_two_factor_secret_encrypted_before_a_rotation_still_verifies():
+    from better_auth.crypto import generate_totp
+    from better_auth.plugins_ext.two_factor import TwoFactorPlugin
+    from conftest import SIGNUP, make_auth
+
+    before = make_auth(secret=OLD, plugins=[TwoFactorPlugin()])
+    async with make_client(before) as client:
+        signup = await sign_up(client)
+        enabled = await client.post(
+            "/api/auth/two-factor/enable", json={"password": SIGNUP["password"]}
+        )
+        assert enabled.status_code == 200, enabled.text
+        cookies = dict(client.cookies)
+    row = await before.adapter.find_one("twoFactor", [Where("userId", signup["user"]["id"])])
+    assert row is not None
+    code = generate_totp(symmetric_decrypt(OLD, row["secret"]))
+    after = _rotated(before.adapter, plugins=[TwoFactorPlugin()])
+    async with make_client(after) as client:
+        client.cookies.update(cookies)
+        verified = await client.post("/api/auth/two-factor/verify-totp", json={"code": code})
+    assert verified.status_code == 200, verified.text
+
+
+async def test_email_verification_link_signed_before_a_rotation_still_verifies():
+    from better_auth.crypto import sign_email_verification_token
+    from conftest import make_auth
+
+    before = make_auth(secret=OLD)
+    async with make_client(before) as client:
+        signup = await sign_up(client)
+    token = sign_email_verification_token(OLD, signup["user"]["email"])
+    after = _rotated(before.adapter)
+    async with make_client(after) as client:
+        r = await client.get(f"/api/auth/verify-email?token={token}")
+    assert r.status_code in (200, 302), r.text
+    user = await after.adapter.find_one("user", [Where("id", signup["user"]["id"])])
+    assert user["emailVerified"] is True

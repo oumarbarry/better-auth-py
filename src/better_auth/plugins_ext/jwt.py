@@ -397,7 +397,7 @@ class JWTPlugin(Plugin):
         if self.disable_private_key_encryption:
             return json.loads(stored)
         try:
-            return decode_jwk_private_key(self.auth.secret, stored)
+            return decode_jwk_private_key(self.auth.secret_config, stored)
         except Exception as exc:  # nacl CryptoError / ValueError -> TS BetterAuthError message
             raise ValueError(_DECRYPT_ERROR) from exc
 

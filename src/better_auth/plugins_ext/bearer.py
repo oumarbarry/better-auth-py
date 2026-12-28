@@ -84,7 +84,7 @@ class BearerPlugin(Plugin):
         else:
             signed = sign_value(ctx.auth.secret, token)
 
-        raw = unsign_value(ctx.auth.secret, signed)
+        raw = unsign_value(ctx.auth.verification_secrets, signed)
         if raw is None:
             return None  # invalid signature -> fall through unauthenticated
 

@@ -346,7 +346,7 @@ def _get_confirmation_state(ctx: Ctx) -> dict[str, Any] | None:
     """The signed state, or ``None`` when absent, tampered or malformed (logout.ts:495-547)."""
     name = cookie_name(ctx.auth, "session_token" + LOGOUT_CONFIRMATION_COOKIE_SUFFIX)
     raw = ctx.request.cookies().get(name)
-    value = unsign_value(ctx.auth.secret, raw) if raw else None
+    value = unsign_value(ctx.auth.verification_secrets, raw) if raw else None
     if value is None:
         return None
     try:
@@ -379,7 +379,7 @@ def _get_confirmation_state(ctx: Ctx) -> dict[str, Any] | None:
 async def _current_browser_session(ctx: Ctx) -> dict[str, Any] | None:
     """The session named by the signed session cookie, bearer tokens ignored (logout.ts:557)."""
     raw = ctx.request.cookies().get(cookie_name(ctx.auth))
-    token = unsign_value(ctx.auth.secret, raw) if raw else None
+    token = unsign_value(ctx.auth.verification_secrets, raw) if raw else None
     if not token:
         return None
     try:

@@ -617,7 +617,7 @@ class AdminPlugin(Plugin):
             raise APIError(500, "INTERNAL_SERVER_ERROR", "Failed to find user")
 
         raw = ctx.request.cookies().get(cookie_name(auth, "admin_session"))
-        admin_cookie = unsign_value(auth.secret, raw) if raw else None
+        admin_cookie = unsign_value(auth.verification_secrets, raw) if raw else None
         if not admin_cookie:
             raise APIError(500, "INTERNAL_SERVER_ERROR", "Failed to find admin session")
         admin_token, _, dont_remember_flag = admin_cookie.partition(":")

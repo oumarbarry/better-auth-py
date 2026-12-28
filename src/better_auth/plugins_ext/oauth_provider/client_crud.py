@@ -158,7 +158,7 @@ async def get_client_public_prelogin_endpoint(ctx: Ctx, opts: Any) -> dict[str, 
         raise APIError(400, "BAD_REQUEST")
     body = ctx.body()
     oauth_query = body.get("oauth_query") or ""
-    if not verify_oauth_query_params(oauth_query, ctx.auth.secret):
+    if not verify_oauth_query_params(oauth_query, ctx.auth.verification_secrets):
         raise OAuthError(401, "invalid_signature", "invalid signature")
     return await get_client_public_endpoint(ctx, opts, body["client_id"])
 

@@ -187,7 +187,7 @@ class EmailOTPPlugin(Plugin):
     async def _verify_stored(self, stored: str, otp: str) -> bool:
         store = self.store_otp
         if store == "encrypted":
-            return same_text(symmetric_decrypt(self.auth.secret, stored), otp)
+            return same_text(symmetric_decrypt(self.auth.secret_config, stored), otp)
         if store == "hashed":
             return same_text(default_key_hasher(otp), stored)
         if isinstance(store, dict) and "hash" in store:
@@ -202,7 +202,7 @@ class EmailOTPPlugin(Plugin):
         if store == "plain":
             return stored
         if store == "encrypted":
-            return symmetric_decrypt(self.auth.secret, stored)
+            return symmetric_decrypt(self.auth.secret_config, stored)
         if isinstance(store, dict) and "decrypt" in store:
             return await _maybe_await(store["decrypt"](stored))
         return None
@@ -324,7 +324,7 @@ class EmailOTPPlugin(Plugin):
             raise APIError(400, "BAD_REQUEST", "OTP is hashed, cannot return the plain text OTP")
         stored, _attempts = _split_at_last_colon(vv["value"])
         if store == "encrypted":
-            return symmetric_decrypt(self.auth.secret, stored)
+            return symmetric_decrypt(self.auth.secret_config, stored)
         if isinstance(store, dict) and "decrypt" in store:
             return await _maybe_await(store["decrypt"](stored))
         return stored

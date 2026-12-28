@@ -254,9 +254,16 @@ def expire_cookie_cache(auth: BetterAuth) -> str:
 
 def _decode_sync(auth: BetterAuth, value: str) -> Decoded | None:
     if auth.session_options.cookie_cache.strategy == "jwt":
-        try:
-            claims = pyjwt.decode(value, auth.secret, algorithms=["HS256"])
-        except Exception:
+        claims = None
+        for key in auth.verification_secrets:
+            try:
+                claims = pyjwt.decode(value, key, algorithms=["HS256"])
+                break
+            except pyjwt.InvalidSignatureError:
+                continue
+            except Exception:
+                return None
+        if claims is None:
             return None
         payload = parse_cookie_cache_payload(claims)
         if payload is None:
@@ -278,8 +285,11 @@ def _decode_sync(auth: BetterAuth, value: str) -> Decoded | None:
         return None
     if not isinstance(expires_at, (int, float)) or isinstance(expires_at, bool):
         return None
-    expected = sign_hmac_b64url(auth.secret, _dumps({**payload, "expiresAt": expires_at}))
-    if not hmac.compare_digest(signature.encode(), expected.encode()):
+    signed = _dumps({**payload, "expiresAt": expires_at})
+    if not any(
+        hmac.compare_digest(signature.encode(), sign_hmac_b64url(key, signed).encode())
+        for key in auth.verification_secrets
+    ):
         return None
     parsed = parse_cookie_cache_payload(payload)
     return (parsed, expires_at) if parsed is not None else None

@@ -424,7 +424,7 @@ class TwoFactorPlugin(Plugin):
     async def _decode_backup_codes(self, stored: str) -> list[str] | None:
         store = self._backup_store
         if store == "encrypted":
-            decrypted = symmetric_decrypt(self.auth.secret, stored)
+            decrypted = symmetric_decrypt(self.auth.secret_config, stored)
         elif isinstance(store, dict) and "decrypt" in store:
             decrypted = await _maybe_await(store["decrypt"](stored))
         else:
@@ -459,7 +459,7 @@ class TwoFactorPlugin(Plugin):
             plain = await _maybe_await(store["decrypt"](stored))
             return hmac.compare_digest(plain.encode(), provided.encode())
         if store == "encrypted":
-            plain = symmetric_decrypt(self.auth.secret, stored)
+            plain = symmetric_decrypt(self.auth.secret_config, stored)
             return hmac.compare_digest(plain.encode(), provided.encode())
         return hmac.compare_digest(stored.encode(), provided.encode())
 
@@ -533,7 +533,7 @@ class TwoFactorPlugin(Plugin):
             )
         # sign-in challenge: read the signed two_factor cookie (its value is the identifier)
         raw = ctx.request.cookies().get(cookie_name(auth, TWO_FACTOR_COOKIE_NAME))
-        identifier = unsign_value(auth.secret, raw) if raw else None
+        identifier = unsign_value(auth.verification_secrets, raw) if raw else None
         if not identifier:
             raise _err(401, "INVALID_TWO_FACTOR_COOKIE")
         verification = await auth.internal.find_verification_value(identifier)
@@ -637,7 +637,7 @@ class TwoFactorPlugin(Plugin):
             resp.set_cookie(cookie)
         # revoke the trust-device record + cookie
         raw = ctx.request.cookies().get(cookie_name(self.auth, TRUST_DEVICE_COOKIE_NAME))
-        trust = unsign_value(self.auth.secret, raw) if raw else None
+        trust = unsign_value(self.auth.verification_secrets, raw) if raw else None
         if trust:
             _token, _sep, trust_id = trust.partition("!")
             if trust_id:
@@ -655,7 +655,7 @@ class TwoFactorPlugin(Plugin):
         tf = await self.auth.adapter.find_one(self.table, [Where("userId", user["id"])])
         if not tf:
             raise _err(400, "TOTP_NOT_ENABLED")
-        secret = symmetric_decrypt(self.auth.secret, tf["secret"])
+        secret = symmetric_decrypt(self.auth.secret_config, tf["secret"])
         await self._require_password(
             user["id"], ctx.body().get("password"), self._totp_allow_passwordless
         )
@@ -737,7 +737,7 @@ class TwoFactorPlugin(Plugin):
             else None
         )
         try:
-            decrypted = symmetric_decrypt(self.auth.secret, tf["secret"])
+            decrypted = symmetric_decrypt(self.auth.secret_config, tf["secret"])
             steps = totp_steps(
                 body["code"], secret=decrypted, digits=self._totp_digits, period=self._totp_period
             )
@@ -1038,12 +1038,15 @@ class TwoFactorPlugin(Plugin):
         if not self._sign_in_matcher(ctx) or not user.get("twoFactorEnabled"):
             return False, None
         raw = ctx.request.cookies().get(cookie_name(auth, TRUST_DEVICE_COOKIE_NAME))
-        trust_cookie = unsign_value(auth.secret, raw) if raw else None
+        trust_cookie = unsign_value(auth.verification_secrets, raw) if raw else None
         token, _sep, trust_id = (trust_cookie or "").partition("!")
         if not token or not trust_id:
             return True, trust_cookie
-        expected = sign_hmac_b64url(auth.secret, f"{user['id']}!{trust_id}")
-        if not hmac.compare_digest(token.encode(), expected.encode()):
+        signed = f"{user['id']}!{trust_id}"
+        if not any(
+            hmac.compare_digest(token.encode(), sign_hmac_b64url(key, signed).encode())
+            for key in auth.verification_secrets
+        ):
             return True, trust_cookie
         record = await auth.internal.find_verification_value(trust_id)
         expires = _as_datetime(record["expiresAt"]) if record else None

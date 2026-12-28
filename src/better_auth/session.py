@@ -77,11 +77,11 @@ def read_token(auth: BetterAuth, request: AuthRequest) -> str | None:
     """
     raw = request.cookies().get(cookie_name(auth))
     if raw is not None:
-        return unsign_value(auth.secret, raw)
+        return unsign_value(auth.verification_secrets, raw)
     authorization = request.headers.get("authorization", "")
     if authorization.lower().startswith("bearer "):
         bearer = authorization[7:].strip()
-        return unsign_value(auth.secret, bearer) or bearer
+        return unsign_value(auth.verification_secrets, bearer) or bearer
     return None
 
 

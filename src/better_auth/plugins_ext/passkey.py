@@ -327,7 +327,7 @@ class PasskeyPlugin(Plugin):
     async def _consume_challenge(self, ctx: Ctx, ceremony: str) -> dict[str, Any]:
         """Unsign cookie → atomic consume → ceremony-type gate. Returns the stored value dict."""
         raw = ctx.request.cookies().get(self._challenge_cookie_name(ctx))
-        token = unsign_value(ctx.auth.secret, raw) if raw else None
+        token = unsign_value(ctx.auth.verification_secrets, raw) if raw else None
         if not token:
             raise APIError(400, "CHALLENGE_NOT_FOUND", PASSKEY_ERROR_CODES["CHALLENGE_NOT_FOUND"])
         data = await ctx.internal.consume_verification_value(token)

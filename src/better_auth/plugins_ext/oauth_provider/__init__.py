@@ -443,7 +443,7 @@ class OAuthProviderPlugin(Plugin):
 
     async def _before_stash_oauth_query(self, ctx: Ctx) -> AuthResponse | None:
         query = ctx.body()["oauth_query"]
-        if not verify_oauth_query_params(query, self.auth.secret):
+        if not verify_oauth_query_params(query, self.auth.verification_secrets):
             return AuthResponse(status=400, body={"error": "invalid_signature"})
         issued_at = get_signed_query_issued_at(query)
         pairs = parse_query(query)

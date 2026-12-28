@@ -28,7 +28,7 @@ from .config import (
     UserOptions,
 )
 from .cookie_cache import CookieCacheSigner
-from .crypto import hash_password, resolve_secret_config
+from .crypto import hash_password, resolve_secret_config, verification_secrets
 from .endpoints import ROUTES
 from .internal_adapter import InternalAdapter, VerificationOptions
 from .oauth import PROVIDER_REGISTRY, OAuthProvider
@@ -278,6 +278,11 @@ class BetterAuth:
             plugin.init(self)
 
     # --- helpers ----------------------------------------------------------------------
+
+    @property
+    def verification_secrets(self) -> list[str]:
+        """What a signed value is checked against: ``secret`` and every rotated one."""
+        return verification_secrets(self.secret, self.secret_config)
 
     @property
     def base_url(self) -> str:

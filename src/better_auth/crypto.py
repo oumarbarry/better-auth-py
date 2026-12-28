@@ -23,6 +23,7 @@ from urllib.parse import quote, unquote, urlencode
 
 import jwt
 from nacl import bindings as sodium
+from nacl.exceptions import CryptoError
 
 # better-auth scrypt config (@better-auth/utils/password)
 _SCRYPT_N = 16384
@@ -127,14 +128,33 @@ def sign_value(secret: str, value: str) -> str:
     return quote(f"{value}.{_signature(secret, value)}", safe="")
 
 
-def unsign_value(secret: str, signed: str) -> str | None:
+def unsign_value(secret: str | Sequence[str], signed: str) -> str | None:
+    """The value inside a signed cookie, or None. ``secret`` may list every secret that
+    could have signed it (``BetterAuth.verification_secrets``), so values signed before
+    a rotation keep verifying."""
     decoded = unquote(signed)
     value, _, signature = decoded.rpartition(".")
     if not value or len(signature) != 44 or not signature.endswith("="):
         return None
-    if not same_text(signature, _signature(secret, value)):
+    secrets = [secret] if isinstance(secret, str) else secret
+    if not any(same_text(signature, _signature(key, value)) for key in secrets):
         return None
     return value
+
+
+def verification_secrets(secret: str, config: SecretLike) -> list[str]:
+    """Every secret a signed value may carry: ``secret`` (what this port signs with)
+    first, then the current version, the other versions and the legacy secret.
+
+    Ahead of TS: its ``getVerificationSecrets`` (d503c9fd9) was reverted before 1.7.31.
+    """
+    out = [secret]
+    if isinstance(config, SecretConfig):
+        current = config.keys.get(config.current_version)
+        for key in (current, *config.keys.values(), config.legacy_secret):
+            if key and key not in out:
+                out.append(key)
+    return out
 
 
 ENVELOPE_PREFIX = "$ba$"  # TS crypto/index.ts formatEnvelope; key-rotation envelope "$ba$<v>$<hex>"
@@ -228,8 +248,17 @@ def symmetric_decrypt(
                     f"Secret version {version} not found in keys (key may have been retired)"
                 )
             return _raw_decrypt(key, ciphertext)
-        if secret.legacy_secret:
-            return _raw_decrypt(secret.legacy_secret, payload)
+        # A bare-hex payload carries no version: it may predate the rotation (legacy)
+        # or have been written by this port, which encrypts with the plain ``secret``.
+        # The cipher authenticates, so a wrong key fails rather than decrypting garbage.
+        candidates = [secret.legacy_secret, *secret.keys.values()]
+        for key in dict.fromkeys(k for k in candidates if k):
+            try:
+                return _raw_decrypt(key, payload)
+            except CryptoError:
+                continue
+        if secret.legacy_secret or secret.keys:
+            raise CryptoError("Decryption failed with every configured secret")
         raise ValueError(
             "Cannot decrypt legacy bare-hex payload: no legacy secret available. "
             "Set BETTER_AUTH_SECRET for backwards compatibility."
@@ -386,13 +415,19 @@ def sign_email_verification_token(
     return jwt.encode(payload, secret, algorithm="HS256")
 
 
-def decode_email_verification_token(secret: str, token: str) -> dict[str, Any]:
+def decode_email_verification_token(secret: str | Sequence[str], token: str) -> dict[str, Any]:
     """Verify + decode an email-verification JWT (HS256 only, matching TS's
     ``jwtVerify(token, secret, {algorithms:["HS256"]})``). Raises
     ``jwt.ExpiredSignatureError`` / ``jwt.InvalidTokenError`` on failure — callers
     map those to ``TOKEN_EXPIRED`` / ``INVALID_TOKEN``.
     """
-    return jwt.decode(token, secret, algorithms=["HS256"])
+    secrets = [secret] if isinstance(secret, str) else list(secret)
+    for key in secrets[:-1]:
+        try:
+            return jwt.decode(token, key, algorithms=["HS256"])
+        except jwt.InvalidSignatureError:
+            continue
+    return jwt.decode(token, secrets[-1], algorithms=["HS256"])
 
 
 # --- TOTP / HOTP (@better-auth/utils createOTP; RFC 4226 / 6238) ---------------------------
@@ -518,7 +553,7 @@ def encode_jwk_private_key(secret: str, private_jwk: dict[str, str]) -> str:
     return json.dumps(symmetric_encrypt(secret, json.dumps(private_jwk)))
 
 
-def decode_jwk_private_key(secret: str, stored: str) -> dict[str, str]:
+def decode_jwk_private_key(secret: SecretLike, stored: str) -> dict[str, str]:
     """Inverse of :func:`encode_jwk_private_key` (TS on read: ``JSON.parse`` → ``symmetricDecrypt``
     → ``JSON.parse``)."""
     return json.loads(symmetric_decrypt(secret, json.loads(stored)))

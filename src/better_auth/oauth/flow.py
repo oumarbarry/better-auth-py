@@ -82,7 +82,7 @@ def _encrypt(ctx: Ctx, token: str | None) -> str | None:
 
 def _decrypt(ctx: Ctx, token: str | None) -> str | None:
     if token and ctx.auth.account.encrypt_oauth_tokens and is_likely_encrypted(token):
-        return symmetric_decrypt(ctx.auth.secret, token)
+        return symmetric_decrypt(ctx.auth.secret_config, token)
     return token
 
 
@@ -963,7 +963,7 @@ async def _parse_state(
     )
     if not skip:
         raw = ctx.request.cookies().get(cookie_name(ctx.auth, STATE_COOKIE))
-        if raw is None or unsign_value(ctx.auth.secret, raw) != state:
+        if raw is None or unsign_value(ctx.auth.verification_secrets, raw) != state:
             raise _StateError("state_mismatch", error_url)
     await ctx.internal.delete_verification_by_identifier(auth_state_identifier(state))
     if int(data.get("expiresAt") or 0) < int(utcnow().timestamp() * 1000):
