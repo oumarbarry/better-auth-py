@@ -1626,3 +1626,31 @@ async def test_an_api_key_update_session_answers_what_the_hooks_wrote():
         )
     assert r.status_code == 200 and r.json()["session"]["role"] == "viewer", r.text
     assert not _cookie_names(r)
+
+
+async def test_passkey_routes_see_every_passkey_of_the_user():
+    from datetime import datetime, timezone
+
+    from better_auth.plugins_ext.passkey import PasskeyPlugin
+
+    auth = _capped(plugins=[PasskeyPlugin()])
+    async with make_client(auth) as client:
+        uid = (await sign_up(client))["user"]["id"]
+        for cred in ("AAAA", "BBBB"):
+            await auth.adapter.create(
+                "passkey",
+                {
+                    "userId": uid,
+                    "credentialID": cred,
+                    "publicKey": "pk",
+                    "counter": 0,
+                    "deviceType": "singleDevice",
+                    "backedUp": False,
+                    "createdAt": datetime.now(timezone.utc),
+                },
+            )
+        assert len((await client.get("/api/auth/passkey/list-user-passkeys")).json()) == 2
+        r = await client.get("/api/auth/passkey/generate-register-options")
+        assert len(r.json()["excludeCredentials"]) == 2, r.text
+        r = await client.get("/api/auth/passkey/generate-authenticate-options")
+        assert len(r.json()["allowCredentials"]) == 2, r.text

@@ -77,7 +77,7 @@ from webauthn.helpers.structs import (
     UserVerificationRequirement,
 )
 
-from ..adapters.base import Where
+from ..adapters.base import NO_LIMIT, Where
 from ..crypto import generate_random_string, sign_value, unsign_value
 from ..origin import _get_origin as get_origin
 from ..origin import resolve_trusted_origins
@@ -403,7 +403,9 @@ class PasskeyPlugin(Plugin):
 
     async def _generate_register_options(self, ctx: Ctx) -> AuthResponse:
         user, session = await self._resolve_registration_user(ctx)
-        user_passkeys = await ctx.adapter.find_many("passkey", [Where("userId", user["id"])])
+        user_passkeys = await ctx.adapter.find_many(
+            "passkey", [Where("userId", user["id"])], limit=NO_LIMIT
+        )
         extensions = await self._resolve_extensions(self.reg_extensions, ctx)
 
         selection: dict[str, Any] = {
@@ -460,7 +462,7 @@ class PasskeyPlugin(Plugin):
         user_passkeys: list[dict[str, Any]] = []
         if session:
             user_passkeys = await ctx.adapter.find_many(
-                "passkey", [Where("userId", session["user"]["id"])]
+                "passkey", [Where("userId", session["user"]["id"])], limit=NO_LIMIT
             )
         extensions = await self._resolve_extensions(self.auth_extensions, ctx)
 
@@ -690,7 +692,9 @@ class PasskeyPlugin(Plugin):
 
     async def _list_passkeys(self, ctx: Ctx) -> list[dict[str, Any]]:
         session = await ctx.require_session()
-        return await ctx.adapter.find_many("passkey", [Where("userId", session["user"]["id"])])
+        return await ctx.adapter.find_many(
+            "passkey", [Where("userId", session["user"]["id"])], limit=NO_LIMIT
+        )
 
     async def _load_owned(self, ctx: Ctx, forbidden_code: str) -> dict[str, Any]:
         """Inline requireResourceOwnership: 404 PASSKEY_NOT_FOUND, 401 on user mismatch
