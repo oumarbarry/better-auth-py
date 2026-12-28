@@ -366,3 +366,40 @@ async def test_require_signature_refuses_a_raw_bearer_on_app_routes():
         assert (await client.get("/maybe", headers=headers)).json() == {"authenticated": False}
         signed = {"authorization": f"Bearer {sign_value(SECRET, raw)}"}
         assert (await client.get("/protected", headers=signed)).status_code == 200
+
+
+# --- an ID token minted for another client is refused (azp) -----------------------------
+
+
+async def _verify_with_azp(aud, azp):
+    import time
+
+    import httpx
+
+    from better_auth.oauth.verify import verify_id_token
+    from test_oauth_machinery import _rsa_jwks_and_signer
+
+    jwks, sign = _rsa_jwks_and_signer()
+    now = int(time.time())
+    claims = {"iss": "https://idp", "aud": aud, "sub": "u1", "iat": now, "exp": now + 600}
+    if azp is not None:
+        claims["azp"] = azp
+    http = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _: httpx.Response(200, json=jwks))
+    )
+    return await verify_id_token(
+        http,
+        sign(claims),
+        jwks_uri=f"https://idp/{now}/{azp}/jwks",
+        audience=["ours", "configured"],
+        issuers=["https://idp"],
+    )
+
+
+async def test_id_token_azp_is_checked_when_it_has_several_audiences():
+    # the TS 04b856ac4 matrix (verify-id-token.test.ts)
+    assert await _verify_with_azp(["ours", "other"], "foreign") is None
+    assert await _verify_with_azp(["ours", "other"], None) is None
+    assert await _verify_with_azp(["ours", "other"], "configured") is not None
+    assert await _verify_with_azp(["ours"], "mobile") is not None
+    assert await _verify_with_azp("ours", "mobile") is not None

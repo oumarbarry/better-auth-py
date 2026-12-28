@@ -115,6 +115,12 @@ async def verify_id_token(
             continue
     if claims is None:
         return None
+    # TS verify-id-token.ts (04b856ac4): a token for several audiences must name one of
+    # our client ids as its authorized party, or another client's token would pass.
+    aud, azp = claims.get("aud"), claims.get("azp")
+    allowed = [audience] if isinstance(audience, str) else audience
+    if isinstance(aud, list) and len(aud) > 1 and azp not in allowed:
+        return None
     if nonce and not _nonce_matches(claims.get("nonce"), nonce, nonce_comparison):
         return None
     if max_age is not None:
