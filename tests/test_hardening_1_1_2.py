@@ -155,3 +155,28 @@ async def test_email_verification_link_signed_before_a_rotation_still_verifies()
     assert r.status_code in (200, 302), r.text
     user = await after.adapter.find_one("user", [Where("id", signup["user"]["id"])])
     assert user["emailVerified"] is True
+
+
+# --- wildcard origin patterns match in linear time --------------------------------------
+
+
+def test_a_wildcard_heavy_pattern_does_not_backtrack():
+    import time
+
+    from better_auth.origin import matches_origin_pattern
+
+    pattern = "https://" + "*a" * 20 + "b.com"
+    url = "https://" + "a" * 40 + ".com"
+    started = time.perf_counter()
+    assert not matches_origin_pattern(url, pattern)
+    assert time.perf_counter() - started < 0.5
+
+
+def test_wildcard_semantics_are_kept():
+    from better_auth.origin import matches_origin_pattern
+
+    assert matches_origin_pattern("https://a.example.com", "https://*.example.com")
+    assert not matches_origin_pattern("https://a/b.example.com", "*.example.com")
+    assert matches_origin_pattern("https://ab.example.com", "https://a?.example.com")
+    assert not matches_origin_pattern("https://abc.example.com", "https://a?.example.com")
+    assert matches_origin_pattern("myapp://x/y", "myapp://**")

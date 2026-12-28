@@ -19,7 +19,7 @@ from contextvars import ContextVar
 from urllib.parse import urlencode, urlsplit, urlunsplit
 
 from .config import DynamicBaseURL
-from .origin import _get_origin, _wildcard_to_regex
+from .origin import _get_origin, wildcard_match
 
 #: The origin resolved for the in-flight request (``None`` outside one).
 _CURRENT_BASE_URL: ContextVar[str | None] = ContextVar("better_auth_base_url", default=None)
@@ -108,7 +108,7 @@ def matches_host_pattern(host: str, pattern: str) -> bool:
     normalized_host = _normalize_host(host)
     normalized_pattern = _normalize_host(pattern)
     if "*" in normalized_pattern or "?" in normalized_pattern:
-        return bool(_wildcard_to_regex(normalized_pattern).match(normalized_host))
+        return bool(wildcard_match(normalized_pattern, normalized_host))
     return normalized_host == normalized_pattern
 
 
