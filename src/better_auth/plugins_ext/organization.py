@@ -56,6 +56,7 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
+import logging
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -76,6 +77,8 @@ from ..plugins import Plugin, Route
 from ..schema import Field, Reference, Schema, assert_queryable_field, filter_output_fields
 from ..session import cookie_name, refresh_session_cookie, utcnow
 from ..types import APIError, AuthResponse, Ctx, query_int
+
+logger = logging.getLogger("better_auth")
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -653,6 +656,52 @@ class OrganizationPlugin(Plugin):
         member = await ctx.adapter.create("member", row)
         return filter_output_fields(member, self.schema["member"])
 
+    async def add_member(
+        self, ctx: Ctx, *, user_id: str, organization_id: str, role: str | list[str]
+    ) -> dict[str, Any]:
+        """TS server-only ``addMember`` (crud-members.ts, 346504501) for server callers
+        such as SSO auto-assignment: the membership limit, the before/after hooks (which
+        cannot move the member to another user or organization) and role normalisation.
+        Raises the APIErrors TS raises.
+
+        ponytail: no ``teamId`` or member additional fields, and no recount after the write
+        for two adds racing past the limit; add them when a caller needs them."""
+        user = await ctx.adapter.find_one("user", [Where("id", user_id)])
+        if user is None:
+            raise APIError(400, "USER_NOT_FOUND", "User not found")
+        if await self._check_membership(ctx, user_id, organization_id) is not None:
+            raise _err(400, "USER_IS_ALREADY_A_MEMBER_OF_THIS_ORGANIZATION")
+        organization = await self._find_org_by_id(ctx, organization_id)
+        if organization is None:
+            raise _err(400, "ORGANIZATION_NOT_FOUND")
+        membership_limit = self.membership_limit
+        if isinstance(membership_limit, bool):
+            limit = 100  # bool isn't a numeric cap
+        elif isinstance(membership_limit, int):
+            limit = membership_limit  # TS ``membershipLimit ?? 100``: 0 is a limit here
+        else:
+            limit = await _maybe_await(membership_limit(user, organization))
+        if await ctx.adapter.count("member", [Where("organizationId", organization_id)]) >= limit:
+            raise _err(403, "ORGANIZATION_MEMBERSHIP_LIMIT_REACHED")
+        data: dict[str, Any] = {
+            "userId": user_id,
+            "organizationId": organization_id,
+            "role": parse_roles(role),
+        }
+        merged = await self._run_before_hook(
+            "before_add_member", {"member": dict(data), "user": user, "organization": organization}
+        )
+        if merged:
+            hook_role = merged.get("role")
+            data = {**data, **merged, "userId": user_id, "organizationId": organization_id}
+            if hook_role is not None:
+                data["role"] = parse_roles(hook_role)
+        member = await self._create_member(ctx, data)
+        await self._run_after_hook(
+            "after_add_member", {"member": member, "user": user, "organization": organization}
+        )
+        return member
+
     async def _find_member_by_org(
         self, ctx: Ctx, user_id: str, org_id: str
     ) -> dict[str, Any] | None:
@@ -920,6 +969,59 @@ class OrganizationPlugin(Plugin):
     ) -> dict[str, Any] | None:
         return await ctx.internal.update_session(token, {"activeOrganizationId": org_id})
 
+    async def _clear_active_org(
+        self,
+        ctx: Ctx,
+        session: dict[str, Any],
+        user_ids: list[str],
+        org_id: str,
+        *,
+        every_session: bool = False,
+    ) -> list[str]:
+        """Point no stored session of ``user_ids`` (every session with ``every_session``)
+        at ``org_id`` any more, best effort; return the cookie refreshing the caller's
+        cookie cache (TS 346504501 ``clearActiveOrganizationFromSessions``). Sessions
+        cached on other devices follow once their ``cookieCache.maxAge`` runs out."""
+        internal = ctx.internal
+        patch: dict[str, Any] = {"activeOrganizationId": None}
+        if self._teams_enabled:
+            patch["activeTeamId"] = None
+        pointing = [Where("activeOrganizationId", org_id), Where("expiresAt", utcnow(), "gt")]
+        if internal._database_stores_sessions:
+            if not every_session:
+                pointing.append(Where("userId", list(set(user_ids)), "in"))
+            sessions = await ctx.adapter.find_many("session", pointing, limit=_NO_LIMIT)
+        else:
+            sessions = [
+                s
+                for user_id in dict.fromkeys(user_ids)
+                for s in await internal.list_sessions(user_id)
+                if s.get("activeOrganizationId") == org_id
+            ]
+        current = session["session"]
+        tokens = [s["token"] for s in sessions]
+        caller_affected = every_session or session["user"]["id"] in user_ids
+        if (
+            caller_affected
+            and current.get("activeOrganizationId") == org_id
+            and current["token"] not in tokens
+        ):
+            tokens.append(current["token"])  # the caller's view may come from its cache
+        refreshed: dict[str, Any] | None = None
+        for token in tokens:  # one by one: the secondary-storage index is read-modify-write
+            try:
+                updated = await internal.update_session(token, patch)
+            except Exception:
+                logger.exception("Failed to clear activeOrganizationId on a session")
+                continue
+            if token == current["token"]:
+                refreshed = updated or {**current, **patch}
+        if refreshed is None or not ctx.auth.session_options.cookie_cache.enabled:
+            return []
+        dont_remember = cookie_name(ctx.auth, "dont_remember") in ctx.request.cookies()
+        cache = await set_cookie_cache_async(ctx.auth, refreshed, session["user"], dont_remember)
+        return [cache] if cache is not None else []
+
     async def _apply_session_cookie(
         self, ctx: Ctx, resp: AuthResponse, token: str, session: dict[str, Any] | None, user: Any
     ) -> None:
@@ -1131,19 +1233,27 @@ class OrganizationPlugin(Plugin):
             ctx=ctx,
         ):
             raise _err(403, "YOU_ARE_NOT_ALLOWED_TO_DELETE_THIS_ORGANIZATION")
-        if org_id == session["session"].get("activeOrganizationId"):
-            await self._set_active_org(ctx, session["session"]["token"], None)
         org = await self._find_org_by_id(ctx, org_id)
         if org is None:
             raise APIError(400, "BAD_REQUEST", "Organization not found")
         await self._run_after_hook(
             "before_delete_organization", {"organization": org, "user": session["user"]}, ctx
         )
+        affected = [session["user"]["id"]]
+        if not ctx.internal._database_stores_sessions:  # sessions are found per user there
+            in_org = [Where("organizationId", org_id)]
+            affected += [
+                m["userId"] for m in await ctx.adapter.find_many("member", in_org, limit=_NO_LIMIT)
+            ]
         await self._delete_org(ctx, org_id)
+        cookies = await self._clear_active_org(ctx, session, affected, org_id, every_session=True)
         await self._run_after_hook(
             "after_delete_organization", {"organization": org, "user": session["user"]}, ctx
         )
-        return AuthResponse(body=org)
+        resp = AuthResponse(body=org)
+        for cookie in cookies:
+            resp.set_cookie(cookie)
+        return resp
 
     async def _get_full_organization(self, ctx: Ctx) -> AuthResponse:
         session = await self._require_session(ctx)
@@ -1166,8 +1276,7 @@ class OrganizationPlugin(Plugin):
         if full is None:
             raise _err(400, "ORGANIZATION_NOT_FOUND")
         member = await self._check_membership(ctx, session["user"]["id"], full["id"])
-        if member is None:
-            await self._set_active_org(ctx, session["session"]["token"], None)
+        if member is None:  # a read leaves the active organization alone (TS 346504501)
             raise _err(403, "USER_IS_NOT_A_MEMBER_OF_THE_ORGANIZATION")
         if full["invitations"]:  # crud-org.ts:812-827, v1.7.30
             visible = await self._visible_invitations(
@@ -1241,8 +1350,7 @@ class OrganizationPlugin(Plugin):
         if organization is None:
             raise _err(400, "ORGANIZATION_NOT_FOUND")
         if await self._check_membership(ctx, session["user"]["id"], organization["id"]) is None:
-            await self._set_active_org(ctx, session["session"]["token"], None)
-            raise _err(403, "USER_IS_NOT_A_MEMBER_OF_THE_ORGANIZATION")
+            raise _err(403, "USER_IS_NOT_A_MEMBER_OF_THE_ORGANIZATION")  # TS 346504501
         return AuthResponse(body=organization)
 
     async def _list(self, ctx: Ctx) -> AuthResponse:
@@ -1264,9 +1372,10 @@ class OrganizationPlugin(Plugin):
             if len(owners) <= 1:
                 raise _err(400, "YOU_CANNOT_LEAVE_THE_ORGANIZATION_AS_THE_ONLY_OWNER")
         await self._delete_member(ctx, member["id"], org_id=org_id, user_id=member["userId"])
-        if session["session"].get("activeOrganizationId") == org_id:
-            await self._set_active_org(ctx, session["session"]["token"], None)
-        return AuthResponse(body=member)
+        resp = AuthResponse(body=member)
+        for cookie in await self._clear_active_org(ctx, session, [session["user"]["id"]], org_id):
+            resp.set_cookie(cookie)
+        return resp
 
     async def _list_members_route(self, ctx: Ctx) -> AuthResponse:
         session = await self._require_session(ctx)
@@ -1358,16 +1467,18 @@ class OrganizationPlugin(Plugin):
         await self._delete_member(
             ctx, to_remove["id"], org_id=to_remove["organizationId"], user_id=to_remove["userId"]
         )
-        if (
-            session["user"]["id"] == to_remove["userId"]
-            and session["session"].get("activeOrganizationId") == to_remove["organizationId"]
-        ):
-            await self._set_active_org(ctx, session["session"]["token"], None)
+        # TS 346504501: every session of the removed member, not only the caller's
+        cookies = await self._clear_active_org(
+            ctx, session, [to_remove["userId"]], to_remove["organizationId"]
+        )
         await self._run_after_hook(
             "after_remove_member",
             {"member": to_remove, "user": removed_user, "organization": organization},
         )
-        return AuthResponse(body={"member": to_remove})
+        resp = AuthResponse(body={"member": to_remove})
+        for cookie in cookies:
+            resp.set_cookie(cookie)
+        return resp
 
     async def _update_member_role(self, ctx: Ctx) -> AuthResponse:
         session = await self._require_session(ctx)

@@ -1,6 +1,7 @@
 """Security fixes of 1.1.2: holes better-auth found after 1.7.30, plus our own."""
 
 from dataclasses import dataclass
+from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from better_auth.adapters.base import Where
@@ -1330,3 +1331,141 @@ async def test_a_siwe_sign_in_links_the_anonymous_user_away():
         r = await client.post("/api/auth/siwe/verify", json={"message": message, "signature": "s"})
         assert r.status_code == 200, r.text
     assert await auth.adapter.find_one("user", [Where("id", anon)]) is None
+
+
+# --- an organization that is left, lost or gone is active on no session -----------------
+
+
+async def _org_with_member(auth):
+    """Owner (signed in on ``owner``) and Bob (signed in on two clients), both with the
+    organization active."""
+    owner = make_client(auth)
+    bob, bob2 = make_client(auth), make_client(auth)
+    await sign_up(owner)
+    org = (
+        await owner.post("/api/auth/organization/create", json={"name": "A", "slug": "a"})
+    ).json()
+    bob_id = (await sign_up(bob, email="bob@example.com"))["user"]["id"]
+    await bob2.post(
+        "/api/auth/sign-in/email", json={"email": "bob@example.com", "password": SIGNUP["password"]}
+    )
+    await auth.adapter.create(
+        "member", {"organizationId": org["id"], "userId": bob_id, "role": "member"}
+    )
+    for client in (owner, bob, bob2):
+        r = await client.post(
+            "/api/auth/organization/set-active", json={"organizationId": org["id"]}
+        )
+        assert r.status_code == 200, r.text
+    return org, bob_id, owner, bob, bob2
+
+
+async def _active_orgs(auth, user_id):
+    sessions = await auth.adapter.find_many("session", [Where("userId", user_id)])
+    return [s.get("activeOrganizationId") for s in sessions]
+
+
+async def test_removing_a_member_clears_the_org_on_all_their_sessions():
+    from better_auth.plugins_ext.organization import OrganizationPlugin
+    from conftest import make_auth
+
+    auth = make_auth(plugins=[OrganizationPlugin()])
+    org, bob_id, owner, _bob, _bob2 = await _org_with_member(auth)
+    r = await owner.post(
+        "/api/auth/organization/remove-member",
+        json={"organizationId": org["id"], "memberIdOrEmail": "bob@example.com"},
+    )
+    assert r.status_code == 200, r.text
+    assert await _active_orgs(auth, bob_id) == [None, None]
+    owner_user = await auth.internal.find_user_by_email(SIGNUP["email"])
+    assert owner_user is not None
+    assert await _active_orgs(auth, owner_user["id"]) == [org["id"]]
+
+
+async def test_leaving_clears_the_org_on_every_own_session():
+    from better_auth.plugins_ext.organization import OrganizationPlugin
+    from conftest import make_auth
+
+    auth = make_auth(plugins=[OrganizationPlugin()])
+    org, bob_id, _owner, bob, _bob2 = await _org_with_member(auth)
+    r = await bob.post("/api/auth/organization/leave", json={"organizationId": org["id"]})
+    assert r.status_code == 200, r.text
+    assert await _active_orgs(auth, bob_id) == [None, None]
+
+
+async def test_deleting_an_org_clears_it_on_every_member_session():
+    from better_auth.plugins_ext.organization import OrganizationPlugin
+    from conftest import make_auth
+
+    auth = make_auth(plugins=[OrganizationPlugin()])
+    org, bob_id, owner, _bob, _bob2 = await _org_with_member(auth)
+    r = await owner.post("/api/auth/organization/delete", json={"organizationId": org["id"]})
+    assert r.status_code == 200, r.text
+    assert await _active_orgs(auth, bob_id) == [None, None]
+    assert all(
+        s.get("activeOrganizationId") is None for s in await auth.adapter.find_many("session")
+    )
+
+
+async def test_reading_an_org_one_is_not_in_leaves_the_active_org_alone():
+    from better_auth.plugins_ext.organization import OrganizationPlugin
+    from conftest import make_auth
+
+    auth = make_auth(plugins=[OrganizationPlugin()])
+    async with make_client(auth) as client, make_client(auth) as other:
+        await sign_up(client)
+        mine = (
+            await client.post("/api/auth/organization/create", json={"name": "A", "slug": "a"})
+        ).json()
+        await sign_up(other, email="eve@example.com")
+        theirs = (
+            await other.post("/api/auth/organization/create", json={"name": "B", "slug": "b"})
+        ).json()
+        for path in ("get-full-organization", "get-organization"):
+            r = await client.get(f"/api/auth/organization/{path}?organizationId={theirs['id']}")
+            assert r.status_code == 403, r.text
+        session = (await client.get("/api/auth/get-session")).json()
+    assert session["session"]["activeOrganizationId"] == mine["id"]
+
+
+async def test_sso_admission_respects_the_membership_limit_and_hooks():
+    from better_auth.plugins_ext.organization import OrganizationPlugin
+    from better_auth.plugins_ext.sso import SSOPlugin
+    from better_auth.plugins_ext.sso.org_assignment import assign_organization_by_domain
+    from better_auth.types import AuthRequest, Ctx
+    from conftest import make_auth
+
+    added = []
+    sso = SSOPlugin(domain_verification={"enabled": True})
+    hooks: dict[str, Any] = {
+        "before_add_member": lambda data: {"data": {"role": "admin", "userId": "someone-else"}},
+        "after_add_member": lambda data: added.append(data["member"]),
+    }
+    for limit, expected in ((1, 0), (5, 1)):
+        added.clear()
+        org_plugin = OrganizationPlugin(membership_limit=limit, organization_hooks=hooks)
+        auth = make_auth(plugins=[sso, org_plugin])
+        ctx = Ctx(auth=auth, request=AuthRequest(method="GET", path="/callback/github"))
+        await auth.adapter.create("organization", {"id": "org-1", "slug": "o", "name": "O"})
+        await auth.adapter.create(
+            "member", {"organizationId": "org-1", "userId": "existing", "role": "owner"}
+        )
+        await auth.adapter.create(
+            "ssoProvider",
+            {
+                "providerId": "corp",
+                "issuer": "https://idp.example.com",
+                "domain": "example.com",
+                "organizationId": "org-1",
+                "userId": "seed",
+                "domainVerified": True,
+            },
+        )
+        user = await auth.adapter.create(
+            "user", {"email": "alice@example.com", "name": "Alice", "emailVerified": True}
+        )
+        await assign_organization_by_domain(ctx, sso, user=user)
+        rows = await auth.adapter.find_many("member", [Where("userId", user["id"])])
+        assert len(rows) == expected == len(added), limit
+        if rows:
+            assert rows[0]["role"] == "admin" and rows[0]["organizationId"] == "org-1"
