@@ -539,11 +539,11 @@ class JWTPlugin(Plugin):
             return None
         # An answer from the cookie cache may be a session revoked since: still returned,
         # but not signed into a JWT (60d9eeb87).
-        if (
-            self.auth.session_options.cookie_cache.enabled
-            and await ctx.get_authoritative_session(allow_outside_store=True) is None
-        ):
-            return None
+        if self.auth.session_options.cookie_cache.enabled:
+            fresh = await ctx.get_authoritative_session(allow_outside_store=True)
+            if fresh is None:
+                return None
+            session = fresh  # sign the stored state, not a cache that may be stale
         token = await self._get_jwt_token(session)
         response.headers.append(("set-auth-jwt", token))
         add_expose_headers(response, "set-auth-jwt")

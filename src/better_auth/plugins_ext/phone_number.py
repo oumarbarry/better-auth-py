@@ -421,7 +421,9 @@ class PhoneNumberPlugin(Plugin):
 
     async def _verify_update_phone(self, ctx: Ctx, phone: str) -> AuthResponse:
         # changes a sign-in method: the cookie cache is not enough (TS v1.7.30 routes.ts:557)
-        session = await ctx.get_authoritative_session(allow_outside_store=True)
+        # Ahead of TS (which allows it): an API key must not change a sign-in method,
+        # or a key holder could add their own phone and sign in with full sessions.
+        session = await ctx.get_authoritative_session()
         if session is None:
             raise APIError(401, "USER_NOT_FOUND", "User not found")
         existing = await ctx.adapter.find_many("user", [Where("phoneNumber", phone)])
