@@ -36,7 +36,7 @@ from ..crypto import generate_id, sign_value, unsign_value
 from ..endpoints import EMAIL_RE, assert_password_not_too_long, validate_password
 from ..ip import get_request_ip
 from ..plugins import HookSet, Plugin, PluginHook, Route
-from ..schema import Field, Schema
+from ..schema import Field, Schema, assert_queryable_field
 from ..session import build_cookie, clear_cookie, cookie_name, get_session
 from ..types import APIError, AuthResponse, Ctx
 
@@ -457,6 +457,14 @@ class AdminPlugin(Plugin):
         session = await self._admin_session(ctx)
         self._require(session, {"user": ["list"]}, "YOU_ARE_NOT_ALLOWED_TO_LIST_USERS")
         q = ctx.request.query
+        # TS admin/routes.ts listUsersQuerySchema: search covers email or name only
+        if q.get("searchField") not in (None, "email", "name"):
+            raise APIError(400, "VALIDATION_ERROR", "[query.searchField] Invalid option")
+        for field in (
+            q.get("filterField") or ("email" if q.get("filterValue") is not None else None),
+            q.get("sortBy"),
+        ):
+            assert_queryable_field(ctx.auth.schema["user"], field)
 
         where: list[Where] = []
         if q.get("searchValue"):

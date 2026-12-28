@@ -1106,3 +1106,50 @@ async def test_otp_reset_of_an_unverified_address_strips_what_came_before():
     accounts = await auth.adapter.find_many("account", [Where("userId", uid)])
     assert [a["providerId"] for a in accounts] == ["credential"]
     assert await auth.adapter.find_one("account", [Where("id", "gh2")]) is not None
+
+
+# --- fields declared returned:false cannot be probed by filters or sorting --------------
+
+
+async def test_admin_list_users_refuses_hidden_and_unlisted_fields():
+    from better_auth.config import UserOptions
+    from better_auth.plugins_ext.admin import AdminPlugin
+    from better_auth.schema import Field
+    from conftest import make_auth
+
+    hidden = {"riskNote": Field("string", returned=False, input=False)}
+    auth = make_auth(plugins=[AdminPlugin()], user=UserOptions(additional_fields=hidden))
+    async with make_client(auth) as client:
+        uid = (await sign_up(client))["user"]["id"]
+        await auth.adapter.update(
+            "user", [Where("id", uid)], {"role": "admin", "riskNote": "fraud-flag"}
+        )
+        for query in (
+            "filterField=riskNote&filterValue=fraud-flag",
+            "sortBy=riskNote",
+            "searchField=riskNote&searchValue=fraud",
+            "searchField=role&searchValue=adm",
+        ):
+            r = await client.get(f"/api/auth/admin/list-users?{query}")
+            assert r.status_code == 400, (query, r.text)
+        ok = await client.get("/api/auth/admin/list-users?searchField=name&searchValue=Ada")
+        assert ok.status_code == 200 and ok.json()["total"] == 1, ok.text
+
+
+async def test_list_members_refuses_hidden_member_fields():
+    from better_auth.plugins_ext.organization import OrganizationPlugin
+    from better_auth.schema import Field
+    from conftest import make_auth
+
+    hidden = {"member": {"salary": Field("string", returned=False, input=False)}}
+    auth = make_auth(plugins=[OrganizationPlugin(additional_fields=hidden)])
+    async with make_client(auth) as client:
+        await sign_up(client)
+        org = (
+            await client.post("/api/auth/organization/create", json={"name": "A", "slug": "a"})
+        ).json()
+        base = f"/api/auth/organization/list-members?organizationId={org['id']}"
+        for query in ("&filterField=salary&filterValue=1", "&sortBy=salary"):
+            r = await client.get(base + query)
+            assert r.status_code == 400 and r.json()["code"] == "FIELD_NOT_ALLOWED", r.text
+        assert (await client.get(base + "&sortBy=role")).status_code == 200

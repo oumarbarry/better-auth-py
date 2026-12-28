@@ -73,7 +73,7 @@ from ..crypto import b64url_encode_nopad
 from ..endpoints import validate_email
 from ..internal_adapter import _call_hook
 from ..plugins import Plugin, Route
-from ..schema import Field, Reference, Schema, filter_output_fields
+from ..schema import Field, Reference, Schema, assert_queryable_field, filter_output_fields
 from ..session import cookie_name, refresh_session_cookie, utcnow
 from ..types import APIError, AuthResponse, Ctx, query_int
 
@@ -717,6 +717,10 @@ class OrganizationPlugin(Plugin):
         sort_order: str | None = None,
         member_filter: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        # TS 0a9f6389f crud-members.ts: any member may list, so a hidden member field must
+        # not be matched or sorted on
+        assert_queryable_field(self.schema["member"], (member_filter or {}).get("field"))
+        assert_queryable_field(self.schema["member"], sort_by)
         where = [Where("organizationId", org_id)]
         if member_filter and member_filter.get("field"):
             where.append(
