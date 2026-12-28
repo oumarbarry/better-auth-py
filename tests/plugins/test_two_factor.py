@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from typing import Any
 
 from better_auth import SessionOptions, Where
@@ -136,9 +137,11 @@ async def require_row(auth: Any, user_id: str, table: str = "twoFactor") -> dict
     return r
 
 
-async def totp_for(auth: Any, user_id: str, table: str = "twoFactor") -> str:
+async def totp_for(auth: Any, user_id: str, table: str = "twoFactor", *, offset: int = 0) -> str:
+    """The code ``offset`` periods from now; each code verifies once, so a test that
+    needs a second success in the same period asks for a neighbouring one."""
     r = await require_row(auth, user_id, table)
-    return generate_totp(symmetric_decrypt(SECRET, r["secret"]))
+    return generate_totp(symmetric_decrypt(SECRET, r["secret"]), now=time.time() + 30 * offset)
 
 
 async def enroll(
@@ -368,7 +371,9 @@ async def test_sign_in_verify_totp_mints_session() -> None:
 
     fresh = Session(auth)
     await fresh.post("/sign-in/email", {"email": "user@example.com", "password": PW})
-    verify = await fresh.post("/two-factor/verify-totp", {"code": await totp_for(auth, uid)})
+    verify = await fresh.post(
+        "/two-factor/verify-totp", {"code": await totp_for(auth, uid, offset=1)}
+    )
     assert verify.status == 200
     assert verify.body["token"]
     assert (await fresh.get("/get-session")).body is not None
@@ -953,3 +958,61 @@ async def test_spent_budget_fails_closed_when_challenge_invalidation_fails() -> 
         "code": "FAILED_TO_INVALIDATE_TWO_FACTOR_CHALLENGE",
         "message": "Failed to invalidate two-factor challenge",
     }
+
+
+# --- single-use TOTP codes (RFC 6238 section 5.2) ------------------------------------
+
+
+async def test_totp_code_used_at_enrollment_fails_at_sign_in() -> None:
+    auth, _box, _plugin = build()
+    s = Session(auth)
+    uid = await sign_up(s)
+    await s.post("/two-factor/enable", {"password": PW})
+    code = await totp_for(auth, uid)
+    assert (await s.post("/two-factor/verify-totp", {"code": code})).status == 200
+
+    fresh = Session(auth)
+    await fresh.post("/sign-in/email", {"email": "user@example.com", "password": PW})
+    res = await fresh.post("/two-factor/verify-totp", {"code": code})
+    assert res.status == 401
+    assert res.body["code"] == "INVALID_CODE"
+
+
+async def test_totp_code_verifies_once_across_sign_ins() -> None:
+    auth, _box, _plugin = build()
+    _s, uid = await enroll(auth)
+    code = await totp_for(auth, uid, offset=1)
+    first, second = Session(auth), Session(auth)
+    for s in (first, second):
+        await s.post("/sign-in/email", {"email": "user@example.com", "password": PW})
+    assert (await first.post("/two-factor/verify-totp", {"code": code})).status == 200
+    res = await second.post("/two-factor/verify-totp", {"code": code})
+    assert res.body["code"] == "INVALID_CODE"
+
+
+async def test_totp_code_verifies_once_with_secondary_storage_only() -> None:
+    from better_auth.secondary_storage import MemorySecondaryStorage
+
+    plugin = TwoFactorPlugin()
+    auth = make_auth(plugins=[plugin], secondary_storage=MemorySecondaryStorage())
+    _s, uid = await enroll(auth)
+    code = await totp_for(auth, uid, offset=1)
+    first, second = Session(auth), Session(auth)
+    for s in (first, second):
+        await s.post("/sign-in/email", {"email": "user@example.com", "password": PW})
+    assert (await first.post("/two-factor/verify-totp", {"code": code})).status == 200
+    res = await second.post("/two-factor/verify-totp", {"code": code})
+    assert res.body["code"] == "INVALID_CODE"
+
+
+async def test_concurrent_requests_with_one_totp_code_succeed_once() -> None:
+    auth, _box, _plugin = build()
+    _s, uid = await enroll(auth)
+    code = await totp_for(auth, uid, offset=1)
+    sessions = [Session(auth) for _ in range(5)]
+    for s in sessions:
+        await s.post("/sign-in/email", {"email": "user@example.com", "password": PW})
+    results = await asyncio.gather(
+        *(s.post("/two-factor/verify-totp", {"code": code}) for s in sessions)
+    )
+    assert sorted(r.status for r in results) == [200, 401, 401, 401, 401]

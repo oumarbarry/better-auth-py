@@ -85,6 +85,10 @@ class MemoryAdapter(BaseAdapter):
         force_allow_id: bool = False,
     ) -> dict[str, Any]:
         row = self._in(model, data, "create")
+        # Act like a primary key: a duplicate id is refused. The check and the append
+        # run without an await in between, so concurrent coroutines cannot both pass.
+        if row.get("id") is not None and any(r.get("id") == row["id"] for r in self._store[model]):
+            raise ValueError(f"duplicate id in {model}")
         self._store[model].append(dict(row))
         return self._out(model, dict(row), select)
 

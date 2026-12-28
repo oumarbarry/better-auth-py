@@ -436,12 +436,32 @@ def verify_totp(
 ) -> bool:
     """Check ``otp`` against counters ``floor(now/period) ± window`` with a constant-time compare
     (TS ``verifyTOTP``, default window 1). The full window is always evaluated — no early exit."""
+    return bool(
+        totp_steps(otp, secret=secret, digits=digits, period=period, window=window, now=now)
+    )
+
+
+def totp_steps(
+    otp: str,
+    *,
+    secret: str,
+    digits: int = 6,
+    period: int = 30,
+    window: int = 1,
+    now: float | None = None,
+) -> list[int]:
+    """Every time step in the window whose code equals ``otp``; empty means a wrong code.
+
+    All candidates are compared so timing does not tell which step matched. Two steps
+    rarely share a code; returning both lets a caller spend both, so the code cannot
+    verify again under the other step once the window moves.
+    """
     seconds = time.time() if now is None else now
     counter = math.floor(seconds / period)
-    matched = False
+    matched: list[int] = []
     for i in range(-window, window + 1):
-        candidate = generate_hotp(secret, counter + i, digits=digits)
-        matched = _constant_time_equal(otp, candidate) or matched
+        if _constant_time_equal(otp, generate_hotp(secret, counter + i, digits=digits)):
+            matched.append(counter + i)
     return matched
 
 

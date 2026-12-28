@@ -31,7 +31,9 @@ import hmac
 import inspect
 import json
 import logging
-from datetime import datetime, timedelta
+import math
+import time
+from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from ..adapters.base import Where
@@ -45,15 +47,15 @@ from ..crypto import (
     sign_value,
     symmetric_decrypt,
     symmetric_encrypt,
+    totp_steps,
     unsign_value,
     verify_password,
-    verify_totp,
 )
 from ..endpoints import assert_password_not_too_long, require_fields
 from ..plugins import HookSet, Plugin, PluginHook, RateLimitRule
 from ..schema import Field, Reference, Schema
 from ..session import build_cookie, clear_cookie, cookie_name, create_session, get_session, utcnow
-from ..types import APIError, AuthResponse, Ctx
+from ..types import APIError, AuthResponse, BetterAuthError, Ctx
 
 if TYPE_CHECKING:
     from ..auth import BetterAuth
@@ -666,6 +668,48 @@ class TwoFactorPlugin(Plugin):
         )
         return AuthResponse(body={"totpURI": uri})
 
+    async def _claim_totp_step(self, two_factor_id: str, user_id: str, step: int) -> bool:
+        """Record that a TOTP step was used; False when it already was, so each code
+        verifies once (RFC 6238 section 5.2). Mirrors TS be9ef8506 ``claimTOTPStep``.
+
+        Secondary-only verification storage counts the step with ``increment``. Database
+        storage reserves a row whose primary key derives from the step, so a concurrent
+        duplicate is refused; with ``generate_id`` "serial", False or a callable the id
+        column type is unknown, so a plain row is written and only a later request sees it.
+        """
+        internal = self.auth.internal
+        identifier = f"totp-used:{two_factor_id}:{step}"
+        # One period past the window covers servers whose clock runs a little behind.
+        expires_at = datetime.fromtimestamp((step + 3) * self._totp_period, timezone.utc)
+        storage = internal.secondary_storage
+        if storage is not None and not internal.verification_store_in_database:
+            ttl = max(1, math.ceil(expires_at.timestamp() - time.time()))
+            increment = getattr(storage, "increment", None)
+            if increment is not None:
+                return await increment(identifier, ttl) == 1
+            # ponytail: get then set races; storages should implement increment.
+            if await storage.get(identifier) is not None:
+                return False
+            await storage.set(identifier, "1", ttl)
+            return True
+        existing = await internal.find_verification_value(identifier)
+        if existing:
+            expires = _as_datetime(existing.get("expiresAt"))
+            if expires is None or expires > utcnow():
+                return False
+        generate_id = self.auth.adapter.advanced.generate_id
+        if generate_id is True or generate_id == "uuid":
+            return await internal.reserve_verification_value(identifier, user_id, expires_at)
+        created = await internal.create_verification_value(
+            {"identifier": identifier, "value": user_id, "expiresAt": expires_at}
+        )
+        if not created:
+            raise BetterAuthError(
+                "A verification create hook cancelled the record of a used TOTP code, "
+                "so the code cannot be accepted."
+            )
+        return True
+
     async def _route_verify_totp(self, ctx: Ctx) -> AuthResponse:
         if self._totp_disable:
             raise APIError(400, "TOTP_NOT_CONFIGURED", "totp isn't configured")
@@ -690,9 +734,14 @@ class TwoFactorPlugin(Plugin):
         )
         try:
             decrypted = symmetric_decrypt(self.auth.secret, tf["secret"])
-            status = verify_totp(
+            steps = totp_steps(
                 body["code"], secret=decrypted, digits=self._totp_digits, period=self._totp_period
             )
+            # A code whose step was already used fails like a wrong code. Ahead of TS: its
+            # fix (be9ef8506) was reverted before 1.7.31 shipped; same storage keys.
+            status = bool(steps)
+            for step in steps:
+                status = await self._claim_totp_step(tf["id"], user["id"], step) and status
         except Exception:
             if attempt:
                 await attempt.restore()

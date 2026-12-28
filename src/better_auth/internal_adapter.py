@@ -862,8 +862,8 @@ class InternalAdapter:
 
         The id is base64url(SHA-256("reserve:" + identifier)) without padding, so the
         primary key is the gate. A create error is confirmed as a duplicate by re-reading
-        the row. The memory adapter does not enforce primary keys, so there the
-        reservation is best-effort (same as TS).
+        the row. The memory adapter refuses a duplicate id too, so reservations hold
+        there (TS's memory adapter does not, so TS is best-effort there).
         """
         reservation_id = b64url_encode_nopad(
             hashlib.sha256(("reserve:" + identifier).encode()).digest()
