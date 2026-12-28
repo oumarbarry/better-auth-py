@@ -26,9 +26,10 @@ async def test_get_session_authenticated_is_not_cacheable(client):
 
 async def test_session_gated_endpoints_do_not_inherit_no_store(client):
     """The get-session cache headers must not leak onto endpoints that merely
-    resolve a session (TS ``getSessionFromCtx`` skips cache-control/pragma)."""
+    resolve a session (TS ``getSessionFromCtx`` skips cache-control/pragma).
+    /list-sessions sets them itself since TS 352503768, so another route is used."""
     await sign_up(client)
-    response = await client.get("/api/auth/list-sessions")
+    response = await client.get("/api/auth/list-accounts")
     assert response.status_code == 200
     assert "cache-control" not in response.headers
     assert "pragma" not in response.headers
