@@ -76,7 +76,10 @@ def validate_email(email: str) -> str:
 
 def assert_password_not_too_long(auth: BetterAuth, password: str) -> None:
     """TS utils/password.ts:14 ``assertPasswordNotTooLong``: every endpoint that verifies
-    a password calls this before any scrypt work, so oversized input is never hashed."""
+    a password calls this before any scrypt work, so oversized input is never hashed.
+    The type is checked here too: a JSON list or number reaching scrypt would be a 500."""
+    if not isinstance(password, str):
+        raise APIError(400, "INVALID_BODY", "Password must be a string")
     if len(password) > auth.email_and_password.max_password_length:
         raise APIError(400, "PASSWORD_TOO_LONG", "Password too long")
 

@@ -665,3 +665,45 @@ async def test_a_role_permission_must_map_resources_to_action_lists():
             "/api/auth/organization/delete-role", json={**base, "roleName": "x"}
         )
         assert deleted.status_code == 200, deleted.text
+
+
+# --- malformed permission and password bodies are 400s, not 500s ------------------------
+
+
+async def test_has_permission_refuses_a_malformed_permission():
+    from better_auth.plugins_ext.admin import AdminPlugin
+    from better_auth.plugins_ext.organization import OrganizationPlugin
+    from conftest import make_auth
+
+    auth = make_auth(plugins=[AdminPlugin(), OrganizationPlugin()])
+    async with make_client(auth) as client:
+        await sign_up(client)
+        org = (
+            await client.post("/api/auth/organization/create", json={"name": "A", "slug": "a"})
+        ).json()
+        for bad in ("user", ["user"], {"user": "list"}, {"user": [1]}):
+            for key in ("permission", "permissions"):
+                admin = await client.post("/api/auth/admin/has-permission", json={key: bad})
+                assert admin.status_code == 400, (key, bad, admin.text)
+                member = await client.post(
+                    "/api/auth/organization/has-permission",
+                    json={"organizationId": org["id"], key: bad},
+                )
+                assert member.status_code == 400, (key, bad, member.text)
+        good = await client.post(
+            "/api/auth/admin/has-permission", json={"permissions": {"user": ["list"]}}
+        )
+        assert good.status_code == 200, good.text
+
+
+async def test_two_factor_refuses_a_password_that_is_not_a_string():
+    from better_auth.plugins_ext.two_factor import TwoFactorPlugin
+    from conftest import make_auth
+
+    auth = make_auth(plugins=[TwoFactorPlugin()])
+    async with make_client(auth) as client:
+        await sign_up(client)
+        for path in ("/api/auth/two-factor/enable", "/api/auth/two-factor/disable"):
+            for bad in (["x"], {"a": 1}, 12345678):
+                r = await client.post(path, json={"password": bad})
+                assert r.status_code == 400, (path, bad, r.text)

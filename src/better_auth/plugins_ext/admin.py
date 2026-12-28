@@ -30,7 +30,7 @@ from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from typing import Any, ClassVar
 
-from ..access_control import ADMIN_DEFAULT_ROLES, Role
+from ..access_control import ADMIN_DEFAULT_ROLES, PERMISSION_SHAPE, Role, is_permission_request
 from ..adapters.base import Where
 from ..crypto import generate_id, sign_value, unsign_value
 from ..endpoints import EMAIL_RE, assert_password_not_too_long, validate_password
@@ -706,6 +706,8 @@ class AdminPlugin(Plugin):
             raise APIError(
                 400, "BAD_REQUEST", "invalid permission check. no permission(s) were passed."
             )
+        if not is_permission_request(permissions):
+            raise APIError(400, "INVALID_BODY", PERMISSION_SHAPE)
         # Session required (HTTP-only port); TS checks the session user's own permissions.
         session = await self._admin_session(ctx)
         user = session["user"]
