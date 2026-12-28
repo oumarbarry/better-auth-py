@@ -7,6 +7,94 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+## [1.1.2] - 2026-12-29
+
+A security release. Upgrade from any earlier version. better-auth merged fixes
+for several of these holes after 1.7.30, then reverted them before 1.7.31, so
+its published versions do not have them. This release also fixes holes found
+in an audit of this port. There are no new tables or columns.
+
+### Before you upgrade
+
+- After sign-in or linking with an ID token, the provider's access token sent
+  by the client is no longer stored, except for Facebook, which checks it.
+  Better Auth never verified that token.
+- A session built from an API key (`enable_session_for_api_keys`) is refused by
+  routes that expose or change sign-in methods: listing sessions, unlinking an
+  account, inviting a member, deleting an API key, changing a password or a
+  phone number. It never gets session cookies.
+- Proving an unverified email (magic link, email OTP sign-in, email OTP or
+  email link password reset) now removes what the account had before: its
+  sessions, OAuth links, passkeys, wallets, API keys, OAuth grants, device
+  codes and phone number. Two-factor is kept: inbox access alone never removes
+  a second factor. A password reset by email link also marks the email as
+  verified.
+- `/admin/list-users` accepts `searchField` `email` or `name` only, and
+  filtering or sorting on a `returned=False` field answers `400
+  FIELD_NOT_ALLOWED`, here and in `/organization/list-members`.
+
+### Security
+
+- Two-factor: a TOTP code is accepted once, as RFC 6238 requires. A code seen
+  over a shoulder or replayed no longer signs in again within its window.
+- Sessions: a session revoked in the database kept working from its cookie
+  cache on `/token`, `/update-user` (which renewed its cookies), member
+  invitations and API key deletion. A session built from an API key could list
+  every session token of its user. These routes now read the session from the
+  database.
+- Secret rotation: with `secrets`, cookies, links and encrypted values from
+  before the rotation were refused, so two-factor users were locked out. Every
+  configured secret is now accepted. A leaked secret must be removed from the
+  list, not kept.
+- `AccountOptions(encrypt_oauth_tokens=True)` now encrypts the stored ID token,
+  as it did access and refresh tokens. ID tokens stored in clear keep working.
+- Bearer: a bearer token no longer silently replaces the cookie session, and
+  sending both for different sessions answers `400
+  CONFLICTING_SESSION_CREDENTIALS`. `BearerPlugin(require_signature=True)` now
+  also applies to the FastAPI, Flask, Django and Litestar session
+  dependencies.
+- OAuth: an ID token issued for several clients must name ours as `azp`. A
+  refreshed ID token for another subject is refused. Linking checks the
+  session again just before writing the account.
+- Account lookups compare provider subjects exactly, so on a database that
+  ignores case (MySQL) `VICTIM` no longer signs in as `victim`.
+- Database hooks that refuse a write are respected everywhere: sign-up, user
+  and email updates, password set and reset, admin user creation, account
+  linking and SIWE. A refused value was sometimes signed into the cookie cache,
+  or an account was reported as created.
+- Email OTP: a resent code can no longer revive one that was just used, and
+  verifying an already verified email does nothing.
+- A two-factor backup code used with `disableSession` now ends the challenge.
+- Organizations: a malformed dynamic role could make every organization route
+  answer 500, the owner included. Removing a member, leaving or deleting an
+  organization clears it from every session where it was active. SSO
+  admission respects `membership_limit` and the add-member hooks.
+- `private_key_jwt` client assertions are checked before the client lookup, and
+  client key sets are capped at 100 keys and 64 KiB.
+- SSO discovery reaches a private network address only for origins written
+  exactly in the configuration.
+- A wildcard trusted origin such as `https://*a*a*a...b.com` could take
+  minutes per request to match. Matching is now linear.
+- Search with `contains`, `starts_with` or `ends_with` treats `%` and `_` as
+  plain characters on SQL databases.
+- Responses that carry session tokens or keys send `Cache-Control: no-store`.
+- Changing a phone number needs a stored session; an API key could otherwise
+  add its own phone and sign in by code.
+
+### Fixed
+
+- Reads that decide something no longer stop at 100 rows: the JWT plugin
+  created a new key on every signature once a deployment had more than 100,
+  and its JWKS missed keys. Sessions, accounts, passkeys, organization lists,
+  OAuth provider logout and lists, SSO providers and API key totals now see
+  every row.
+- `/update-session` answers `401 FAILED_TO_GET_SESSION` and clears the cookies
+  when its session is gone or a hook refuses the update.
+- `last_login_method` records `username` and `phone-number` sign-ins, and the
+  anonymous plugin links accounts on SIWE sign-in.
+- Malformed permission and password bodies answer 400 instead of 500.
+- The source archive on PyPI uses the pax tar format PyPI will require.
+
 ## [1.1.1] - 2026-12-16
 
 A security release. Upgrade from any earlier version. It carries the security
