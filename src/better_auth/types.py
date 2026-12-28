@@ -116,6 +116,12 @@ def query_int(query: dict[str, str], name: str) -> int | None:
     return int(raw)
 
 
+def no_store_headers() -> list[tuple[str, str]]:
+    """TS core ``NO_STORE_HEADERS`` for a response that carries a credential. A fresh
+    list each call: a response appends its cookies to it."""
+    return [("cache-control", "no-store"), ("pragma", "no-cache")]
+
+
 @dataclass
 class AuthResponse:
     """What every endpoint handler returns; integrations translate it to their framework."""

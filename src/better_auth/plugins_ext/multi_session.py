@@ -29,7 +29,7 @@ from ..crypto import sign_value, unsign_value
 from ..endpoints import require_fields
 from ..plugins import HookSet, Plugin, PluginHook, Route
 from ..session import build_cookie, clear_cookie, cookie_name, refresh_session_cookie, utcnow
-from ..types import APIError, AuthResponse, Ctx
+from ..types import APIError, AuthResponse, Ctx, no_store_headers
 
 #: TS `MULTI_SESSION_ERROR_CODES` (error-codes.ts).
 ERROR_CODES: dict[str, str] = {"INVALID_SESSION_TOKEN": "Invalid session token"}
@@ -110,7 +110,7 @@ class MultiSessionPlugin(Plugin):
             if token:
                 tokens.append(token)
         if not tokens:
-            return AuthResponse(body=[])
+            return AuthResponse(body=[], headers=no_store_headers())
 
         now = utcnow()
         seen_users: set[str] = set()
@@ -129,7 +129,8 @@ class MultiSessionPlugin(Plugin):
                     "user": ctx.auth.parse_user_output(item["user"]),
                 }
             )
-        return AuthResponse(body=body)
+        # ours: every device's session token, kept out of caches like TS 352503768
+        return AuthResponse(body=body, headers=no_store_headers())
 
     async def set_active_session(self, ctx: Ctx) -> AuthResponse:
         """POST /multi-session/set-active — switch the main session cookie to the

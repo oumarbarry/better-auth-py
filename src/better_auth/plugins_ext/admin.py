@@ -38,7 +38,7 @@ from ..ip import get_request_ip
 from ..plugins import HookSet, Plugin, PluginHook, Route
 from ..schema import Field, Schema, assert_queryable_field
 from ..session import build_cookie, clear_cookie, cookie_name, get_session
-from ..types import APIError, AuthResponse, Ctx
+from ..types import APIError, AuthResponse, Ctx, no_store_headers
 
 #: TS ``ADMIN_ERROR_CODES`` (error-codes.ts) — exact strings; the dict KEY is the wire
 #: ``code`` and the value is the human message (both land on the response body).
@@ -512,7 +512,10 @@ class AdminPlugin(Plugin):
         session = await self._admin_session(ctx)
         self._require(session, {"session": ["list"]}, "YOU_ARE_NOT_ALLOWED_TO_LIST_USERS_SESSIONS")
         sessions = await ctx.internal.list_sessions(str(ctx.body()["userId"]))
-        return AuthResponse(body={"sessions": [ctx.auth.parse_session_output(s) for s in sessions]})
+        return AuthResponse(
+            body={"sessions": [ctx.auth.parse_session_output(s) for s in sessions]},
+            headers=no_store_headers(),  # ours: the tokens of TS 352503768's list-sessions
+        )
 
     async def _ban_user(self, ctx: Ctx) -> AuthResponse:
         session = await self._admin_session(ctx)

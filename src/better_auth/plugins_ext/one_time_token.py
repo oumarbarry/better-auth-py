@@ -15,7 +15,7 @@ from typing import Any
 from ..crypto import default_key_hasher, generate_random_string
 from ..plugins import HookSet, Plugin, PluginHook, add_expose_headers
 from ..session import refresh_session_cookie, utcnow
-from ..types import APIError, AuthResponse, Ctx
+from ..types import APIError, AuthResponse, Ctx, no_store_headers
 
 #: TS union ``"plain" | "hashed" | {type:"custom-hasher", hash}``.
 StoreToken = str | dict[str, Any]
@@ -110,7 +110,8 @@ class OneTimeTokenPlugin(Plugin):
             raise APIError(400, "BAD_REQUEST", "Client requests are disabled")
         session = await ctx.require_session()
         token = await self._generate_token(ctx, session)
-        return AuthResponse(body={"token": token})
+        # ours: a token that signs in, kept out of caches like TS 352503768's /token
+        return AuthResponse(body={"token": token}, headers=no_store_headers())
 
     async def verify(self, ctx: Ctx) -> AuthResponse:
         token = ctx.body().get("token")

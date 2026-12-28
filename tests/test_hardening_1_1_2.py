@@ -1244,3 +1244,28 @@ async def test_the_email_reset_link_proves_the_address_and_strips_earlier_access
             assert signed.status_code == 200, signed.text
         assert (await squatter.get("/api/auth/get-session")).json() is None
     await _assert_only_credential_left(auth, uid)
+
+
+# --- responses that carry session tokens are never cached ------------------------------
+
+
+async def test_session_token_responses_are_marked_no_store():
+    from better_auth.plugins_ext.admin import AdminPlugin
+    from better_auth.plugins_ext.multi_session import MultiSessionPlugin
+    from better_auth.plugins_ext.one_time_token import OneTimeTokenPlugin
+    from conftest import make_auth
+
+    auth = make_auth(plugins=[AdminPlugin(), OneTimeTokenPlugin(), MultiSessionPlugin()])
+    async with make_client(auth) as client:
+        uid = (await sign_up(client))["user"]["id"]
+        await auth.adapter.update("user", [Where("id", uid)], {"role": "admin"})
+        for method, path, body in (
+            ("GET", "/list-sessions", None),
+            ("GET", "/one-time-token/generate", None),
+            ("GET", "/multi-session/list-device-sessions", None),
+            ("POST", "/admin/list-user-sessions", {"userId": uid}),
+        ):
+            r = await client.request(method, "/api/auth" + path, json=body)
+            assert r.status_code == 200, (path, r.text)
+            assert r.headers.get("cache-control") == "no-store", path
+            assert r.headers.get("pragma") == "no-cache", path

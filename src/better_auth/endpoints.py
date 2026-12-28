@@ -51,7 +51,7 @@ from .session import (
     set_session_cookies,
     utcnow,
 )
-from .types import APIError, AuthResponse, Ctx
+from .types import APIError, AuthResponse, Ctx, no_store_headers
 
 if TYPE_CHECKING:
     from .auth import BetterAuth
@@ -472,7 +472,10 @@ async def list_sessions(ctx: Ctx) -> AuthResponse:
         "session",
         [Where("userId", result["user"]["id"]), Where("expiresAt", utcnow(), "gt")],
     )
-    return AuthResponse(body=[ctx.auth.parse_session_output(s) for s in sessions])
+    # TS 352503768: session tokens stay out of caches
+    return AuthResponse(
+        body=[ctx.auth.parse_session_output(s) for s in sessions], headers=no_store_headers()
+    )
 
 
 async def revoke_session(ctx: Ctx) -> AuthResponse:

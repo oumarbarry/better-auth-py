@@ -11,7 +11,7 @@ from typing import Any
 
 from ..endpoints import get_session_handler
 from ..plugins import HookSet, Plugin, PluginHook, Route
-from ..types import AuthResponse, Ctx
+from ..types import AuthResponse, Ctx, no_store_headers
 
 Fn = Callable[[dict[str, Any], Ctx], Awaitable[Any]]
 
@@ -43,7 +43,7 @@ class CustomSessionPlugin(Plugin):
         except Exception:
             core_response = None
         if not isinstance(core_response, AuthResponse) or core_response.body is None:
-            return AuthResponse(body=None)
+            return AuthResponse(body=None, headers=no_store_headers())  # TS 352503768
 
         result = await self.fn(core_response.body, ctx)
 
