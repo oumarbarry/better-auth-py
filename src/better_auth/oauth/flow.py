@@ -1199,6 +1199,12 @@ async def link_oauth_account(
         return "email_does_not_match"
 
     existing = await ctx.internal.find_account_by_key(provider.provider_id, info.id)
+    # The awaits above (validateUserInfo, trusted providers, the key lookup) leave room
+    # for a sign-out or revocation: check again right before writing (TS b35f56aa9).
+    # ponytail: re-check, not TS's transactional write fence; a revocation landing
+    # between this read and the write still links. Add the fence if that window matters.
+    if not await _is_link_session_live(ctx, link):
+        return "unable_to_link_account"
     if existing is not None:
         if existing["userId"] != link["userId"]:
             return "account_already_linked_to_different_user"

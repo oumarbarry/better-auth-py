@@ -538,3 +538,27 @@ async def test_an_account_key_differing_only_in_case_is_another_account():
     await _make_account(auth, signup["user"]["id"], id="a2", accountId="VICTIM")
     found = await auth.internal.find_account_by_key("github", "VICTIM")
     assert found is not None and found["id"] == "a2"
+
+
+# --- a link revoked while the callback runs writes nothing ------------------------------
+
+
+async def test_a_link_revoked_mid_callback_writes_no_account():
+    from better_auth.config import AccountLinking, UserOptions
+
+    async def revoke_while_validating(data, ctx):
+        if data["source"].get("action") == "link-account":
+            await ctx.auth.adapter.delete_many("session", [])
+
+    auth = gh_auth(
+        VERIFIED,
+        account=AccountOptions(account_linking=AccountLinking()),
+        user=UserOptions(validate_user_info=revoke_while_validating),
+    )
+    async with make_client(auth) as client:
+        await sign_up(client)
+        started = await client.post("/api/auth/link-social", json={"provider": "github"})
+        state = parse_qs(urlsplit(started.json()["url"]).query)["state"][0]
+        done = await client.get(f"/api/auth/callback/github?code=abc&state={state}")
+    assert "error=unable_to_link_account" in done.headers["location"]
+    assert await auth.adapter.find_many("account", [Where("providerId", "github")]) == []
