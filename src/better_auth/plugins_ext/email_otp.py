@@ -237,6 +237,12 @@ class EmailOTPPlugin(Plugin):
         plain = await self._retrieve(stored_value)
         if not plain:
             return None
+        internal = self.auth.internal
+        if internal.secondary_storage and not internal.verification_store_in_database:
+            # TS 2ccf68738 otp-token.ts: secondary storage has no conditional write, so
+            # rewriting the record could revive a code a sign-in just consumed. The resent
+            # code keeps its first expiry.
+            return plain
         await self.auth.internal.update_verification_by_identifier(
             identifier, {"expiresAt": self._expires_at()}
         )

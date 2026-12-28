@@ -955,3 +955,49 @@ async def test_siwe_reports_a_vetoed_user_or_account_as_a_400():
             assert r.status_code == 400 and r.json()["code"] == "FAILED_TO_CREATE_USER", r.text
         assert await auth.adapter.find_many("user") == []
         assert await auth.adapter.find_many("walletAddress") == []
+
+
+# --- email OTP ---------------------------------------------------------------------------
+
+
+async def test_a_reused_otp_consumed_during_the_resend_stays_consumed():
+    from better_auth.plugins_ext.email_otp import EmailOTPPlugin
+    from better_auth.secondary_storage import MemorySecondaryStorage
+    from conftest import make_auth
+
+    class Racy(MemorySecondaryStorage):
+        hook = None
+
+        async def set(self, key, value, ttl=None):
+            if self.hook and key.startswith("verification:"):
+                hook, self.hook = self.hook, None
+                await hook()  # a sign-in spends the code between the resend's read and write
+            await super().set(key, value, ttl)
+
+    box = {}
+    storage = Racy()
+    plugin = EmailOTPPlugin(
+        send_verification_otp=lambda d, c=None: box.update(otp=d["otp"]), resend_strategy="reuse"
+    )
+    auth = make_auth(plugins=[plugin], secondary_storage=storage)
+    body = {"email": SIGNUP["email"], "type": "sign-in"}
+    async with make_client(auth) as client:
+        await sign_up(client)
+        await client.post("/api/auth/email-otp/send-verification-otp", json=body)
+        sign_in = {"email": SIGNUP["email"], "otp": box["otp"]}
+        first = {}
+
+        async def spend():
+            async with make_client(auth) as other:
+                r = await other.post("/api/auth/sign-in/email-otp", json=sign_in)
+                first["status"] = r.status_code
+
+        storage.hook = spend
+        r = await client.post("/api/auth/email-otp/send-verification-otp", json=body)
+        assert r.status_code == 200, r.text
+        if storage.hook:  # the resend wrote nothing, so the sign-in comes after it
+            storage.hook = None
+            await spend()
+        assert first["status"] == 200
+        replay = await client.post("/api/auth/sign-in/email-otp", json=sign_in)
+        assert replay.status_code == 400, replay.text
