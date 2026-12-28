@@ -4,7 +4,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from better_auth.adapters.base import Where
 from better_auth.config import AccountOptions
-from better_auth.crypto import symmetric_decrypt, symmetric_encrypt
+from better_auth.crypto import sign_value, symmetric_decrypt, symmetric_encrypt
 from conftest import SECRET, make_client, sign_up
 from test_oauth_machinery import VERIFIED, _make_account, gh_auth
 
@@ -267,3 +267,102 @@ async def test_an_api_key_session_cannot_reach_session_credentials():
             "better-auth.session_token",
             "better-auth.session_data",
         }
+
+
+# --- a bearer token never silently replaces a live cookie session -----------------------
+
+
+async def test_a_live_cookie_and_a_different_live_bearer_conflict():
+    from better_auth.plugins_ext.bearer import BearerPlugin
+    from conftest import make_auth
+
+    seen: list[str | None] = []
+
+    async def before(ctx):
+        session = await ctx.get_session()
+        seen.append(session and session["user"]["email"])
+
+    auth = make_auth(plugins=[BearerPlugin()], hooks={"before": before})
+    async with make_client(auth) as other:
+        bearer = (await sign_up(other, email="b@example.com"))["token"]
+    async with make_client(auth) as client:
+        await sign_up(client)
+        r = await client.post(
+            "/api/auth/revoke-sessions", headers={"authorization": f"Bearer {bearer}"}, json={}
+        )
+        assert r.status_code == 400, r.text
+        assert r.json()["code"] == "CONFLICTING_SESSION_CREDENTIALS"
+    async with make_client(auth) as other:
+        session = await other.get(
+            "/api/auth/get-session", headers={"authorization": f"Bearer {bearer}"}
+        )
+        assert session.json()["user"]["email"] == "b@example.com"
+
+
+async def test_a_bearer_is_resolved_before_user_hooks_run():
+    from better_auth.plugins_ext.bearer import BearerPlugin
+    from conftest import make_auth
+
+    seen: list[str | None] = []
+
+    async def before(ctx):
+        session = await ctx.get_session()
+        seen.append(session and session["user"]["email"])
+
+    auth = make_auth(plugins=[BearerPlugin()], hooks={"before": before})
+    async with make_client(auth) as client:
+        bearer = (await sign_up(client, email="b@example.com"))["token"]
+    async with make_client(auth) as client:
+        mine = await sign_up(client)  # this cookie's session is then revoked
+        await auth.adapter.delete_many("session", [Where("userId", mine["user"]["id"])])
+        r = await client.get("/api/auth/get-session", headers={"authorization": f"Bearer {bearer}"})
+    assert r.json()["user"]["email"] == "b@example.com"
+    assert seen[-1] == "b@example.com"
+
+
+async def test_a_live_cookie_survives_a_revoked_bearer():
+    from better_auth.plugins_ext.bearer import BearerPlugin
+    from conftest import make_auth
+
+    auth = make_auth(plugins=[BearerPlugin()])
+    async with make_client(auth) as other:
+        bearer = (await sign_up(other, email="b@example.com"))["token"]
+    await auth.adapter.delete_many("session", [Where("token", bearer)])
+    async with make_client(auth) as client:
+        await sign_up(client)
+        r = await client.get("/api/auth/get-session", headers={"authorization": f"Bearer {bearer}"})
+    assert r.json()["user"]["email"] != "b@example.com"
+
+
+async def test_the_same_session_in_cookie_and_bearer_is_fine():
+    from better_auth.plugins_ext.bearer import BearerPlugin
+    from conftest import make_auth
+
+    auth = make_auth(plugins=[BearerPlugin()])
+    async with make_client(auth) as client:
+        token = (await sign_up(client))["token"]
+        r = await client.get("/api/auth/get-session", headers={"authorization": f"Bearer {token}"})
+    assert r.json()["session"]["token"] == token
+
+
+# --- require_signature also holds on application routes ---------------------------------
+
+
+async def test_require_signature_refuses_a_raw_bearer_on_app_routes():
+    from httpx import ASGITransport, AsyncClient
+
+    from better_auth.plugins_ext.bearer import BearerPlugin
+    from conftest import make_app, make_auth
+
+    auth = make_auth(plugins=[BearerPlugin(require_signature=True)])
+    transport = ASGITransport(app=make_app(auth))
+    async with AsyncClient(
+        transport=transport, base_url="http://testserver", headers={"origin": "http://testserver"}
+    ) as client:
+        raw = (await sign_up(client))["token"]
+        client.cookies.clear()
+        headers = {"authorization": f"Bearer {raw}"}
+        assert (await client.get("/protected", headers=headers)).status_code == 401
+        assert (await client.get("/maybe", headers=headers)).json() == {"authenticated": False}
+        signed = {"authorization": f"Bearer {sign_value(SECRET, raw)}"}
+        assert (await client.get("/protected", headers=signed)).status_code == 200

@@ -64,6 +64,9 @@ class PluginHook:
 
     matcher: Matcher
     handler: Handler
+    #: runs before the user's ``hooks.before`` and every other plugin hook, so they all
+    #: see the same session (TS ``asCredentialNormalizer``, api/dispatch.ts:71, 446-461)
+    credential_normalizer: bool = False
 
 
 @dataclass

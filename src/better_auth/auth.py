@@ -505,6 +505,11 @@ class BetterAuth:
         return response
 
     async def _run_before_hooks(self, ctx: Ctx) -> AuthResponse | None:
+        for hook in (h for p in self.plugins for h in p.hooks().before):
+            if hook.credential_normalizer and hook.matcher(ctx):
+                short = await hook.handler(ctx)
+                if isinstance(short, AuthResponse):
+                    return short
         user_before = self.hooks.get("before")
         if user_before is not None:
             short = await user_before(ctx)
@@ -515,7 +520,7 @@ class BetterAuth:
             if short is not None:
                 return short
             for hook in plugin.hooks().before:
-                if hook.matcher(ctx):
+                if not hook.credential_normalizer and hook.matcher(ctx):
                     short = await hook.handler(ctx)
                     if isinstance(short, AuthResponse):
                         return short

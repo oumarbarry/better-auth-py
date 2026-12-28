@@ -73,7 +73,9 @@ def read_token(auth: BetterAuth, request: AuthRequest) -> str | None:
     (bearer is a plugin in better-auth TS; built in here for API-first apps).
 
     The cookie value must carry a valid signature; a bearer header may be either the
-    signed value or the raw session token returned by sign-in/sign-up.
+    signed value or the raw session token returned by sign-in/sign-up, unless
+    ``BearerPlugin(require_signature=True)`` is installed. That check lives here, not in
+    the plugin's hook, because framework integrations load the session without hooks.
     """
     raw = request.cookies().get(cookie_name(auth))
     if raw is not None:
@@ -81,7 +83,13 @@ def read_token(auth: BetterAuth, request: AuthRequest) -> str | None:
     authorization = request.headers.get("authorization", "")
     if authorization.lower().startswith("bearer "):
         bearer = authorization[7:].strip()
-        return unsign_value(auth.verification_secrets, bearer) or bearer
+        signed = unsign_value(auth.verification_secrets, bearer)
+        if signed is not None:
+            return signed
+        strict = any(
+            getattr(p, "require_signature", False) for p in auth.plugins if p.id == "bearer"
+        )
+        return None if strict else bearer
     return None
 
 

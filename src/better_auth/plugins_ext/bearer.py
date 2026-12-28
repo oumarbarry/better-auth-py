@@ -3,27 +3,33 @@
 
 Port of TS ``packages/better-auth/src/plugins/bearer/index.ts``.
 
-Request-side raw/signed ``Authorization: Bearer`` reading already lives in core
-(``session.read_token``, ``session.py:60``) — it accepts either the signed cookie
-value or the raw session token directly. This plugin adds the two things core does
-not do: (a) the response-side ``set-auth-token`` header + Access-Control-Expose-Headers
-merge (TS ``hooks.after``), and (b) ``require_signature`` — core has no gate against a
-raw/unsigned token, so the before-hook must sanitize the request before core sees it
-(TS ``hooks.before``).
+Request-side raw/signed ``Authorization: Bearer`` reading lives in core
+(``session.read_token``): it accepts the signed value or the raw session token, and
+refuses the raw one when ``require_signature`` is set, so framework integrations that
+load the session without hooks honour it too. This plugin adds (a) the response-side
+``set-auth-token`` header + Access-Control-Expose-Headers merge (TS ``hooks.after``)
+and (b) a before-hook, run ahead of every other hook, that puts a valid bearer in place
+of the session cookie and refuses a cookie and a bearer for two different live
+sessions (TS ``hooks.before``).
 """
 
 from __future__ import annotations
 
 from ..crypto import sign_value, unsign_value
 from ..plugins import HookSet, Plugin, PluginHook, add_expose_headers
-from ..session import cookie_name
-from ..types import AuthResponse, Ctx
+from ..session import cookie_name, utcnow
+from ..types import APIError, AuthResponse, Ctx
 
 _BEARER_SCHEME = "bearer "
 
 
 def _has_authorization(ctx: Ctx) -> bool:
     return bool(ctx.request.headers.get("authorization"))
+
+
+async def _is_live(ctx: Ctx, token: str) -> bool:
+    found = await ctx.auth.internal.find_session(token)
+    return found is not None and found["session"]["expiresAt"] > utcnow()
 
 
 def _session_cookie_value(response: AuthResponse, name: str) -> str | None:
@@ -53,18 +59,21 @@ class BearerPlugin(Plugin):
 
     def hooks(self) -> HookSet:
         return HookSet(
-            before=[PluginHook(matcher=_has_authorization, handler=self._before)],
+            before=[
+                PluginHook(
+                    matcher=_has_authorization, handler=self._before, credential_normalizer=True
+                )
+            ],
             after=[PluginHook(matcher=lambda ctx: True, handler=self._after)],
         )
 
     async def _before(self, ctx: Ctx) -> None:
-        """Mirrors TS's exact decision tree: a ``.``-containing token is already a
-        signed value; otherwise (unless ``require_signature``) sign it. Verify the
-        HMAC either way — an invalid signature falls through unauthenticated. On
-        success, inject the (re-canonicalized) signed value as the session cookie on
-        the request so downstream session loading finds it; a pre-existing valid
-        cookie is untouched either way (cookie lookup wins over the header in core's
-        ``read_token``, so an invalid header never displaces a valid cookie)."""
+        """Mirrors TS's decision tree (bearer/index.ts, 829546c2b): a ``.``-containing
+        token is already a signed value; otherwise (unless ``require_signature``) sign
+        it. An invalid signature falls through unauthenticated. A valid bearer then
+        replaces the session cookie on the request, unless the cookie holds a live
+        session: the same one is a no-op, a different live bearer is a 400
+        ``CONFLICTING_SESSION_CREDENTIALS``, and a dead bearer keeps the cookie."""
         authorization = ctx.request.headers.get("authorization", "")
         if authorization[: len(_BEARER_SCHEME)].lower() != _BEARER_SCHEME:
             return None
@@ -75,12 +84,7 @@ class BearerPlugin(Plugin):
         if "." in token:
             signed = token
         elif self.require_signature:
-            # core's read_token() falls back to treating a bearer value as the raw
-            # session token itself when it isn't a validly-signed one (session.py:73);
-            # require_signature must prevent that fallback from authenticating, so
-            # strip the header rather than merely no-op-ing here.
-            ctx.request.headers.pop("authorization", None)
-            return None
+            return None  # core's read_token() refuses the raw value too
         else:
             signed = sign_value(ctx.auth.secret, token)
 
@@ -88,15 +92,31 @@ class BearerPlugin(Plugin):
         if raw is None:
             return None  # invalid signature -> fall through unauthenticated
 
-        # Re-sign the verified value so the injected cookie is always in this port's
-        # canonical (percent-encoded) form, regardless of how the client encoded the
-        # incoming token (TS: `token.includes("%") ? tryDecode(token) : token`).
-        canonical = sign_value(ctx.auth.secret, raw)
         name = cookie_name(ctx.auth)
-        existing = ctx.request.headers.get("cookie", "")
-        ctx.request.headers["cookie"] = (
-            f"{existing}; {name}={canonical}" if existing else f"{name}={canonical}"
-        )
+        jar = ctx.request.cookies()
+        cookie_token = unsign_value(ctx.auth.verification_secrets, jar.get(name, ""))
+        if cookie_token == raw:
+            return None
+        if cookie_token is not None and await _is_live(ctx, cookie_token):
+            if await _is_live(ctx, raw):
+                raise APIError(
+                    400,
+                    "CONFLICTING_SESSION_CREDENTIALS",
+                    "Conflicting session credentials in Cookie and Authorization headers",
+                )
+            return None
+
+        # Drop the old session's cookies (its cache and dont-remember marker would
+        # describe the wrong session), then inject the bearer re-signed in this port's
+        # canonical (percent-encoded) form, whatever encoding the client sent.
+        stale = {
+            name,
+            cookie_name(ctx.auth, "session_data"),
+            cookie_name(ctx.auth, "dont_remember"),
+        }
+        kept = [f"{k}={v}" for k, v in jar.items() if k not in stale]
+        kept.append(f"{name}={sign_value(ctx.auth.secret, raw)}")
+        ctx.request.headers["cookie"] = "; ".join(kept)
         return None
 
     async def _after(self, ctx: Ctx) -> None:
