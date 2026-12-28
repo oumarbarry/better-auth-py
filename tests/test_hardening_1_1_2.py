@@ -1890,3 +1890,72 @@ async def test_oauth_provider_reads_see_every_row():
     assert plan is not None
     assert len(plan["accessTokenIds"]) == len(plan["refreshTokenIds"]) == 2
     invalidate_resource_cache()
+
+
+def _sso_body(provider_id, domain, **over):
+    idp = "https://idp.example.com"
+    return {
+        "providerId": provider_id,
+        "issuer": idp,
+        "domain": domain,
+        "oidcConfig": {
+            "clientId": f"client-{provider_id}",
+            "clientSecret": "s3cr3t",
+            "authorizationEndpoint": f"{idp}/authorize",
+            "tokenEndpoint": f"{idp}/token",
+            "jwksEndpoint": f"{idp}/jwks",
+            "skipDiscovery": True,
+            "scopes": ["openid", "email"],
+            "mapping": {"id": "sub", "email": "email", "name": "name"},
+        },
+        **over,
+    }
+
+
+async def test_sso_provider_reads_see_every_row():
+    from better_auth.plugins_ext.sso import SSOPlugin
+
+    auth = _capped(plugins=[SSOPlugin(providers_limit=2)])
+    async with make_client(auth) as client:
+        await sign_up(client)
+        for pid, domain in (("p1", "other.com"), ("p2", "example.com")):
+            r = await client.post("/api/auth/sso/register", json=_sso_body(pid, domain))
+            assert r.status_code == 200, r.text
+        r = await client.post("/api/auth/sso/register", json=_sso_body("p3", "third.com"))
+        assert r.status_code == 403, r.text
+        assert len((await client.get("/api/auth/sso/providers")).json()["providers"]) == 2
+        r = await client.post(
+            "/api/auth/sign-in/sso", json={"email": "x@sub.example.com", "callbackURL": "/"}
+        )
+        assert r.status_code == 200, r.text
+
+
+async def test_sso_lists_the_providers_of_every_org_the_user_administers():
+    from better_auth.plugins_ext.organization import OrganizationPlugin
+    from better_auth.plugins_ext.sso import SSOPlugin
+
+    auth = _capped(plugins=[OrganizationPlugin(), SSOPlugin()])
+    async with make_client(auth) as client:
+        await sign_up(client)
+        for slug in ("a", "b"):
+            org = (
+                await client.post(
+                    "/api/auth/organization/create", json={"name": slug, "slug": slug}
+                )
+            ).json()
+            await auth.adapter.create(
+                "ssoProvider",
+                {
+                    "providerId": slug,
+                    "issuer": "https://idp.example.com",
+                    "domain": f"{slug}.com",
+                    "organizationId": org["id"],
+                    "userId": "someone-else",
+                },
+            )
+        await auth.adapter.create(
+            "ssoProvider",
+            {"providerId": "x", "issuer": "https://i", "domain": "x.com", "userId": "other"},
+        )
+        providers = (await client.get("/api/auth/sso/providers")).json()["providers"]
+    assert sorted(p["providerId"] for p in providers) == ["a", "b"]

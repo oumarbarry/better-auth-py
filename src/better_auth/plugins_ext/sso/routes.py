@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from ...adapters.base import BaseAdapter, Where
+from ...adapters.base import NO_LIMIT, BaseAdapter, Where
 from ...crypto import generate_random_string
 from ...oauth.flow import (
     STATE_COOKIE,
@@ -196,8 +196,7 @@ async def register(plugin: SSOPlugin, ctx: Ctx) -> AuthResponse:
     if not limit:
         raise APIError(403, "FORBIDDEN", "SSO provider registration is disabled")
 
-    existing_owned = await ctx.adapter.find_many(plugin.model_name, [Where("userId", user["id"])])
-    if len(existing_owned) >= limit:
+    if await ctx.adapter.count(plugin.model_name, [Where("userId", user["id"])]) >= limit:
         raise APIError(403, "FORBIDDEN", "You have reached the maximum number of SSO providers")
 
     body = ctx.body()
@@ -399,7 +398,8 @@ async def sign_in_sso(plugin: SSOPlugin, ctx: Ctx) -> AuthResponse:
                 await ctx.adapter.find_one(plugin.model_name, [Where("domain", domain)])
             )
             if provider is None:
-                all_providers = await ctx.adapter.find_many(plugin.model_name)
+                # ponytail: full scan, a domain list cannot be matched in a query
+                all_providers = await ctx.adapter.find_many(plugin.model_name, limit=NO_LIMIT)
                 match = next(
                     (p for p in all_providers if domain_matches(domain, p["domain"])), None
                 )
