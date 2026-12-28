@@ -1581,3 +1581,48 @@ async def test_jwt_keys_past_the_first_page_sign_verify_and_publish():
     async with make_client(auth) as client:
         keys = (await client.get("/api/auth/jwks")).json()["keys"]
     assert [k["kid"] for k in keys] == [old["id"], new["id"]]
+
+
+def _rewrite_role(data, ctx=None):
+    return {"data": {"role": "viewer"}} if "role" in data else None
+
+
+async def test_update_session_signs_what_the_hooks_wrote_not_the_request():
+    from better_auth.config import CookieCache, SessionOptions
+    from better_auth.cookie_cache import decode_cookie_cache
+    from better_auth.schema import Field
+    from conftest import make_auth
+
+    session = SessionOptions(
+        additional_fields={"role": Field("string")}, cookie_cache=CookieCache(enabled=True)
+    )
+    hooks = {"session": {"update": {"before": _rewrite_role}}}
+    auth = make_auth(session=session, database_hooks=hooks)
+    async with make_client(auth) as client:
+        await sign_up(client)
+        r = await client.post("/api/auth/update-session", json={"role": "admin"})
+        assert r.status_code == 200 and r.json()["session"]["role"] == "viewer", r.text
+        cache = await decode_cookie_cache(auth, client.cookies["better-auth.session_data"])
+    assert cache is not None and cache[0]["session"]["role"] == "viewer"
+
+
+async def test_an_api_key_update_session_answers_what_the_hooks_wrote():
+    from better_auth.config import SessionOptions
+    from better_auth.plugins_ext.api_key import ApiKeyPlugin
+    from better_auth.schema import Field
+    from conftest import make_auth
+
+    auth = make_auth(
+        session=SessionOptions(additional_fields={"role": Field("string")}),
+        database_hooks={"session": {"update": {"before": _rewrite_role}}},
+        plugins=[ApiKeyPlugin({"enable_session_for_api_keys": True})],
+    )
+    async with make_client(auth) as client:
+        await sign_up(client)
+        key = (await client.post("/api/auth/api-key/create", json={"name": "k"})).json()
+    async with make_client(auth) as client:
+        r = await client.post(
+            "/api/auth/update-session", headers={"x-api-key": key["key"]}, json={"role": "admin"}
+        )
+    assert r.status_code == 200 and r.json()["session"]["role"] == "viewer", r.text
+    assert not _cookie_names(r)

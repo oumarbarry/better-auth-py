@@ -527,21 +527,23 @@ async def update_session(ctx: Ctx) -> AuthResponse:
     if not updates:
         raise APIError(400, "BAD_REQUEST", "No fields to update")
     updates["updatedAt"] = utcnow()
-    passed = False
+    written: dict[str, Any] | None = None
 
     def on_write(data: dict[str, Any]) -> bool:
-        nonlocal passed
-        passed = True
+        nonlocal written
+        written = data
         return True
 
-    updated = await ctx.internal.update(
+    new_session = await ctx.internal.update(
         "session", [Where("token", result["session"]["token"])], updates, ctx=ctx, on_write=on_write
     )
-    if not passed:
-        # ours: TS signs the refused values into the cookie when a hook vetoes. Answer as
-        # update-user does for a veto (``_update_user_or_fail``).
-        raise APIError(400, "FAILED_TO_UPDATE_SESSION", "Failed to update session")
-    new_session = updated or {**result["session"], **updates}
+    if new_session is None:
+        if written is None or not ctx._session_outside_store:
+            # ours: TS signs the request's values into the cookie when a hook vetoes. A
+            # veto, or a stored session gone mid-request, answers as update-user does.
+            raise APIError(400, "FAILED_TO_UPDATE_SESSION", "Failed to update session")
+        # a session with no stored row (an API key): what the hooks let through
+        new_session = {**result["session"], **written}
     response = AuthResponse(body={"session": ctx.auth.parse_session_output(new_session)})
     for cookie in await set_session_cookies(ctx.auth, ctx.request, new_session, result["user"]):
         response.set_cookie(cookie)
