@@ -1160,7 +1160,10 @@ async def test_list_members_refuses_hidden_member_fields():
 
 def _strip_auth(**kwargs):
     from better_auth.plugins_ext.api_key import ApiKeyPlugin
+    from better_auth.plugins_ext.device_authorization import DeviceAuthorizationPlugin
+    from better_auth.plugins_ext.oauth_provider import OAuthProviderPlugin
     from better_auth.plugins_ext.passkey import PasskeyPlugin
+    from better_auth.plugins_ext.phone_number import PhoneNumberPlugin
     from better_auth.plugins_ext.siwe import SiwePlugin
     from better_auth.plugins_ext.two_factor import TwoFactorPlugin
     from conftest import make_auth
@@ -1176,6 +1179,9 @@ def _strip_auth(**kwargs):
         PasskeyPlugin(),
         SiwePlugin(domain="example.com", get_nonce=nonce, verify_message=verify),
         TwoFactorPlugin(),
+        PhoneNumberPlugin(send_otp=lambda data, ctx=None: None),
+        OAuthProviderPlugin(disable_jwt_plugin=True),
+        DeviceAuthorizationPlugin(),
     ]
     return make_auth(plugins=plugins, **kwargs)
 
@@ -1190,17 +1196,27 @@ async def _plant_squatter_access(auth, uid, accounts=1):
     await auth.adapter.create("walletAddress", {"id": "w", "userId": uid, "address": "0x1"})
     await auth.adapter.create("apikey", {"id": "ak", "referenceId": uid, "key": "h"})
     await auth.adapter.create("twoFactor", {"id": "tf", "userId": uid, "secret": "s"})
-    await auth.adapter.update("user", [Where("id", uid)], {"twoFactorEnabled": True})
+    for model in ("oauthAccessToken", "oauthRefreshToken", "oauthConsent", "deviceCode"):
+        await auth.adapter.create(model, {"id": f"{model}-1", "userId": uid})
+    await auth.adapter.update(
+        "user",
+        [Where("id", uid)],
+        {"twoFactorEnabled": True, "phoneNumber": "+15550100", "phoneNumberVerified": True},
+    )
 
 
 async def _assert_only_credential_left(auth, uid, *, credential=True):
     accounts = await auth.adapter.find_many("account", [Where("userId", uid)], limit=1000)
     assert [a["providerId"] for a in accounts] == (["credential"] if credential else [])
-    for model in ("passkey", "walletAddress", "apikey", "twoFactor"):
+    stripped = ("passkey", "walletAddress", "apikey", "oauthAccessToken", "oauthRefreshToken")
+    for model in (*stripped, "oauthConsent", "deviceCode"):
         assert await auth.adapter.find_many(model) == [], model
     user = await auth.adapter.find_one("user", [Where("id", uid)])
     assert user is not None
-    assert user["emailVerified"] is True and user["twoFactorEnabled"] is False
+    assert user["emailVerified"] is True and user["phoneNumber"] is None
+    # inbox control alone never removes a second factor
+    assert user["twoFactorEnabled"] is True
+    assert await auth.adapter.find_one("twoFactor", [Where("userId", uid)]) is not None
 
 
 async def test_promoting_an_unverified_user_strips_every_account_and_plugin_credential():
@@ -1242,6 +1258,12 @@ async def test_the_email_reset_link_proves_the_address_and_strips_earlier_access
                 json={"email": SIGNUP["email"], "password": "owner-pass-123"},
             )
             assert signed.status_code == 200, signed.text
+            assert signed.json().get("twoFactorRedirect") is True  # 2FA still guards it
+            by_phone = await owner.post(
+                "/api/auth/sign-in/phone-number",
+                json={"phoneNumber": "+15550100", "password": "owner-pass-123"},
+            )
+            assert by_phone.status_code == 401, by_phone.text
         assert (await squatter.get("/api/auth/get-session")).json() is None
     await _assert_only_credential_left(auth, uid)
 

@@ -46,14 +46,19 @@ DAY = 60 * 60 * 24
 # TS v1.7.6 db/revoke-unproven-account-access.ts:5-7 (milliseconds there).
 _CLEANUP_LOCK_EXPIRES_S = 5.0
 _NO_LIMIT = 2**31 - 1
-#: plugin rows that let their holder in without the email, with their owner column. Ours:
-#: TS strips only accounts and sessions when an email proof promotes an unverified user.
-#: ponytail: default table names only; a renamed twoFactor or apikey table is not stripped.
+#: plugin rows that let their holder in without the email, with their owner column, in
+#: delete order (an access token references its refresh token). Ours: TS strips only
+#: accounts and sessions when an email proof promotes an unverified user. A second factor
+#: stays: inbox control alone must never remove one.
+#: ponytail: default table names only; a renamed apikey table is not stripped.
 _UNPROVEN_CREDENTIALS = (
     ("passkey", "userId"),
     ("walletAddress", "userId"),
     ("apikey", "referenceId"),
-    ("twoFactor", "userId"),
+    ("oauthAccessToken", "userId"),
+    ("oauthRefreshToken", "userId"),
+    ("oauthConsent", "userId"),
+    ("deviceCode", "userId"),
 )
 _CLEANUP_LOCK_WAIT_S = 2.0
 _CLEANUP_LOCK_POLL_S = 0.25
@@ -561,9 +566,11 @@ class InternalAdapter:
     ) -> dict[str, Any] | None:
         """Remove what an unverified user accrued before control of its email was proven,
         then mark the email verified and return the user. Accounts and sessions as TS
-        ``revokeUnprovenAccountAccess`` does; plugin credentials too (passkeys, SIWE
-        wallets, API keys, 2FA enrollment), which TS keeps. ``keep_credential`` spares the
-        credential account a password reset has just written."""
+        ``revokeUnprovenAccountAccess`` does; plugin credentials and grants too (passkeys,
+        SIWE wallets, API keys, OAuth provider tokens and consents, device codes) and a
+        phone number bound before the proof, which TS keeps. 2FA is left alone.
+        ``keep_credential`` spares the credential account a password reset has just
+        written."""
         for account in await self.adapter.find_many(
             "account", [Where("userId", user_id)], limit=_NO_LIMIT
         ):
@@ -575,8 +582,8 @@ class InternalAdapter:
                 await self._delete_many(model, [Where(owner, user_id)])
         await self.delete_user_sessions(user_id)
         changes: dict[str, Any] = {"emailVerified": True}
-        if "twoFactorEnabled" in schema.get("user", {}):
-            changes["twoFactorEnabled"] = False  # its enrollment row is gone
+        if "phoneNumber" in schema.get("user", {}):  # a phone signs in by itself
+            changes |= {"phoneNumber": None, "phoneNumberVerified": False}
         return await self.update_user(user_id, changes)
 
     async def update_user(self, user_id: str, data: dict[str, Any]) -> dict[str, Any] | None:
