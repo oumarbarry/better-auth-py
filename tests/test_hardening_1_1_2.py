@@ -1,12 +1,14 @@
 """Security fixes of 1.1.2: holes better-auth found after 1.7.30, plus our own."""
 
+from dataclasses import dataclass
 from urllib.parse import parse_qs, urlsplit
 
 from better_auth.adapters.base import Where
 from better_auth.config import AccountOptions
 from better_auth.crypto import sign_value, symmetric_decrypt, symmetric_encrypt
-from conftest import SECRET, make_client, sign_up
-from test_oauth_machinery import VERIFIED, _make_account, gh_auth
+from better_auth.oauth.providers import OAuthUserInfo
+from conftest import SECRET, SIGNUP, make_client, sign_up
+from test_oauth_machinery import VERIFIED, _CtxProvider, _make_account, gh_auth
 
 ENCRYPTED = AccountOptions(encrypt_oauth_tokens=True)
 
@@ -403,3 +405,97 @@ async def test_id_token_azp_is_checked_when_it_has_several_audiences():
     assert await _verify_with_azp(["ours", "other"], "configured") is not None
     assert await _verify_with_azp(["ours"], "mobile") is not None
     assert await _verify_with_azp("ours", "mobile") is not None
+
+
+# --- tokens sent beside an ID token are not stored unproven -----------------------------
+
+
+async def test_id_token_linking_does_not_store_the_client_refresh_token():
+    auth = make_auth_with(_CtxProvider(client_id="cid", client_secret="s"))
+    async with make_client(auth) as client:
+        await sign_up(client)
+        r = await client.post(
+            "/api/auth/link-social",
+            json={
+                "provider": "ctxp",
+                "idToken": {"token": "tok", "accessToken": "at", "refreshToken": "forged"},
+            },
+        )
+        assert r.status_code == 200, r.text
+    account = await auth.adapter.find_one("account", [Where("providerId", "ctxp")])
+    assert account["refreshToken"] is None
+    assert account["accessToken"] == "at"  # TS keeps it: getUserInfo may have used it
+
+
+@dataclass
+class _IdTokenOnlyProvider(_CtxProvider):
+    """Its profile comes from the ID token alone (TS ``getUserInfoFromIdToken``), so an
+    access token sent beside it proves nothing."""
+
+    async def id_token_user_info(self, tokens, http):
+        return OAuthUserInfo(id="cx-1", email=SIGNUP["email"], name="", email_verified=True)
+
+
+async def test_id_token_sign_in_drops_an_unproven_access_token():
+    auth = make_auth_with(_IdTokenOnlyProvider(client_id="cid", client_secret="s"))
+    async with make_client(auth) as client:
+        r = await client.post(
+            "/api/auth/sign-in/social",
+            json={"provider": "ctxp", "idToken": {"token": "tok", "accessToken": "forged"}},
+        )
+        assert r.status_code == 200, r.text
+        await client.post(
+            "/api/auth/link-social",
+            json={"provider": "ctxp", "idToken": {"token": "tok", "accessToken": "forged"}},
+        )
+    account = await auth.adapter.find_one("account", [Where("providerId", "ctxp")])
+    assert account["accessToken"] is None
+
+
+def make_auth_with(provider):
+    from conftest import make_auth
+
+    return make_auth(social_providers={provider.provider_id: provider})
+
+
+# --- a refreshed ID token must describe the same account --------------------------------
+
+
+def _jwt(**claims):
+    import jwt
+
+    return jwt.encode(claims, "k" * 32, algorithm="HS256")
+
+
+async def test_a_refreshed_id_token_for_another_subject_is_refused():
+    stored = _jwt(sub="4242", iss="https://idp")
+    for path, code in (
+        ("/api/auth/refresh-token", "FAILED_TO_REFRESH_ACCESS_TOKEN"),
+        ("/api/auth/get-access-token", "FAILED_TO_GET_ACCESS_TOKEN"),
+    ):
+        auth = gh_auth(
+            VERIFIED,
+            refresh_response={
+                "access_token": "fresh",
+                "id_token": _jwt(sub="9", iss="https://idp"),
+            },
+        )
+        async with make_client(auth) as client:
+            signup = await sign_up(client)
+            await _make_account(auth, signup["user"]["id"], idToken=stored)
+            r = await client.post(path, json={"accountId": "acc1"})
+        assert r.status_code == 400 and r.json()["code"] == code, r.text
+        account = await auth.adapter.find_one("account", [Where("id", "acc1")])
+        assert account["idToken"] == stored and account["accessToken"] == "old_access"
+
+
+async def test_a_refreshed_id_token_for_the_same_subject_is_kept():
+    fresh = _jwt(sub="4242", iss="https://idp", n=2)
+    auth = gh_auth(VERIFIED, refresh_response={"access_token": "fresh", "id_token": fresh})
+    async with make_client(auth) as client:
+        signup = await sign_up(client)
+        await _make_account(auth, signup["user"]["id"], idToken=_jwt(sub="4242", iss="https://idp"))
+        r = await client.post("/api/auth/refresh-token", json={"accountId": "acc1"})
+    assert r.status_code == 200, r.text
+    account = await auth.adapter.find_one("account", [Where("id", "acc1")])
+    assert account["idToken"] == fresh

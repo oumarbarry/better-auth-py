@@ -19,6 +19,7 @@ from typing import Any
 from urllib.parse import quote, urlencode
 
 import httpx
+import jwt
 
 from ..adapters.base import Where
 from ..crypto import (
@@ -397,6 +398,26 @@ async def _id_token_user_info(
         raise APIError(401, "FAILED_TO_GET_USER_INFO", "Failed to get user info") from None
 
 
+def _client_tokens(provider: ProviderConfig, id_token: dict[str, Any]) -> OAuthTokens:
+    """The tokens worth storing from a client-submitted ``idToken`` body (TS de8576b2e,
+    sign-in.ts and account.ts): only the verified ID token proves who the account is. A
+    refresh token sent beside it is never stored, and neither is the access token when
+    the profile came from the ID token alone (``id_token_user_info``, TS
+    ``getUserInfoFromIdToken``)."""
+    if id_token.get("refreshToken"):
+        logger.warning(
+            "Ignoring client-submitted refreshToken during ID-token sign-in or linking "
+            "because its subject cannot be verified; use the OAuth redirect flow to store "
+            "refresh tokens. provider=%s",
+            provider.provider_id,
+        )
+    proven = not hasattr(provider, "id_token_user_info")
+    return OAuthTokens(
+        access_token=id_token.get("accessToken") if proven else None,
+        id_token=id_token.get("token") or "",
+    )
+
+
 def _oauth_source(provider: ProviderConfig, info: OAuthUserInfo) -> dict[str, Any]:
     """The provisioning source handed to ``validateUserInfo`` (callback.ts:301-304)."""
     return {"method": "oauth", "oauth": {"providerId": provider.provider_id, "profile": info.raw}}
@@ -428,7 +449,7 @@ async def _id_token_sign_in(
 
     # TS v1.7.6 sign-in.ts:336-340: the account data is the key, accessToken and idToken
     # (no scope, no refreshToken).
-    tokens = OAuthTokens(access_token=id_token.get("accessToken"), id_token=token)
+    tokens = _client_tokens(provider, id_token)
     disable_sign_up = (
         provider.disable_implicit_sign_up and not body.get("requestSignUp")
     ) or provider.disable_sign_up
@@ -1273,11 +1294,7 @@ async def _link_social_id_token(
     _require_account_subject(info)
 
     now = utcnow()
-    tokens = OAuthTokens(
-        access_token=id_token.get("accessToken"),
-        refresh_token=id_token.get("refreshToken"),
-        id_token=token,
-    )
+    tokens = _client_tokens(provider, id_token)
     # TS v1.7.6 api/routes/account.ts:327-364: the key lookup is global. Relinking your
     # own account refreshes its tokens (never ``scope``); someone else's is a conflict.
     existing = await ctx.internal.find_account_by_key(provider.provider_id, info.id)
@@ -1392,7 +1409,7 @@ async def refresh_token(ctx: Ctx) -> AuthResponse:
         raise APIError(400, "REFRESH_TOKEN_NOT_FOUND", "Refresh token not found")
 
     try:
-        tokens = await call_refresh(provider, ctx.auth.http, _decrypt(ctx, refresh) or "", ctx)
+        tokens = await _refresh(ctx, provider, account)
     except OAuthFetchError:
         raise APIError(
             400, "FAILED_TO_REFRESH_ACCESS_TOKEN", "Failed to refresh access token"
@@ -1434,6 +1451,68 @@ async def refresh_token(ctx: Ctx) -> AuthResponse:
     )
 
 
+def _unverified_claims(token: str) -> dict[str, Any] | None:
+    try:
+        return jwt.decode(token, options={"verify_signature": False})
+    except jwt.PyJWTError:
+        return None  # an opaque token
+
+
+def _same_identity(stored: str | None, refreshed: str | None) -> bool:
+    """TS id-token-subject.ts ``hasMismatchedRefreshedIdTokenSubject`` (de8576b2e),
+    negated: a refreshed ID token keeps the stored one's ``sub`` and ``iss`` (OIDC Core
+    12.2) and Entra's ``oid``/``tid``. Nothing to compare when either is missing or the
+    stored one is opaque; an opaque refreshed one after a JWT is a mismatch."""
+    if not stored or not refreshed:
+        return True
+    before = _unverified_claims(stored)
+    if before is None:
+        return True
+    after = _unverified_claims(refreshed)
+    if after is None:
+        return False
+
+    def subject(value: Any) -> str | None:
+        if isinstance(value, str):
+            return value if value.strip() else None
+        # a JSON number that is an integer; TS also caps it at Number.MAX_SAFE_INTEGER
+        if isinstance(value, int) and not isinstance(value, bool) and abs(value) < 2**53:
+            return str(value)
+        return None
+
+    if before.get("sub") is not None:
+        sub = subject(before["sub"])
+        if sub is None or subject(after.get("sub")) != sub:
+            return False
+    if before.get("iss") is not None:
+        iss = before["iss"]
+        if not isinstance(iss, str) or not iss.strip() or after.get("iss") != iss:
+            return False
+    for claim in ("oid", "tid"):
+        old, new = before.get(claim), after.get(claim)
+        if isinstance(old, str) and isinstance(new, str) and old != new:
+            return False
+    return True
+
+
+async def _refresh(ctx: Ctx, provider: ProviderConfig, account: dict[str, Any]) -> OAuthTokens:
+    """Both refresh paths (``/refresh-token`` and ``/get-access-token``) go through here.
+    A refreshed ID token for another identity raises ``OAuthFetchError``, so nothing is
+    stored and each route answers its usual refresh failure (TS account.ts
+    ``assertRefreshedIdTokenSubject``)."""
+    refresh = _decrypt(ctx, account.get("refreshToken")) or ""
+    tokens = await call_refresh(provider, ctx.auth.http, refresh, ctx)
+    if not _same_identity(_decrypt(ctx, account.get("idToken")), tokens.id_token):
+        logger.error(
+            "Refusing refreshed OAuth tokens because the returned ID token identity claims "
+            "(sub, iss, oid, tid) do not match the stored ID token. provider=%s account=%s",
+            account.get("providerId"),
+            account.get("id"),
+        )
+        raise OAuthFetchError("Refreshed ID token identity mismatch")
+    return tokens
+
+
 async def _valid_access_token(ctx: Ctx, account: dict[str, Any], provider: ProviderConfig):
     """Return a live access token, refreshing first if it's within 5s of expiry
     (``getValidAccessToken``). Persists refreshed tokens back to the account row."""
@@ -1441,9 +1520,7 @@ async def _valid_access_token(ctx: Ctx, account: dict[str, Any], provider: Provi
     expires_at = account.get("accessTokenExpiresAt")
     expired = expires_at is not None and (expires_at - utcnow()).total_seconds() < 5
     if account.get("refreshToken") and expired and provider.supports_refresh:
-        new_tokens = await call_refresh(
-            provider, ctx.auth.http, _decrypt(ctx, account["refreshToken"]) or "", ctx
-        )
+        new_tokens = await _refresh(ctx, provider, account)
         await ctx.internal.update(
             "account",
             [Where("id", account["id"])],
