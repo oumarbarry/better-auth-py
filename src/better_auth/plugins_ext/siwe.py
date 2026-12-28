@@ -474,7 +474,7 @@ class SiwePlugin(Plugin):
             )
 
             async def create(user_email: str) -> dict[str, Any]:
-                return await ctx.internal.create_user(
+                created = await ctx.internal.create_user(
                     {
                         "name": ens.get("name") or wallet_address,
                         "email": user_email,
@@ -483,10 +483,15 @@ class SiwePlugin(Plugin):
                     source={"method": "siwe"},  # siwe/index.ts:338-346
                     ctx=ctx,
                 )
+                if created is None:  # TS 956eb2f14: a vetoed user is a 400, not a crash
+                    raise APIError(400, "FAILED_TO_CREATE_USER", "Failed to create user")
+                return created
 
             try:
                 try:
                     user = await create(user_email)
+                except APIError:
+                    raise
                 except Exception:
                     if not email or user_email != email:
                         raise
@@ -497,18 +502,29 @@ class SiwePlugin(Plugin):
                 if claim_identifier:
                     with contextlib.suppress(Exception):
                         await ctx.internal.consume_verification_value(claim_identifier)
-            await self._add_wallet(ctx, user["id"], wallet_address, chain_id, is_primary=True)
-        elif not existing_wallet:
+            if not await self._add_wallet(
+                ctx, user["id"], wallet_address, chain_id, is_primary=True
+            ):
+                await ctx.adapter.delete("user", [Where("id", user["id"])])
+                raise APIError(400, "FAILED_TO_CREATE_USER", "Failed to create user")
+        elif not existing_wallet and not await self._add_wallet(
             # Existing user, new chain for this address: additional addresses are not
             # primary by default.
-            await self._add_wallet(ctx, user["id"], wallet_address, chain_id, is_primary=False)
+            ctx,
+            user["id"],
+            wallet_address,
+            chain_id,
+            is_primary=False,
+        ):
+            raise APIError(400, "FAILED_TO_UPDATE_USER", "Failed to update user")
 
         return user
 
     async def _add_wallet(
         self, ctx: Ctx, user_id: str, wallet_address: str, chain_id: int, *, is_primary: bool
-    ) -> None:
-        await ctx.adapter.create(
+    ) -> bool:
+        """False when a hook vetoed the account; the wallet row goes too (TS 956eb2f14)."""
+        wallet = await ctx.adapter.create(
             "walletAddress",
             {
                 "userId": user_id,
@@ -518,10 +534,13 @@ class SiwePlugin(Plugin):
                 "createdAt": utcnow(),
             },
         )
-        await ctx.internal.create_account(
+        account = await ctx.internal.create_account(
             {
                 "userId": user_id,
                 "providerId": "siwe",
                 "accountId": f"{wallet_address}:{chain_id}",
             }
         )
+        if account is None:
+            await ctx.adapter.delete("walletAddress", [Where("id", wallet["id"])])
+        return account is not None

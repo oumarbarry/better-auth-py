@@ -657,6 +657,8 @@ async def handle_oauth_user_info(
             created_account = await _create_account(
                 ctx, provider, info, token_fields, created["id"], now, internal=tx
             )
+            if created_account is None:  # TS 956eb2f14: no user without its account
+                raise RuntimeError("account creation was aborted")
             return created, created_account
 
         # TS v1.7.6 link-account.ts:542-588 (a83152e2e): user + first account commit
@@ -1330,7 +1332,11 @@ async def _link_social_id_token(
         )
 
     # TS v1.7.6 account.ts:390-408 creates the linked account without ``scope``.
-    await _create_account(ctx, provider, info, _token_fields(ctx, tokens), session_user["id"], now)
+    created = await _create_account(
+        ctx, provider, info, _token_fields(ctx, tokens), session_user["id"], now
+    )
+    if created is None:  # TS 956eb2f14 account.ts:444
+        raise APIError(417, "LINKING_FAILED", "Account not linked - unable to create account")
     if linking.update_user_info_on_link:
         await _apply_update_user_info_on_link(ctx, session_user, info, now)
     return AuthResponse(body={"url": "", "status": True, "redirect": False})

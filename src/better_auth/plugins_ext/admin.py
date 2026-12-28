@@ -358,6 +358,12 @@ class AdminPlugin(Plugin):
             assert_password_not_too_long(ctx.auth, body["password"])  # admin/routes.ts:434
         if await ctx.internal.find_user_by_email(email) is not None:
             raise _err(400, "USER_ALREADY_EXISTS_USE_ANOTHER_EMAIL")
+        # hashed first, like TS: a refused password must not leave a user behind
+        hashed = (
+            await ctx.auth.hash_password_checked(body["password"], ctx.request.path)
+            if body.get("password")
+            else None
+        )
 
         user = await ctx.internal.create_user(
             {
@@ -375,10 +381,9 @@ class AdminPlugin(Plugin):
         )
         if user is None:
             raise _err(500, "FAILED_TO_CREATE_USER")
-        if body.get("password"):
-            hashed = await ctx.auth.hash_password_checked(body["password"], ctx.request.path)
+        if hashed is not None:
             # TS linkAccount == createAccount (byte-identical); create_account covers it.
-            await ctx.internal.create_account(
+            account = await ctx.internal.create_account(
                 {
                     "accountId": user["id"],
                     "providerId": "credential",
@@ -386,6 +391,9 @@ class AdminPlugin(Plugin):
                     "userId": user["id"],
                 }
             )
+            if account is None:  # TS 956eb2f14: a vetoed account takes its user with it
+                await ctx.adapter.delete("user", [Where("id", user["id"])])
+                raise _err(500, "FAILED_TO_CREATE_USER")
         return AuthResponse(body={"user": ctx.auth.parse_user_output(user)})
 
     async def _update_user(self, ctx: Ctx) -> AuthResponse:
@@ -688,15 +696,15 @@ class AdminPlugin(Plugin):
         has_credential = any(a.get("providerId") == "credential" for a in accounts)
         if has_credential:
             await ctx.internal.update_password(user_id, hashed)
-        else:
-            await ctx.internal.create_account(
-                {
-                    "userId": user_id,
-                    "providerId": "credential",
-                    "accountId": user_id,
-                    "password": hashed,
-                }
-            )
+        elif not await ctx.internal.create_account(
+            {
+                "userId": user_id,
+                "providerId": "credential",
+                "accountId": user_id,
+                "password": hashed,
+            }
+        ):  # TS 956eb2f14: a vetoed account is not a password set
+            raise APIError(400, "FAILED_TO_UPDATE_USER", "Failed to update user")
         return AuthResponse(body={"status": True})
 
     async def _has_permission_endpoint(self, ctx: Ctx) -> AuthResponse:

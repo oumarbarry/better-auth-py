@@ -348,9 +348,12 @@ class InternalAdapter:
         *,
         custom_fn: CustomFn | None,
         ctx: Any = None,
+        on_write: Callable[[dict[str, Any]], bool] | None = None,
     ) -> dict[str, Any] | None:
         data, aborted = await self._run_before(model, "update", data, ctx)
-        if aborted:
+        # ``on_write`` sees the payload once every before-hook passed (TS ``validateWrite``)
+        # and can still call the write off by returning False
+        if aborted or (on_write is not None and not on_write(data)):
             return None
         custom_result = None
         if custom_fn and custom_fn.get("fn"):
@@ -409,9 +412,15 @@ class InternalAdapter:
         )
 
     async def update(
-        self, model: str, where: list[Where], data: dict[str, Any], *, ctx: Any = None
+        self,
+        model: str,
+        where: list[Where],
+        data: dict[str, Any],
+        *,
+        ctx: Any = None,
+        on_write: Callable[[dict[str, Any]], bool] | None = None,
     ) -> dict[str, Any] | None:
-        return await self._update(model, where, data, custom_fn=None, ctx=ctx)
+        return await self._update(model, where, data, custom_fn=None, ctx=ctx, on_write=on_write)
 
     async def delete_one(self, model: str, where: list[Where], *, ctx: Any = None) -> None:
         await self._delete(model, where, ctx)
@@ -512,7 +521,7 @@ class InternalAdapter:
                 ],
             )
             if account is None:
-                await tx.create_account(
+                created = await tx.create_account(
                     {
                         "userId": user_id,
                         "providerId": "credential",
@@ -520,6 +529,8 @@ class InternalAdapter:
                         "password": password_hash,
                     }
                 )
+                if created is None:  # a vetoed account rolls the reset back (TS 956eb2f14)
+                    raise APIError(400, "FAILED_TO_UPDATE_USER", "Failed to update user")
             else:
                 await tx.update_account(
                     account["id"], {"password": password_hash, "updatedAt": _now()}

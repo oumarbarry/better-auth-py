@@ -6,6 +6,7 @@ import asyncio
 import inspect
 import logging
 import re
+from collections.abc import Callable
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
@@ -140,6 +141,49 @@ def _verify_email_url(ctx: Ctx, token: str, callback_url: str) -> str:
     )
 
 
+def _failed_to_update_user() -> APIError:
+    return APIError(400, "FAILED_TO_UPDATE_USER", "Failed to update user")
+
+
+async def _try_update_user(
+    ctx: Ctx,
+    user: dict[str, Any],
+    changes: dict[str, Any],
+    suppress: Callable[[dict[str, Any]], bool] | None = None,
+) -> dict[str, Any] | None:
+    """The stored row after the update, or None when a before-hook vetoed it, or left a
+    payload ``suppress`` refuses (TS d5895a573 ``tryUpdatePersistedUser``). What goes into
+    a session cookie comes from here, never from the request."""
+    passed = False
+
+    def on_write(data: dict[str, Any]) -> bool:
+        nonlocal passed
+        passed = not (suppress is not None and suppress(data))
+        return passed
+
+    updated = await ctx.internal.update(
+        "user", [Where("id", user["id"])], changes, ctx=ctx, on_write=on_write
+    )
+    if not passed:
+        return None
+    if updated is not None:
+        return updated
+    stored = await ctx.adapter.find_one("user", [Where("id", user["id"])])
+    if stored is None:
+        raise _failed_to_update_user()
+    return stored
+
+
+async def _update_user_or_fail(
+    ctx: Ctx, user: dict[str, Any], changes: dict[str, Any]
+) -> dict[str, Any]:
+    """TS 956eb2f14 ``updatePersistedUser``: a vetoed update is a 400."""
+    updated = await _try_update_user(ctx, user, changes)
+    if updated is None:
+        raise _failed_to_update_user()
+    return updated
+
+
 # --- email & password -----------------------------------------------------------------
 
 
@@ -196,26 +240,32 @@ async def sign_up_email(ctx: Ctx) -> AuthResponse:
         "createdAt": now,
         "updatedAt": now,
     }
-    try:
-        # sign-up.ts:333-343: createUser with the email-password provisioning source
-        created = await ctx.internal.create_user(
-            user, source={"method": "email-password"}, ctx=ctx, force_allow_id=True
-        )
-    except APIError as error:
-        # sign-up.ts:350-357: a gate rejection (403) under generic-duplicate mode gets
-        # the same opaque success as an existing email, closing an enumeration channel
-        if error.status == 403 and should_return_generic_duplicate:
+
+    def opaque_or_fail() -> AuthResponse:
+        # sign-up.ts (d5895a573): under generic-duplicate mode a gate rejection (403) or a
+        # vetoed user or account gets the same opaque success as an existing email
+        if should_return_generic_duplicate:
             return AuthResponse(
                 body={
                     "token": None,
                     "user": ctx.auth.parse_user_output({**user, "id": generate_id()}),
                 }
             )
-        raise
-    if created is None:  # sign-up.ts:343-348
         raise APIError(400, "FAILED_TO_CREATE_USER", "Failed to create user")
+
+    try:
+        # sign-up.ts:333-343: createUser with the email-password provisioning source
+        created = await ctx.internal.create_user(
+            user, source={"method": "email-password"}, ctx=ctx, force_allow_id=True
+        )
+    except APIError as error:
+        if error.status == 403 and should_return_generic_duplicate:
+            return opaque_or_fail()
+        raise
+    if created is None:  # a vetoed user: the adapter itself returns the row or raises
+        return opaque_or_fail()
     user = created  # sign-up.ts:366-420: the rest of the flow uses the stored row
-    await ctx.internal.create(
+    account = await ctx.internal.create(
         "account",
         {
             "id": generate_id(),
@@ -228,6 +278,12 @@ async def sign_up_email(ctx: Ctx) -> AuthResponse:
         },
         ctx=ctx,
     )
+    if account is None:
+        # TS 956eb2f14: a vetoed credential account takes its user with it, no session.
+        # ponytail: the user's after-create hook has already run; a transaction around both
+        # writes would hold it back (TS d5895a573 does), at the cost of the email send inside.
+        await ctx.adapter.delete("user", [Where("id", user["id"])])
+        return opaque_or_fail()
 
     if cfg.require_email_verification or ctx.auth.email_verification.send_on_sign_up:
         await _send_verification_email(ctx, user, body.get("callbackURL") or "/")
@@ -501,11 +557,8 @@ async def update_user(ctx: Ctx) -> AuthResponse:
     if not updates:
         raise APIError(400, "BAD_REQUEST", "No fields to update")
     updates["updatedAt"] = utcnow()
-    updated = await ctx.internal.update(
-        "user", [Where("id", result["user"]["id"])], updates, ctx=ctx
-    )
+    user = await _update_user_or_fail(ctx, result["user"], updates)
     response = AuthResponse(body={"status": True})
-    user = updated or {**result["user"], **updates}
     for cookie in await set_session_cookies(ctx.auth, ctx.request, result["session"], user):
         response.set_cookie(cookie)
     return response
@@ -571,7 +624,7 @@ async def set_password(ctx: Ctx) -> AuthResponse:
             ctx=ctx,
         )
         return AuthResponse(body={"status": True})
-    await ctx.internal.create(
+    created = await ctx.internal.create(
         "account",
         {
             "id": generate_id(),
@@ -584,6 +637,8 @@ async def set_password(ctx: Ctx) -> AuthResponse:
         },
         ctx=ctx,
     )
+    if created is None:  # TS 956eb2f14
+        raise _failed_to_update_user()
     return AuthResponse(body={"status": True})
 
 
@@ -808,16 +863,11 @@ async def verify_email(ctx: Ctx) -> AuthResponse:
     if user["emailVerified"]:
         return succeed(None, [])
 
-    updated = await ctx.internal.update(
-        "user",
-        [Where("id", user["id"])],
-        {"emailVerified": True, "updatedAt": utcnow()},
-        ctx=ctx,
-    )
+    # ours, TS still reports success: a vetoed verification is not one, and signs nobody in
+    verified = await _update_user_or_fail(ctx, user, {"emailVerified": True, "updatedAt": utcnow()})
 
     cookies: list[str] = []
     if ctx.auth.email_verification.auto_sign_in_after_verification:
-        verified = updated or {**user, "emailVerified": True}
         current = await ctx.get_session()
         if current is not None and current["user"]["id"] == user["id"]:
             cookies = await set_session_cookies(ctx.auth, ctx.request, current["session"], verified)
@@ -877,14 +927,13 @@ async def _verify_change_email(
         # step 2: apply the change. ``emailVerified`` stays as it was: whoever never proved
         # the current address does not get a verified one from the change.
         changes = {"email": update_to, "updatedAt": utcnow()}
-        updated = await ctx.internal.update("user", [Where("id", user["id"])], changes, ctx=ctx)
-        updated_user = updated or {**user, **changes}
+        # ours, TS still signs the requested email: a vetoed change is a 400
+        updated_user = await _update_user_or_fail(ctx, user, changes)
         return succeed(updated_user, await session_cookies(updated_user))
 
     # legacy single-step flow: update immediately (unverified) then re-verify the new address
     changes = {"email": update_to, "emailVerified": False, "updatedAt": utcnow()}
-    updated = await ctx.internal.update("user", [Where("id", user["id"])], changes, ctx=ctx)
-    updated_user = updated or {**user, **changes}
+    updated_user = await _update_user_or_fail(ctx, user, changes)
     if cfg.send_verification_email is not None:
         new_token = sign_email_verification_token(
             ctx.auth.secret,
@@ -951,24 +1000,41 @@ async def change_email(ctx: Ctx) -> AuthResponse:
         return AuthResponse(body={"status": True})
 
     if can_update_without_verification:
-        updated = await ctx.internal.update(
-            "user", [Where("id", user["id"])], {"email": new_email, "updatedAt": utcnow()}, ctx=ctx
+        current = user["email"].lower()
+        updated = await _try_update_user(
+            ctx,
+            user,
+            {"email": new_email, "updatedAt": utcnow()},
+            # a hook that strips or resets the email made the change a no-op
+            suppress=lambda data: (
+                not isinstance(data.get("email"), str) or data["email"].lower() == current
+            ),
         )
+        if updated is None:
+            # TS d5895a573: the same answer as a taken address, nothing signed or sent
+            sign_email_verification_token(
+                ctx.auth.secret,
+                user["email"],
+                update_to=new_email,
+                expires_in=cfg.expires_in,
+                extra_payload={"userId": user["id"]},
+            )
+            return AuthResponse(body={"status": True})
+        if updated["email"].lower() == current:
+            raise _failed_to_update_user()
         response = AuthResponse(body={"status": True})
-        cookies = await set_session_cookies(
-            ctx.auth, ctx.request, result["session"], updated or {**user, "email": new_email}
-        )
+        cookies = await set_session_cookies(ctx.auth, ctx.request, result["session"], updated)
         for cookie in cookies:
             response.set_cookie(cookie)
         if can_send_verification:
             token = sign_email_verification_token(
                 ctx.auth.secret,
-                new_email,
+                updated["email"],
                 expires_in=cfg.expires_in,
                 extra_payload={"userId": user["id"]},
             )
             url = _verify_email_url(ctx, token, callback_url)
-            await cfg.send_verification_email({**user, "email": new_email}, url, token)
+            await cfg.send_verification_email(updated, url, token)
         return response
 
     if can_send_confirmation:

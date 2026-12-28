@@ -746,3 +746,212 @@ async def test_backup_code_with_disable_session_consumes_the_challenge():
         client.cookies.set("better-auth.two_factor", challenge)
         sent = await client.post("/api/auth/two-factor/send-otp", json={})
         assert sent.status_code == 401, sent.text
+
+
+# --- a database hook veto is honoured, never reported as a success ----------------------
+
+NO_ACCOUNT = {"account": {"create": {"before": lambda data, ctx=None: False}}}
+
+
+def _no_name_updates(data, ctx=None):
+    return False if "name" in data or "email" in data or "emailVerified" in data else None
+
+
+NO_USER_UPDATE = {"user": {"update": {"before": _no_name_updates}}}
+
+
+async def test_sign_up_with_a_vetoed_account_leaves_no_user_and_no_session():
+    from conftest import make_auth
+
+    auth = make_auth(database_hooks=NO_ACCOUNT)
+    async with make_client(auth) as client:
+        r = await client.post("/api/auth/sign-up/email", json=SIGNUP)
+        assert r.status_code == 400 and r.json()["code"] == "FAILED_TO_CREATE_USER", r.text
+        assert "better-auth.session_token" not in client.cookies
+    assert await auth.adapter.find_many("user") == []
+
+
+async def test_opaque_sign_up_answers_as_usual_when_a_hook_vetoes():
+    from better_auth import EmailAndPassword
+    from conftest import make_auth
+
+    opaque = EmailAndPassword(enabled=True, auto_sign_in=False)
+    vetoes = (NO_ACCOUNT, {"user": {"create": {"before": lambda data, ctx=None: False}}})
+    for hooks in vetoes:
+        auth = make_auth(email_and_password=opaque, database_hooks=hooks)
+        async with make_client(auth) as client:
+            r = await client.post("/api/auth/sign-up/email", json=SIGNUP)
+        assert r.status_code == 200 and r.json()["token"] is None, r.text
+        assert await auth.adapter.find_many("user") == []
+
+
+async def test_a_vetoed_update_user_signs_nothing_into_the_cookie_cache():
+    from better_auth.config import CookieCache, SessionOptions
+    from conftest import make_auth
+
+    session = SessionOptions(cookie_cache=CookieCache(enabled=True))
+    auth = make_auth(session=session, database_hooks=NO_USER_UPDATE)
+    async with make_client(auth) as client:
+        await sign_up(client)
+        r = await client.post("/api/auth/update-user", json={"name": "Mallory"})
+        assert r.status_code == 400 and r.json()["code"] == "FAILED_TO_UPDATE_USER", r.text
+        got = (await client.get("/api/auth/get-session")).json()
+    assert got["user"]["name"] == SIGNUP["name"]
+
+
+async def test_a_vetoed_immediate_change_email_changes_nothing():
+    from better_auth import EmailVerification
+    from better_auth.config import ChangeEmailOptions, CookieCache, SessionOptions, UserOptions
+    from conftest import make_auth
+
+    sent = []
+
+    async def send(user, url, token):
+        sent.append(user)
+
+    auth = make_auth(
+        session=SessionOptions(cookie_cache=CookieCache(enabled=True)),
+        user=UserOptions(
+            change_email=ChangeEmailOptions(enabled=True, update_email_without_verification=True)
+        ),
+        email_verification=EmailVerification(send_verification_email=send),
+        database_hooks=NO_USER_UPDATE,
+    )
+    async with make_client(auth) as client:
+        await sign_up(client)
+        sent.clear()
+        r = await client.post("/api/auth/change-email", json={"newEmail": "eve@example.com"})
+        assert r.status_code == 200 and r.json() == {"status": True}, r.text
+        got = (await client.get("/api/auth/get-session")).json()
+    assert got["user"]["email"] == SIGNUP["email"]
+    assert sent == []
+
+
+async def test_a_vetoed_email_change_link_is_refused():
+    from better_auth import EmailVerification
+    from better_auth.crypto import sign_email_verification_token
+    from conftest import make_auth
+
+    async def send(user, url, token):
+        return None
+
+    auth = make_auth(
+        email_verification=EmailVerification(send_verification_email=send),
+        database_hooks=NO_USER_UPDATE,
+    )
+    async with make_client(auth) as client:
+        uid = (await sign_up(client))["user"]["id"]
+        for request_type in ("change-email-verification", None, "plain"):
+            extra = {"userId": uid}
+            if request_type and request_type != "plain":
+                extra["requestType"] = request_type
+            token = sign_email_verification_token(
+                SECRET,
+                SIGNUP["email"],
+                update_to=None if request_type == "plain" else "eve@example.com",
+                extra_payload=extra,
+            )
+            r = await client.get(f"/api/auth/verify-email?token={token}")
+            assert r.status_code == 400, (request_type, r.text)
+    user = await auth.adapter.find_one("user", [Where("id", uid)])
+    assert user is not None
+    assert user["email"] == SIGNUP["email"] and user["emailVerified"] is False
+
+
+async def test_vetoed_credential_accounts_are_not_reported_as_passwords_set():
+    import pytest
+
+    from better_auth.plugins_ext.admin import AdminPlugin
+    from better_auth.types import APIError
+    from conftest import make_auth
+
+    blocked = {"on": False}
+    hooks = {"account": {"create": {"before": lambda d, c=None: False if blocked["on"] else None}}}
+    auth = make_auth(plugins=[AdminPlugin()], database_hooks=hooks)
+    async with make_client(auth) as client:
+        uid = (await sign_up(client))["user"]["id"]
+        await auth.adapter.update("user", [Where("id", uid)], {"role": "admin"})
+        await auth.adapter.delete_many("account", [Where("userId", uid)])
+        blocked["on"] = True
+        r = await client.post("/api/auth/set-password", json={"newPassword": "another-password"})
+        assert r.status_code == 400 and r.json()["code"] == "FAILED_TO_UPDATE_USER", r.text
+        r = await client.post(
+            "/api/auth/admin/set-user-password",
+            json={"userId": uid, "newPassword": "another-password"},
+        )
+        assert r.status_code == 400 and r.json()["code"] == "FAILED_TO_UPDATE_USER", r.text
+        r = await client.post(
+            "/api/auth/admin/create-user",
+            json={"email": "bob@example.com", "name": "Bob", "password": "bob-password-1"},
+        )
+        assert r.status_code == 500 and r.json()["code"] == "FAILED_TO_CREATE_USER", r.text
+        assert await auth.internal.find_user_by_email("bob@example.com") is None
+        with pytest.raises(APIError) as caught:
+            await auth.internal.reset_credential_password(uid, "hash", True)
+        assert caught.value.code == "FAILED_TO_UPDATE_USER"
+        # the reset rolled back: the session it would have revoked still works
+        assert (await client.get("/api/auth/get-session")).json() is not None
+    assert await auth.adapter.find_many("account", [Where("userId", uid)]) == []
+
+
+async def test_a_vetoed_social_link_is_refused():
+    from conftest import make_auth
+
+    blocked = {"on": False}
+    hooks = {"account": {"create": {"before": lambda d, c=None: False if blocked["on"] else None}}}
+    provider = _CtxProvider(client_id="cid", client_secret="s")
+    auth = make_auth(social_providers={"ctxp": provider}, database_hooks=hooks)
+    async with make_client(auth) as client:
+        await sign_up(client)
+        blocked["on"] = True
+        r = await client.post(
+            "/api/auth/link-social", json={"provider": "ctxp", "idToken": {"token": "tok"}}
+        )
+        assert r.status_code == 417 and r.json()["code"] == "LINKING_FAILED", r.text
+
+
+async def test_oauth_sign_up_with_a_vetoed_account_leaves_no_user():
+    hooks = {"account": {"create": {"before": lambda d, c=None: False}}}
+    auth = gh_auth(VERIFIED, database_hooks=hooks)
+    async with make_client(auth) as client:
+        start = await client.post("/api/auth/sign-in/social", json={"provider": "github"})
+        state = parse_qs(urlsplit(start.json()["url"]).query)["state"][0]
+        r = await client.get(f"/api/auth/callback/github?code=abc&state={state}")
+        assert "error=" in r.headers.get("location", ""), r.headers
+    assert await auth.adapter.find_many("user") == []
+
+
+async def test_siwe_reports_a_vetoed_user_or_account_as_a_400():
+    from better_auth.plugins_ext.siwe import SiwePlugin
+    from conftest import make_auth
+
+    nonce = "A1b2C3d4E5f6G7h8J"
+    message = (
+        "example.com wants you to sign in with your Ethereum account:\n"
+        "0x000000000000000000000000000000000000dEaD\n\nSign in.\n\n"
+        "URI: https://example.com\nVersion: 1\nChain ID: 1\n"
+        f"Nonce: {nonce}\nIssued At: 2024-01-01T00:00:00.000Z"
+    )
+
+    async def get_nonce():
+        return nonce
+
+    async def verify_message(args):
+        return True
+
+    for hooks in (
+        {"user": {"create": {"before": lambda d, c=None: False}}},
+        {"account": {"create": {"before": lambda d, c=None: False}}},
+    ):
+        plugin = SiwePlugin(
+            domain="example.com", get_nonce=get_nonce, verify_message=verify_message
+        )
+        auth = make_auth(plugins=[plugin], database_hooks=hooks)
+        async with make_client(auth) as client:
+            await client.post("/api/auth/siwe/nonce", json={})
+            r = await client.post(
+                "/api/auth/siwe/verify", json={"message": message, "signature": "sig"}
+            )
+            assert r.status_code == 400 and r.json()["code"] == "FAILED_TO_CREATE_USER", r.text
+        assert await auth.adapter.find_many("user") == []
+        assert await auth.adapter.find_many("walletAddress") == []
