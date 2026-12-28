@@ -250,7 +250,7 @@ async def register(plugin: SSOPlugin, ctx: Ctx) -> AuthResponse:
     oidc = body.get("oidcConfig")
     if oidc:
         try:
-            validate_oidc_endpoint_urls(oidc, ctx.auth.is_trusted_url)
+            validate_oidc_endpoint_urls(oidc, ctx.auth.is_configured_origin)
         except DiscoveryError as error:
             raise map_discovery_error_to_api_error(error) from error
 
@@ -268,6 +268,7 @@ async def register(plugin: SSOPlugin, ctx: Ctx) -> AuthResponse:
                     "tokenEndpointAuthentication": oidc.get("tokenEndpointAuthentication"),
                 },
                 is_trusted_origin=ctx.auth.is_trusted_url,
+                is_configured_origin=ctx.auth.is_configured_origin,
                 http=ctx.auth.http,
             )
         except DiscoveryError as error:
@@ -422,7 +423,12 @@ async def sign_in_sso(plugin: SSOPlugin, ctx: Ctx) -> AuthResponse:
 
     try:
         config = await ensure_runtime_discovery(
-            config, provider["issuer"], ctx.auth.is_trusted_url, ctx.auth.http, plugin.resolve_host
+            config,
+            provider["issuer"],
+            ctx.auth.is_trusted_url,
+            ctx.auth.http,
+            plugin.resolve_host,
+            is_configured_origin=ctx.auth.is_configured_origin,
         )
     except DiscoveryError as error:
         raise map_discovery_error_to_api_error(error) from error
@@ -649,7 +655,7 @@ async def _exchange_code(
             ctx.auth.http,
             "tokenEndpoint",
             token_endpoint,
-            ctx.auth.is_trusted_url,
+            ctx.auth.is_configured_origin,
             method="POST",
             resolve_host=plugin.resolve_host,
             data=body,
@@ -692,7 +698,7 @@ async def _verify_oidc_id_token(
 
     try:
         await assert_oidc_endpoint_allowed(
-            "jwksEndpoint", jwks_endpoint, ctx.auth.is_trusted_url, plugin.resolve_host
+            "jwksEndpoint", jwks_endpoint, ctx.auth.is_configured_origin, plugin.resolve_host
         )
         claims = await verify_id_token(
             ctx.auth.http,
@@ -725,7 +731,7 @@ async def _fetch_user_info(
             ctx.auth.http,
             "userInfoEndpoint",
             config["userInfoEndpoint"],
-            ctx.auth.is_trusted_url,
+            ctx.auth.is_configured_origin,
             resolve_host=plugin.resolve_host,
             headers={"authorization": f"Bearer {access_token}"},
         )
@@ -867,7 +873,12 @@ async def _complete_oidc_callback(
         raise _OIDCRedirect("invalid_provider", "provider not found")
     try:
         config = await ensure_runtime_discovery(
-            config, provider["issuer"], ctx.auth.is_trusted_url, ctx.auth.http, plugin.resolve_host
+            config,
+            provider["issuer"],
+            ctx.auth.is_trusted_url,
+            ctx.auth.http,
+            plugin.resolve_host,
+            is_configured_origin=ctx.auth.is_configured_origin,
         )
     except DiscoveryError as discovery_error:
         raise _OIDCRedirect("discovery_failed", discovery_error.message) from None
@@ -1078,7 +1089,12 @@ async def _bounce_if_idp_initiated(
         return None
     try:
         config = await ensure_runtime_discovery(
-            config, provider["issuer"], ctx.auth.is_trusted_url, ctx.auth.http, plugin.resolve_host
+            config,
+            provider["issuer"],
+            ctx.auth.is_trusted_url,
+            ctx.auth.http,
+            plugin.resolve_host,
+            is_configured_origin=ctx.auth.is_configured_origin,
         )
     except DiscoveryError:
         logger.error("IDP-initiated bounce skipped: OIDC discovery failed")

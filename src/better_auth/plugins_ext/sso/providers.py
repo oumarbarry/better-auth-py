@@ -412,7 +412,7 @@ async def update_provider(plugin: SSOPlugin, ctx: Ctx) -> AuthResponse:
 
         if oidc_config:
             try:
-                validate_oidc_endpoint_urls(oidc_config, ctx.auth.is_trusted_url)
+                validate_oidc_endpoint_urls(oidc_config, ctx.auth.is_configured_origin)
             except DiscoveryError as error:
                 raise map_discovery_error_to_api_error(error) from error
             current = parse_and_validate_config(existing.get("oidcConfig"), "OIDC")

@@ -34,6 +34,7 @@ from .internal_adapter import InternalAdapter, VerificationOptions
 from .oauth import PROVIDER_REGISTRY, OAuthProvider
 from .origin import (
     _REQUEST_ORIGINS,
+    _get_origin,
     check_origin,
     matches_origin_pattern,
     resolve_trusted_origins,
@@ -377,6 +378,26 @@ class BetterAuth:
         return any(
             matches_origin_pattern(url, o, allow_relative=True)
             for o in self._sync_trusted_origins()
+        )
+
+    def is_configured_origin(self, url: str) -> bool:
+        """Whether ``url``'s origin is written exactly in the configuration: the static
+        base URL, a dynamic base URL's allowed hosts, or a static ``trusted_origins``
+        entry. Wildcards and origins a callable resolves per request do not count. For
+        gates where trust unlocks more than a redirect, such as SSO fetches to private
+        hosts (TS 62671c175 ``isConfiguredTrustedOrigin``)."""
+        origin = _get_origin(url)
+        if origin is None:
+            return False
+        configured = list(self._dynamic_origins)
+        if self._base_url:
+            configured.append(self._base_url)
+        if not callable(self._trusted_origins):
+            configured.extend(self._trusted_origins)
+        return any(
+            (_get_origin(entry) or "").lower() == origin.lower()
+            for entry in configured
+            if "*" not in entry and "?" not in entry
         )
 
     def ensure_trusted_url(self, url: str) -> None:

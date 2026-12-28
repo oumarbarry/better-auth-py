@@ -562,3 +562,67 @@ async def test_a_link_revoked_mid_callback_writes_no_account():
         done = await client.get(f"/api/auth/callback/github?code=abc&state={state}")
     assert "error=unable_to_link_account" in done.headers["location"]
     assert await auth.adapter.find_many("account", [Where("providerId", "github")]) == []
+
+
+# --- only origins written in the configuration open SSO fetches to private hosts --------
+
+
+async def _register_private_token_endpoint(trusted_origins):
+    from better_auth.plugins_ext.sso import SSOPlugin
+    from conftest import make_auth
+
+    auth = make_auth(plugins=[SSOPlugin()], trusted_origins=trusted_origins)
+    async with make_client(auth) as client:
+        await sign_up(client)
+        return await client.post(
+            "/api/auth/sso/register",
+            json={
+                "providerId": "internal",
+                "issuer": "http://127.0.0.1",
+                "domain": "example.com",
+                "oidcConfig": {
+                    "clientId": "c",
+                    "clientSecret": "s",
+                    "tokenEndpoint": "http://127.0.0.1/token",
+                    "skipDiscovery": True,
+                },
+            },
+        )
+
+
+async def test_a_request_resolved_origin_does_not_open_a_private_host():
+    r = await _register_private_token_endpoint(lambda request: ["http://127.0.0.1"])
+    assert r.status_code == 400 and r.json()["code"] == "discovery_private_host", r.text
+
+
+async def test_a_wildcard_origin_does_not_open_a_private_host():
+    r = await _register_private_token_endpoint(["http://127.0.0.*"])
+    assert r.status_code == 400 and r.json()["code"] == "discovery_private_host", r.text
+
+
+async def test_an_exact_configured_origin_still_opens_a_private_host():
+    r = await _register_private_token_endpoint(["http://127.0.0.1"])
+    assert r.status_code == 200, r.text
+
+
+async def test_a_wildcard_origin_keeps_the_dns_check():
+    import pytest
+
+    from better_auth.plugins_ext.sso.discovery import DiscoveryError, assert_oidc_endpoint_allowed
+    from conftest import make_auth
+
+    auth = make_auth(trusted_origins=["https://*.corp.example"])
+    with pytest.raises(DiscoveryError):
+        await assert_oidc_endpoint_allowed(
+            "tokenEndpoint",
+            "https://idp.corp.example/token",
+            auth.is_configured_origin,
+            lambda _host: ["10.0.0.5"],
+        )
+    exact = make_auth(trusted_origins=["https://idp.corp.example"])
+    await assert_oidc_endpoint_allowed(
+        "tokenEndpoint",
+        "https://idp.corp.example/token",
+        exact.is_configured_origin,
+        lambda _host: ["10.0.0.5"],
+    )
