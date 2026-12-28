@@ -68,7 +68,7 @@ from ..access_control import (
     is_permission_map,
     is_permission_request,
 )
-from ..adapters.base import BaseAdapter, Where
+from ..adapters.base import NO_LIMIT, BaseAdapter, Where
 from ..cookie_cache import set_cookie_cache_async
 from ..crypto import b64url_encode_nopad
 from ..endpoints import validate_email
@@ -235,10 +235,6 @@ _BODY_TYPES: dict[str, Any] = {
     "permissions": dict,
 }
 
-#: for reads that decide something (a limit, the last owner): the adapter's default page of
-#: 100 rows would hide the rest. TS has the same cap there.
-_NO_LIMIT = 2**31 - 1
-
 
 def parse_role_list(roles: Any) -> list[str]:
     """TS v1.7.30 ``parseRoleList`` (organization/roles.ts): the trimmed, non-empty role
@@ -313,7 +309,7 @@ async def has_permission(
         # until after those checks, so re-reading the DB yields the identical role set. Add the
         # cache back if per-request DB round-trips ever matter.
         rows = await ctx.adapter.find_many(
-            "organizationRole", [Where("organizationId", organization_id)], limit=_NO_LIMIT
+            "organizationRole", [Where("organizationId", organization_id)], limit=NO_LIMIT
         )
         for row in rows:
             role_name = row["role"]
@@ -674,13 +670,7 @@ class OrganizationPlugin(Plugin):
         organization = await self._find_org_by_id(ctx, organization_id)
         if organization is None:
             raise _err(400, "ORGANIZATION_NOT_FOUND")
-        membership_limit = self.membership_limit
-        if isinstance(membership_limit, bool):
-            limit = 100  # bool isn't a numeric cap
-        elif isinstance(membership_limit, int):
-            limit = membership_limit  # TS ``membershipLimit ?? 100``: 0 is a limit here
-        else:
-            limit = await _maybe_await(membership_limit(user, organization))
+        limit = await self._membership_limit(user, organization)
         if await ctx.adapter.count("member", [Where("organizationId", organization_id)]) >= limit:
             raise _err(403, "ORGANIZATION_MEMBERSHIP_LIMIT_REACHED")
         data: dict[str, Any] = {
@@ -725,6 +715,16 @@ class OrganizationPlugin(Plugin):
         )
         return self._shape_member(member, user) if member is not None else None
 
+    async def _membership_limit(self, user: dict[str, Any], organization: dict[str, Any]) -> int:
+        """TS ``addMember``'s ``membershipLimit ?? 100``: 0 is a limit, a bool is not a
+        number. Ours for accept-invitation, where TS (crud-invites.ts:714) reads 0 as 100."""
+        limit = self.membership_limit
+        if isinstance(limit, bool):
+            return 100
+        if isinstance(limit, int):
+            return limit
+        return await _maybe_await(limit(user, organization))
+
     async def _check_membership(self, ctx: Ctx, user_id: str, org_id: str) -> dict[str, Any] | None:
         return await ctx.adapter.find_one(
             "member", [Where("userId", user_id), Where("organizationId", org_id)]
@@ -742,7 +742,7 @@ class OrganizationPlugin(Plugin):
         return {user["id"]: user for user in users}
 
     async def _list_orgs(self, ctx: Ctx, user_id: str) -> list[dict[str, Any]]:
-        members = await ctx.adapter.find_many("member", [Where("userId", user_id)])
+        members = await ctx.adapter.find_many("member", [Where("userId", user_id)], limit=NO_LIMIT)
         orgs: list[dict[str, Any]] = []
         seen: set[str] = set()
         for member in members:  # ponytail: per-id org lookup; one `in` query if this profiles hot
@@ -811,7 +811,7 @@ class OrganizationPlugin(Plugin):
             self._shape_member(m, user_map[m["userId"]]) for m in members if m["userId"] in user_map
         ]
         invitations = await ctx.adapter.find_many(
-            "invitation", [Where("organizationId", org["id"])]
+            "invitation", [Where("organizationId", org["id"])], limit=NO_LIMIT
         )
         result: dict[str, Any] = {
             **self._filter_org(org),
@@ -856,7 +856,7 @@ class OrganizationPlugin(Plugin):
         async def delete(adapter: BaseAdapter) -> None:
             in_org = [Where("organizationId", org_id)]
             if self._teams_enabled:
-                teams = await adapter.find_many("team", in_org, limit=_NO_LIMIT)
+                teams = await adapter.find_many("team", in_org, limit=NO_LIMIT)
                 if teams:
                     ids = [team["id"] for team in teams]
                     await adapter.delete_many("teamMember", [Where("teamId", ids, "in")])
@@ -893,32 +893,38 @@ class OrganizationPlugin(Plugin):
     async def _find_pending_invitation(
         self, ctx: Ctx, email: str, org_id: str
     ) -> list[dict[str, Any]]:
+        # expiry in the query: expired rows past the first page must not hide a live one
         rows = await ctx.adapter.find_many(
             "invitation",
             [
                 Where("email", email.lower()),
                 Where("organizationId", org_id),
                 Where("status", "pending"),
+                Where("expiresAt", utcnow(), "gt"),
             ],
+            limit=NO_LIMIT,
         )
-        now = utcnow()
-        return [self._filter_invitation(r) for r in rows if r["expiresAt"] > now]
+        return [self._filter_invitation(r) for r in rows]
 
     async def _find_pending_invitations(self, ctx: Ctx, org_id: str) -> list[dict[str, Any]]:
         rows = await ctx.adapter.find_many(
             "invitation",
             [Where("organizationId", org_id), Where("status", "pending")],
-            limit=_NO_LIMIT,
+            limit=NO_LIMIT,
         )
         now = utcnow()
         return [self._filter_invitation(r) for r in rows if r["expiresAt"] > now]
 
     async def _list_invitation_rows(self, ctx: Ctx, org_id: str) -> list[dict[str, Any]]:
-        rows = await ctx.adapter.find_many("invitation", [Where("organizationId", org_id)])
+        rows = await ctx.adapter.find_many(
+            "invitation", [Where("organizationId", org_id)], limit=NO_LIMIT
+        )
         return [self._filter_invitation(r) for r in rows]
 
     async def _list_user_invitation_rows(self, ctx: Ctx, email: str) -> list[dict[str, Any]]:
-        rows = await ctx.adapter.find_many("invitation", [Where("email", email.lower())])
+        rows = await ctx.adapter.find_many(
+            "invitation", [Where("email", email.lower())], limit=NO_LIMIT
+        )
         result: list[dict[str, Any]] = []
         for inv in rows:
             org = await ctx.adapter.find_one("organization", [Where("id", inv["organizationId"])])
@@ -990,7 +996,7 @@ class OrganizationPlugin(Plugin):
         if internal._database_stores_sessions:
             if not every_session:
                 pointing.append(Where("userId", list(set(user_ids)), "in"))
-            sessions = await ctx.adapter.find_many("session", pointing, limit=_NO_LIMIT)
+            sessions = await ctx.adapter.find_many("session", pointing, limit=NO_LIMIT)
         else:
             sessions = [
                 s
@@ -1243,7 +1249,7 @@ class OrganizationPlugin(Plugin):
         if not ctx.internal._database_stores_sessions:  # sessions are found per user there
             in_org = [Where("organizationId", org_id)]
             affected += [
-                m["userId"] for m in await ctx.adapter.find_many("member", in_org, limit=_NO_LIMIT)
+                m["userId"] for m in await ctx.adapter.find_many("member", in_org, limit=NO_LIMIT)
             ]
         await self._delete_org(ctx, org_id)
         cookies = await self._clear_active_org(ctx, session, affected, org_id, every_session=True)
@@ -1366,7 +1372,7 @@ class OrganizationPlugin(Plugin):
         creator_role = self.creator_role or "owner"
         if creator_role in parse_role_list(member["role"]):
             members = await ctx.adapter.find_many(
-                "member", [Where("organizationId", org_id)], limit=_NO_LIMIT
+                "member", [Where("organizationId", org_id)], limit=NO_LIMIT
             )
             owners = [m for m in members if creator_role in parse_role_list(m["role"])]
             if len(owners) <= 1:
@@ -1436,7 +1442,7 @@ class OrganizationPlugin(Plugin):
             if creator_role not in actor_roles:
                 raise _err(400, "YOU_CANNOT_LEAVE_THE_ORGANIZATION_AS_THE_ONLY_OWNER")
             members = await ctx.adapter.find_many(
-                "member", [Where("organizationId", org_id)], limit=_NO_LIMIT
+                "member", [Where("organizationId", org_id)], limit=NO_LIMIT
             )
             owners = [m for m in members if creator_role in parse_role_list(m["role"])]
             if len(owners) <= 1:
@@ -1517,7 +1523,7 @@ class OrganizationPlugin(Plugin):
 
         if updater_is_creator and actor["id"] == to_update["id"]:
             members = await ctx.adapter.find_many(
-                "member", [Where("organizationId", org_id)], limit=_NO_LIMIT
+                "member", [Where("organizationId", org_id)], limit=NO_LIMIT
             )
             owners = [m for m in members if creator_role in parse_role_list(m["role"])]
             if len(owners) <= 1 and not is_setting_creator:
@@ -1803,14 +1809,7 @@ class OrganizationPlugin(Plugin):
         organization = await self._find_org_by_id(ctx, invitation["organizationId"])
         if organization is None:
             raise _err(400, "ORGANIZATION_NOT_FOUND")
-        membership_limit = self.membership_limit
-        if isinstance(membership_limit, bool):
-            limit = 100  # bool isn't a numeric cap
-        elif isinstance(membership_limit, int):
-            limit = membership_limit or 100  # TS `membershipLimit || 100` (0 -> 100)
-        else:
-            limit = await _maybe_await(membership_limit(user, organization))
-        if members_count >= limit:
+        if members_count >= await self._membership_limit(user, organization):
             raise _err(403, "ORGANIZATION_MEMBERSHIP_LIMIT_REACHED")
 
         await self._run_before_hook(
@@ -2060,7 +2059,9 @@ class OrganizationPlugin(Plugin):
             return None
         result = self._filter_team(team)
         if include_members:
-            members = await ctx.adapter.find_many("teamMember", [Where("teamId", team_id)])
+            members = await ctx.adapter.find_many(
+                "teamMember", [Where("teamId", team_id)], limit=NO_LIMIT
+            )
             result["members"] = [self._filter_team_member(m) for m in members]
         return result
 
@@ -2077,7 +2078,9 @@ class OrganizationPlugin(Plugin):
         await ctx.adapter.delete("team", [Where("id", team_id)])
 
     async def _list_teams(self, ctx: Ctx, org_id: str) -> list[dict[str, Any]]:
-        teams = await ctx.adapter.find_many("team", [Where("organizationId", org_id)])
+        teams = await ctx.adapter.find_many(
+            "team", [Where("organizationId", org_id)], limit=NO_LIMIT
+        )
         return [self._filter_team(t) for t in teams]
 
     async def _set_active_team(
@@ -2224,11 +2227,13 @@ class OrganizationPlugin(Plugin):
         await self._release_team_seats(ctx, team_id, deleted)
 
     async def _list_team_members(self, ctx: Ctx, team_id: str) -> list[dict[str, Any]]:
-        members = await ctx.adapter.find_many("teamMember", [Where("teamId", team_id)])
+        members = await ctx.adapter.find_many(
+            "teamMember", [Where("teamId", team_id)], limit=NO_LIMIT
+        )
         return [self._filter_team_member(m) for m in members]
 
     async def _list_teams_by_user(self, ctx: Ctx, user_id: str) -> list[dict[str, Any]]:
-        tms = await ctx.adapter.find_many("teamMember", [Where("userId", user_id)])
+        tms = await ctx.adapter.find_many("teamMember", [Where("userId", user_id)], limit=NO_LIMIT)
         teams: list[dict[str, Any]] = []
         seen: set[str] = set()
         for tm in tms:  # ponytail: per-id team lookup; one `in` query if this profiles hot
@@ -2745,9 +2750,11 @@ class OrganizationPlugin(Plugin):
         unknown names stay invalid."""
         if not self._dac_enabled:
             return unknown
-        # ponytail: fetch-all + filter instead of a `role IN (...)` query — an org's role
-        # count is small and the found-name set is identical.
-        rows = await ctx.adapter.find_many("organizationRole", [Where("organizationId", org_id)])
+        rows = await ctx.adapter.find_many(
+            "organizationRole",
+            [Where("organizationId", org_id), Where("role", unknown, "in")],
+            limit=NO_LIMIT,
+        )
         found = {r["role"] for r in rows}
         return [r for r in unknown if r not in found]
 
@@ -2858,6 +2865,7 @@ class OrganizationPlugin(Plugin):
         members = await ctx.adapter.find_many(
             "member",
             [Where("organizationId", org_id), Where("role", role_to_delete, "contains")],
+            limit=NO_LIMIT,
         )
         if any(role_to_delete in parse_role_list(m["role"]) for m in members):
             raise _err(400, "ROLE_IS_ASSIGNED_TO_MEMBERS")
@@ -2885,7 +2893,9 @@ class OrganizationPlugin(Plugin):
             ctx=ctx,
         ):
             raise _err(403, "YOU_ARE_NOT_ALLOWED_TO_LIST_A_ROLE")
-        rows = await ctx.adapter.find_many("organizationRole", [Where("organizationId", org_id)])
+        rows = await ctx.adapter.find_many(
+            "organizationRole", [Where("organizationId", org_id)], limit=NO_LIMIT
+        )
         return AuthResponse(
             body=[{**self._filter_role(r), "permission": json.loads(r["permission"])} for r in rows]
         )

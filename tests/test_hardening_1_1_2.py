@@ -1,5 +1,6 @@
 """Security fixes of 1.1.2: holes better-auth found after 1.7.30, plus our own."""
 
+from contextlib import aclosing
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
@@ -1675,3 +1676,158 @@ async def test_admin_set_user_password_finds_a_credential_past_the_first_page():
         assert r.status_code == 200, r.text
     credentials = [Where("userId", bob["id"]), Where("providerId", "credential")]
     assert await auth.adapter.count("account", credentials) == 1
+
+
+async def _capped_org(**plugin_kwargs):
+    """A capped auth, the owner's client and two organizations they own."""
+    from better_auth.plugins_ext.organization import OrganizationPlugin
+
+    auth = _capped(plugins=[OrganizationPlugin(**plugin_kwargs)])
+    client = make_client(auth)
+    uid = (await sign_up(client))["user"]["id"]
+    orgs = []
+    for slug in ("a", "b"):
+        r = await client.post("/api/auth/organization/create", json={"name": slug, "slug": slug})
+        assert r.status_code == 200, r.text
+        orgs.append(r.json())
+    return auth, client, uid, orgs
+
+
+async def _invite(auth, org_id, email, **over):
+    from datetime import timedelta
+
+    from better_auth.session import utcnow
+
+    row = {
+        "organizationId": org_id,
+        "email": email,
+        "role": "member",
+        "status": "pending",
+        "inviterId": "x",
+        "expiresAt": utcnow() + timedelta(days=1),
+        "createdAt": utcnow(),
+    }
+    return await auth.adapter.create("invitation", {**row, **over})
+
+
+async def test_organization_lists_see_every_row():
+    from datetime import timedelta
+
+    from better_auth.session import utcnow
+
+    auth, client, _uid, (org, _) = await _capped_org()
+    async with aclosing(client):
+        assert len((await client.get("/api/auth/organization/list")).json()) == 2
+        for email in ("x@example.com", SIGNUP["email"]):
+            await _invite(auth, org["id"], email)
+        q = f"?organizationId={org['id']}"
+        full = (await client.get(f"/api/auth/organization/get-full-organization{q}")).json()
+        assert len(full["invitations"]) == 2
+        listed = (await client.get(f"/api/auth/organization/list-invitations{q}")).json()
+        assert len(listed) == 2
+        await _invite(auth, org["id"], SIGNUP["email"])
+        mine = (await client.get("/api/auth/organization/list-user-invitations")).json()
+        assert len(mine) == 2
+        # expired invitations past the first page must not hide the live one
+        await auth.adapter.delete_many("invitation", [])
+        await _invite(auth, org["id"], "y@example.com", expiresAt=utcnow() - timedelta(days=1))
+        await _invite(auth, org["id"], "y@example.com")
+        r = await client.post(
+            "/api/auth/organization/invite-member",
+            json={"organizationId": org["id"], "email": "y@example.com", "role": "member"},
+        )
+        assert r.json().get("code") == "USER_IS_ALREADY_INVITED_TO_THIS_ORGANIZATION", r.text
+
+
+async def test_teams_see_every_row():
+    auth, client, uid, (org, _) = await _capped_org(teams={"enabled": True})
+    async with aclosing(client):
+        team_ids = []
+        for name in ("t1", "t2"):
+            r = await client.post(
+                "/api/auth/organization/create-team",
+                json={"name": name, "organizationId": org["id"]},
+            )
+            assert r.status_code == 200, r.text
+            team_ids.append(r.json()["id"])
+        q = f"?organizationId={org['id']}"
+        teams = await auth.adapter.count("team", [Where("organizationId", org["id"])])
+        assert teams >= 2
+        assert len((await client.get(f"/api/auth/organization/list-teams{q}")).json()) == teams
+        full = (await client.get(f"/api/auth/organization/get-full-organization{q}")).json()
+        assert len(full["teams"]) == teams
+        bob = await auth.internal.create_user({"email": "bob@example.com", "name": "Bob"})
+        await auth.adapter.create(
+            "member", {"organizationId": org["id"], "userId": bob["id"], "role": "member"}
+        )
+        for tid in team_ids:
+            for user in (uid, bob["id"]):
+                await auth.adapter.create("teamMember", {"teamId": tid, "userId": user})
+        mine = await auth.adapter.count("teamMember", [Where("userId", uid)])
+        assert len((await client.get("/api/auth/organization/list-user-teams")).json()) == mine
+        await client.post("/api/auth/organization/set-active-team", json={"teamId": team_ids[1]})
+        r = await client.get(f"/api/auth/organization/list-team-members?teamId={team_ids[1]}")
+        assert len(r.json()) == 2, r.text
+        r = await client.post(
+            "/api/auth/organization/remove-member",
+            json={"organizationId": org["id"], "memberIdOrEmail": "bob@example.com"},
+        )
+        assert r.status_code == 200, r.text
+    assert await auth.adapter.count("teamMember", [Where("userId", bob["id"])]) == 0
+
+
+async def test_dynamic_roles_see_every_row():
+    import json as _json
+
+    from better_auth.session import utcnow
+
+    auth, client, _uid, (org, _) = await _capped_org(dynamic_access_control={"enabled": True})
+    async with aclosing(client):
+        for role in ("r1", "r2"):
+            await auth.adapter.create(
+                "organizationRole",
+                {
+                    "organizationId": org["id"],
+                    "role": role,
+                    "permission": _json.dumps({"member": ["create"]}),
+                    "createdAt": utcnow(),
+                },
+            )
+        q = f"?organizationId={org['id']}"
+        assert len((await client.get(f"/api/auth/organization/list-roles{q}")).json()) == 2
+        r = await client.post(
+            "/api/auth/organization/invite-member",
+            json={"organizationId": org["id"], "email": "z@example.com", "role": "r2"},
+        )
+        assert r.status_code == 200, r.text
+        bob = await auth.internal.create_user({"email": "bob@example.com", "name": "Bob"})
+        for user, role in (("someone", "r20"), (bob["id"], "r2")):
+            await auth.adapter.create(
+                "member", {"organizationId": org["id"], "userId": user, "role": role}
+            )
+        r = await client.post(
+            "/api/auth/organization/delete-role",
+            json={"organizationId": org["id"], "roleName": "r2"},
+        )
+        assert r.json().get("code") == "ROLE_IS_ASSIGNED_TO_MEMBERS", r.text
+
+
+async def test_accept_invitation_honours_a_membership_limit_of_zero():
+    from better_auth.plugins_ext.organization import OrganizationPlugin
+    from conftest import make_auth
+
+    auth = make_auth(plugins=[OrganizationPlugin(membership_limit=0)])
+    async with make_client(auth) as client:
+        await sign_up(client)
+        org = (
+            await client.post("/api/auth/organization/create", json={"name": "a", "slug": "a"})
+        ).json()
+        await auth.adapter.update(
+            "user", [Where("email", SIGNUP["email"])], {"emailVerified": True}
+        )
+        inv = await _invite(auth, org["id"], SIGNUP["email"])
+        await auth.adapter.delete_many("member", [])
+        r = await client.post(
+            "/api/auth/organization/accept-invitation", json={"invitationId": inv["id"]}
+        )
+    assert r.json().get("code") == "ORGANIZATION_MEMBERSHIP_LIMIT_REACHED", r.text
