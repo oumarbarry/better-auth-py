@@ -703,9 +703,8 @@ class AdminPlugin(Plugin):
             raise _not_found()
 
         hashed = await ctx.auth.hash_password_checked(new_password, ctx.request.path)
-        accounts = await ctx.adapter.find_many("account", [Where("userId", user_id)])
-        has_credential = any(a.get("providerId") == "credential" for a in accounts)
-        if has_credential:
+        credential = [Where("userId", user_id), Where("providerId", "credential")]
+        if await ctx.adapter.count("account", credential):
             await ctx.internal.update_password(user_id, hashed)
         elif not await ctx.internal.create_account(
             {

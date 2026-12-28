@@ -1654,3 +1654,24 @@ async def test_passkey_routes_see_every_passkey_of_the_user():
         assert len(r.json()["excludeCredentials"]) == 2, r.text
         r = await client.get("/api/auth/passkey/generate-authenticate-options")
         assert len(r.json()["allowCredentials"]) == 2, r.text
+
+
+async def test_admin_set_user_password_finds_a_credential_past_the_first_page():
+    from better_auth.plugins_ext.admin import AdminPlugin
+
+    auth = _capped(plugins=[AdminPlugin()])
+    async with make_client(auth) as client:
+        uid = (await sign_up(client))["user"]["id"]
+        await auth.adapter.update("user", [Where("id", uid)], {"role": "admin"})
+        bob = await auth.internal.create_user({"email": "bob@example.com", "name": "Bob"})
+        await _make_account(auth, bob["id"])
+        await auth.internal.create_account(
+            {"userId": bob["id"], "providerId": "credential", "accountId": bob["id"]}
+        )
+        r = await client.post(
+            "/api/auth/admin/set-user-password",
+            json={"userId": bob["id"], "newPassword": "new-password-123"},
+        )
+        assert r.status_code == 200, r.text
+    credentials = [Where("userId", bob["id"]), Where("providerId", "credential")]
+    assert await auth.adapter.count("account", credentials) == 1
