@@ -1559,3 +1559,25 @@ async def test_a_vetoed_update_session_signs_nothing():
         assert r.status_code == 400 and r.json()["code"] == "FAILED_TO_UPDATE_SESSION", r.text
         got = (await client.get("/api/auth/get-session")).json()
     assert got["session"].get("role") is None
+
+
+async def test_jwt_keys_past_the_first_page_sign_verify_and_publish():
+    from datetime import timedelta
+
+    from better_auth.plugins_ext.jwt import JWTPlugin
+    from better_auth.session import utcnow
+
+    plugin = JWTPlugin(rotation_interval=3600)
+    auth = _capped(plugins=[plugin])
+    old, new = await plugin._create_jwk(), await plugin._create_jwk()
+    past = utcnow() - timedelta(days=1)
+    await auth.adapter.update("jwks", [Where("id", old["id"])], {"createdAt": past})
+    await auth.adapter.update("jwks", [Where("id", old["id"])], {"expiresAt": past})
+    token = await plugin.sign_jwt(payload={"sub": "u", "aud": "http://testserver"})
+    assert await auth.adapter.count("jwks") == 2  # no fresh key minted on every signature
+    assert await plugin.verify_jwt(token) is not None
+    pinned = await plugin.sign_jwt(payload={"sub": "u"}, signing_key_id=new["id"])
+    assert pinned
+    async with make_client(auth) as client:
+        keys = (await client.get("/api/auth/jwks")).json()["keys"]
+    assert [k["kid"] for k in keys] == [old["id"], new["id"]]

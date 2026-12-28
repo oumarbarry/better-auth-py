@@ -36,6 +36,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
 )
 from jwt.algorithms import ECAlgorithm, RSAAlgorithm
 
+from ..adapters.base import NO_LIMIT, Where
 from ..cookie_cache import (
     SESSION_COOKIE_JWT_AUDIENCE,
     SESSION_COOKIE_JWT_ISSUER,
@@ -222,7 +223,7 @@ class _CookieCacheSigner:
             kid = header.get("kid")
             if header.get("typ") != SESSION_COOKIE_JWT_TYPE or not kid:
                 return None
-            key = next((k for k in await plugin._get_all_keys() if k["id"] == kid), None)
+            key = await plugin._get_key(kid)
             if key is None:
                 return None
             alg = key.get("alg") or plugin._alg()
@@ -364,13 +365,20 @@ class JWTPlugin(Plugin):
     # --- jwks adapter (default DB-backed; TS adapter.ts) ------------------------------
 
     async def _get_all_keys(self) -> list[dict[str, Any]]:
-        return await self.auth.adapter.find_many("jwks")
+        # every key: the JWKS and the verifiers must know a key past the 100th
+        return await self.auth.adapter.find_many("jwks", limit=NO_LIMIT)
+
+    async def _get_key(self, kid: Any) -> dict[str, Any] | None:
+        if not isinstance(kid, str):  # a header's kid is untrusted
+            return None
+        return await self.auth.adapter.find_one("jwks", [Where("id", kid)])
 
     async def _get_latest_or_new_key(self) -> dict[str, Any]:
         """TS ``getLatestKey`` + the ``sign.ts`` rotation guard: newest key by
         ``createdAt``; create a fresh one when there is none or it has expired."""
-        keys = await self._get_all_keys()
-        latest = max(keys, key=lambda k: k["createdAt"], default=None)
+        newest = {"field": "createdAt", "direction": "desc"}
+        keys = await self.auth.adapter.find_many("jwks", limit=1, sort_by=newest)
+        latest = keys[0] if keys else None
         if latest is None or (latest.get("expiresAt") and latest["expiresAt"] < utcnow()):
             latest = await self._create_jwk()
         return latest
@@ -439,7 +447,7 @@ class JWTPlugin(Plugin):
 
         if signing_key_id is not None:
             # TS resolveSigningKey (sign.ts:115): a pinned kid must exist, never auto-minted.
-            key = next((k for k in await self._get_all_keys() if k["id"] == signing_key_id), None)
+            key = await self._get_key(signing_key_id)
             if key is None:
                 raise ValueError(
                     f'signJWT: signingKeyId "{signing_key_id}" not found in JWKS. The key must '
@@ -582,7 +590,7 @@ class JWTPlugin(Plugin):
             return None
         if not kid:
             return None
-        key = next((k for k in await self._get_all_keys() if k["id"] == kid), None)
+        key = await self._get_key(kid)
         if key is None:
             return None
         pub = key_from_jwk(json.loads(key["publicKey"]))
