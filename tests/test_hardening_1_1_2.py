@@ -1079,3 +1079,30 @@ async def test_otp_verify_email_on_a_verified_account_does_nothing():
         assert r.json()["user"]["email"] == SIGNUP["email"]
         assert "better-auth.session_token" not in client.cookies
     assert calls == []
+
+
+async def test_otp_reset_of_an_unverified_address_strips_what_came_before():
+    box = {}
+    auth = _otp_auth(box)
+    async with make_client(auth) as squatter:
+        uid = (await sign_up(squatter))["user"]["id"]
+        await auth.adapter.create(
+            "account",
+            {"id": "gh1", "userId": uid, "providerId": "github", "accountId": "squatter-gh"},
+        )
+        await auth.adapter.create(
+            "account",
+            {"id": "gh2", "userId": "someone-else", "providerId": "github", "accountId": "x"},
+        )
+        async with make_client(auth) as owner:
+            body = {"email": SIGNUP["email"]}
+            await owner.post("/api/auth/email-otp/request-password-reset", json=body)
+            r = await owner.post(
+                "/api/auth/email-otp/reset-password",
+                json={**body, "otp": box["otp"], "password": "owner-pass-123"},
+            )
+            assert r.status_code == 200, r.text
+        assert (await squatter.get("/api/auth/get-session")).json() is None
+    accounts = await auth.adapter.find_many("account", [Where("userId", uid)])
+    assert [a["providerId"] for a in accounts] == ["credential"]
+    assert await auth.adapter.find_one("account", [Where("id", "gh2")]) is not None

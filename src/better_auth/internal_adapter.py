@@ -509,11 +509,20 @@ class InternalAdapter:
         ``resetCredentialPassword``). One transaction, sessions first: a failure never
         leaves a new password next to sessions that should be gone. ``verify_email`` marks
         the address verified in the same transaction and returns the updated user (TS
-        9488e7acc, email OTP reset)."""
+        9488e7acc, email OTP reset).
+
+        Ours, TS does not: proving an unverified address also strips what the account
+        accrued before the proof, every session and every non-credential link, like
+        ``revoke_unproven_account_access``. Whoever pre-registered the address keeps no
+        way in once its owner takes it back."""
 
         async def write(tx: InternalAdapter) -> dict[str, Any] | None:
-            if revoke:
+            if revoke or verify_email:
                 await tx.delete_user_sessions(user_id)
+            if verify_email:
+                for linked in await tx.adapter.find_many("account", [Where("userId", user_id)]):
+                    if linked.get("providerId") != "credential":
+                        await tx.delete_account(linked["id"])
             account = await tx.adapter.find_one(
                 "account",
                 [
