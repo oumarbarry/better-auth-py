@@ -222,6 +222,26 @@ class _Challenge:
 
         return _Attempt(record_failure, restore)
 
+    async def _consume(self) -> dict[str, Any]:
+        # The 2FA challenge is single-use and time-bounded: burn it atomically before
+        # completing so a stale replay or a concurrent second use cannot each succeed.
+        # The consume returns None for an expired/already-consumed row.
+        assert self.identifier is not None  # sign-in challenge always has an identifier
+        consumed = await self.plugin.auth.internal.consume_verification_value(self.identifier)
+        if not consumed or consumed["value"] != self.user["id"]:
+            # ponytail: the consumed row is deleted, so the cookie is now inert; we skip an
+            # active clear because APIError responses don't carry cookies in this port.
+            raise _err(401, "INVALID_TWO_FACTOR_COOKIE")
+        return consumed
+
+    async def complete(self) -> list[str]:
+        """Burn a sign-in challenge without minting a session; return the cookies to set
+        (TS ``completeChallenge``, 234a09f63). Re-verification has nothing to burn."""
+        if not self.is_sign_in:
+            return []
+        await self._consume()
+        return [clear_cookie(self.plugin.auth, TWO_FACTOR_COOKIE_NAME)]
+
     async def valid(
         self, ctx: Ctx, *, trust_device: bool = False, extra_cookies: list[str] | None = None
     ) -> AuthResponse:
@@ -238,15 +258,7 @@ class _Challenge:
                 resp.set_cookie(cookie)
             return resp
 
-        # The 2FA challenge is single-use and time-bounded: burn it atomically before
-        # issuing a session so a stale replay or a concurrent second use cannot each mint
-        # one. The consume returns None for an expired/already-consumed row.
-        assert self.identifier is not None  # sign-in challenge always has an identifier
-        consumed = await auth.internal.consume_verification_value(self.identifier)
-        if not consumed or consumed["value"] != self.user["id"]:
-            # ponytail: the consumed row is deleted, so the cookie is now inert; we skip an
-            # active clear because APIError responses don't carry cookies in this port.
-            raise _err(401, "INVALID_TWO_FACTOR_COOKIE")
+        consumed = await self._consume()
         session, cookies = await create_session(
             auth,
             consumed["value"],
@@ -920,13 +932,17 @@ class TwoFactorPlugin(Plugin):
             await self._reset_failures(tf)
         if not body.get("disableSession"):
             return await challenge.valid(ctx, trust_device=bool(body.get("trustDevice")))
+        cookies = await challenge.complete()
         session = challenge.session["session"]
-        return AuthResponse(
+        resp = AuthResponse(
             body={
                 "token": session["token"] if session else None,
                 "user": self.auth.parse_user_output(user),
             }
         )
+        for cookie in cookies:
+            resp.set_cookie(cookie)
+        return resp
 
     async def _route_generate_backup_codes(self, ctx: Ctx) -> AuthResponse:
         result = await self._session(ctx)

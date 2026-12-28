@@ -707,3 +707,42 @@ async def test_two_factor_refuses_a_password_that_is_not_a_string():
             for bad in (["x"], {"a": 1}, 12345678):
                 r = await client.post(path, json={"password": bad})
                 assert r.status_code == 400, (path, bad, r.text)
+
+
+# --- a backup code without a session still burns the 2FA challenge ----------------------
+
+
+async def test_backup_code_with_disable_session_consumes_the_challenge():
+    import json
+
+    from better_auth.crypto import generate_totp
+    from better_auth.plugins_ext.two_factor import TwoFactorPlugin
+    from conftest import make_auth
+
+    box = {}
+    plugin = TwoFactorPlugin(otp_options={"send_otp": lambda d, c=None: box.update(otp=d["otp"])})
+    auth = make_auth(plugins=[plugin])
+    async with make_client(auth) as client:
+        uid = (await sign_up(client))["user"]["id"]
+        await client.post("/api/auth/two-factor/enable", json={"password": SIGNUP["password"]})
+        row = await auth.adapter.find_one("twoFactor", [Where("userId", uid)])
+        assert row is not None
+        totp = generate_totp(symmetric_decrypt(SECRET, row["secret"]))
+        await client.post("/api/auth/two-factor/verify-totp", json={"code": totp})
+        codes = json.loads(symmetric_decrypt(SECRET, row["backupCodes"]))
+        await client.post("/api/auth/sign-out", json={})
+        await client.post(
+            "/api/auth/sign-in/email",
+            json={"email": SIGNUP["email"], "password": SIGNUP["password"]},
+        )
+        challenge = client.cookies["better-auth.two_factor"]
+        r = await client.post(
+            "/api/auth/two-factor/verify-backup-code",
+            json={"code": codes[0], "disableSession": True},
+        )
+        assert r.status_code == 200, r.text
+        assert "better-auth.two_factor" not in client.cookies
+        # The same challenge cookie, replayed, opens nothing.
+        client.cookies.set("better-auth.two_factor", challenge)
+        sent = await client.post("/api/auth/two-factor/send-otp", json={})
+        assert sent.status_code == 401, sent.text
