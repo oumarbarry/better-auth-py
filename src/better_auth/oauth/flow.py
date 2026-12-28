@@ -399,11 +399,12 @@ async def _id_token_user_info(
 
 
 def _client_tokens(provider: ProviderConfig, id_token: dict[str, Any]) -> OAuthTokens:
-    """The tokens worth storing from a client-submitted ``idToken`` body (TS de8576b2e,
-    sign-in.ts and account.ts): only the verified ID token proves who the account is. A
-    refresh token sent beside it is never stored, and neither is the access token when
-    the profile came from the ID token alone (``id_token_user_info``, TS
-    ``getUserInfoFromIdToken``)."""
+    """The tokens worth storing from a client-submitted ``idToken`` body: only the
+    verified ID token proves who the account is. A refresh token sent beside it is never
+    stored (TS de8576b2e). The access token is kept only when the provider checked it
+    against the same subject (``proves_client_access_token``); TS de8576b2e keeps it for
+    every provider without ``getUserInfoFromIdToken``, but most of them never look at it,
+    so this port is stricter and leaves ``accessToken`` empty there."""
     if id_token.get("refreshToken"):
         logger.warning(
             "Ignoring client-submitted refreshToken during ID-token sign-in or linking "
@@ -411,11 +412,9 @@ def _client_tokens(provider: ProviderConfig, id_token: dict[str, Any]) -> OAuthT
             "refresh tokens. provider=%s",
             provider.provider_id,
         )
-    proven = not hasattr(provider, "id_token_user_info")
-    return OAuthTokens(
-        access_token=id_token.get("accessToken") if proven else None,
-        id_token=id_token.get("token") or "",
-    )
+    token = id_token.get("token") or ""
+    proven = provider.proves_client_access_token(token)
+    return OAuthTokens(access_token=id_token.get("accessToken") if proven else None, id_token=token)
 
 
 def _oauth_source(provider: ProviderConfig, info: OAuthUserInfo) -> dict[str, Any]:

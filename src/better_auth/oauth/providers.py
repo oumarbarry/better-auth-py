@@ -234,6 +234,12 @@ class ProviderConfig:
     def supports_id_token(self) -> bool:
         return bool(self.jwks_url)
 
+    def proves_client_access_token(self, id_token: str) -> bool:
+        """Whether ID-token sign-in or linking with this ``id_token`` checked the access
+        token sent beside it against the same subject, so it may be stored. False unless
+        a provider overrides it (Facebook's opaque-token path)."""
+        return False
+
     async def verify_id_token(
         self,
         http: httpx.AsyncClient,

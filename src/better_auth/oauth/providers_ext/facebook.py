@@ -142,6 +142,11 @@ class Facebook(ProviderConfig):
             raise APIError(401, "FAILED_TO_GET_USER_INFO", "Failed to get user info") from None
         return info.raw
 
+    def proves_client_access_token(self, id_token: str) -> bool:
+        # an opaque token resolves identity from the access token itself, after
+        # debug_token bound it to this app and /me returned the same user id
+        return id_token.count(".") != 2
+
     def user_info_from_id_token(self, claims: dict[str, Any]) -> OAuthUserInfo:
         """Maps a limited-login token or a Graph profile (opaque sign-in).
 

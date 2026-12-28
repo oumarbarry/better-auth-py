@@ -424,7 +424,7 @@ async def test_id_token_linking_does_not_store_the_client_refresh_token():
         assert r.status_code == 200, r.text
     account = await auth.adapter.find_one("account", [Where("providerId", "ctxp")])
     assert account["refreshToken"] is None
-    assert account["accessToken"] == "at"  # TS keeps it: getUserInfo may have used it
+    assert account["accessToken"] is None  # the provider never checked it
 
 
 @dataclass
