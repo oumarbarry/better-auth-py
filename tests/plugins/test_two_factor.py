@@ -1016,3 +1016,36 @@ async def test_concurrent_requests_with_one_totp_code_succeed_once() -> None:
         *(s.post("/two-factor/verify-totp", {"code": code}) for s in sessions)
     )
     assert sorted(r.status for r in results) == [200, 401, 401, 401, 401]
+
+
+async def test_concurrent_totp_claims_without_increment_succeed_once() -> None:
+    from better_auth.secondary_storage import MemorySecondaryStorage
+
+    class PlainStorage:
+        """A storage with only get, set and delete: no atomic increment."""
+
+        def __init__(self) -> None:
+            self.inner = MemorySecondaryStorage()
+
+        async def get(self, key: str) -> str | None:
+            value = await self.inner.get(key)
+            for _ in range(5):  # widen the gap between the read and the write
+                await asyncio.sleep(0)
+            return value
+
+        async def set(self, key: str, value: str, ttl: int | None = None) -> None:
+            await self.inner.set(key, value, ttl)
+
+        async def delete(self, key: str) -> None:
+            await self.inner.delete(key)
+
+    auth = make_auth(plugins=[TwoFactorPlugin()], secondary_storage=PlainStorage())
+    _s, uid = await enroll(auth)
+    code = await totp_for(auth, uid, offset=1)
+    sessions = [Session(auth) for _ in range(4)]
+    for s in sessions:
+        await s.post("/sign-in/email", {"email": "user@example.com", "password": PW})
+    results = await asyncio.gather(
+        *(s.post("/two-factor/verify-totp", {"code": code}) for s in sessions)
+    )
+    assert sorted(r.status for r in results) == [200, 401, 401, 401]

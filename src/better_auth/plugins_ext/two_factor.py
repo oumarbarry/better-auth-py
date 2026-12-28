@@ -687,22 +687,26 @@ class TwoFactorPlugin(Plugin):
             increment = getattr(storage, "increment", None)
             if increment is not None:
                 return await increment(identifier, ttl) == 1
-            # ponytail: get then set races; storages should implement increment.
-            if await storage.get(identifier) is not None:
-                return False
-            await storage.set(identifier, "1", ttl)
-            return True
-        existing = await internal.find_verification_value(identifier)
-        if existing:
-            expires = _as_datetime(existing.get("expiresAt"))
-            if expires is None or expires > utcnow():
-                return False
-        generate_id = self.auth.adapter.advanced.generate_id
-        if generate_id is True or generate_id == "uuid":
-            return await internal.reserve_verification_value(identifier, user_id, expires_at)
-        created = await internal.create_verification_value(
-            {"identifier": identifier, "value": user_id, "expiresAt": expires_at}
-        )
+        # The paths below check then write. The lock makes that atomic in this process;
+        # across processes only the reservation's primary key or ``increment`` is.
+        async with internal._verification_consume_lock(identifier):
+            if storage is not None and not internal.verification_store_in_database:
+                # ponytail: one process only; storages should implement increment.
+                if await storage.get(identifier) is not None:
+                    return False
+                await storage.set(identifier, "1", ttl)
+                return True
+            existing = await internal.find_verification_value(identifier)
+            if existing:
+                expires = _as_datetime(existing.get("expiresAt"))
+                if expires is None or expires > utcnow():
+                    return False
+            generate_id = self.auth.adapter.advanced.generate_id
+            if generate_id is True or generate_id == "uuid":
+                return await internal.reserve_verification_value(identifier, user_id, expires_at)
+            created = await internal.create_verification_value(
+                {"identifier": identifier, "value": user_id, "expiresAt": expires_at}
+            )
         if not created:
             raise BetterAuthError(
                 "A verification create hook cancelled the record of a used TOTP code, "
