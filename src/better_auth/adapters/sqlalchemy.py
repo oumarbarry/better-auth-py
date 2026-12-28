@@ -232,12 +232,12 @@ class SQLAlchemyAdapter(BaseAdapter):
             return func.lower(col) == value.lower() if insensitive else col == value
         if op == "ne":
             return func.lower(col) != value.lower() if insensitive else col != value
-        if op == "contains":
-            return col.ilike(f"%{value}%") if insensitive else col.contains(value)
-        if op == "starts_with":
-            return col.ilike(f"{value}%") if insensitive else col.startswith(value)
-        if op == "ends_with":
-            return col.ilike(f"%{value}") if insensitive else col.endswith(value)
+        if op in ("contains", "starts_with", "ends_with"):
+            # autoescape: % and _ in the value match themselves, not as LIKE wildcards
+            # (TS 4b382acc5, reverted before 1.7.31).
+            target, needle = (func.lower(col), value.lower()) if insensitive else (col, value)
+            method = {"contains": "contains", "starts_with": "startswith"}.get(op, "endswith")
+            return getattr(target, method)(needle, autoescape=True)
         if op == "gt":
             return col > value
         if op == "gte":

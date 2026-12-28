@@ -170,6 +170,19 @@ async def test_operator_starts_with_ends_with(adapter):
     assert [r["email"] for r in ends] == ["bob@example.org"]
 
 
+@pytest.mark.parametrize("mode", ["sensitive", "insensitive"])
+@pytest.mark.parametrize(
+    ("op", "pattern"),
+    [("contains", "%"), ("contains", "_"), ("starts_with", "a_"), ("ends_with", "\\x")],
+)
+async def test_like_operators_match_wildcards_literally(adapter, mode, op, pattern):
+    # LIKE treats % and _ as wildcards and \ as an escape: a search must not.
+    await _user(adapter, email="ab@example.com", name="abx")
+    await _user(adapter, email="a_@example.com", name="a_%\\x")
+    rows = await adapter.find_many("user", [Where("name", pattern, op, mode=mode)])
+    assert [r["name"] for r in rows] == ["a_%\\x"]
+
+
 async def test_connector_or(adapter):
     await _user(adapter, email="a@example.com", name="A")
     await _user(adapter, email="b@example.com", name="B")
