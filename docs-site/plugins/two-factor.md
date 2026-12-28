@@ -59,6 +59,21 @@ exposed as plain async methods on the plugin instance:
 `generate_totp_code(secret)` and `view_backup_codes(user_id)`, following the
 [Email OTP](./email-otp) precedent.
 
+## Each TOTP code works once
+
+A code is accepted from one period before to one period after the current
+one, and only once, as [RFC 6238](https://www.rfc-editor.org/rfc/rfc6238#section-5.2)
+requires. After a code is accepted, the same code fails with `INVALID_CODE` on
+any later sign-in, step-up check or enrollment, even inside its window. The
+user enters the next code from their app.
+
+Each accepted code is recorded as a verification value named
+`totp-used:<twoFactorId>:<step>`. Two requests sending the same code at the
+same moment get one success when verification values live in the database
+with the default or `"uuid"` id strategy, or in a secondary storage that
+implements `increment`. With another id strategy, or a storage without
+`increment`, that holds within one process only.
+
 ## Schema
 
 | Table | Columns |
