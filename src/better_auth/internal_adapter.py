@@ -45,6 +45,16 @@ DAY = 60 * 60 * 24
 
 # TS v1.7.6 db/revoke-unproven-account-access.ts:5-7 (milliseconds there).
 _CLEANUP_LOCK_EXPIRES_S = 5.0
+_NO_LIMIT = 2**31 - 1
+#: plugin rows that let their holder in without the email, with their owner column. Ours:
+#: TS strips only accounts and sessions when an email proof promotes an unverified user.
+#: ponytail: default table names only; a renamed twoFactor or apikey table is not stripped.
+_UNPROVEN_CREDENTIALS = (
+    ("passkey", "userId"),
+    ("walletAddress", "userId"),
+    ("apikey", "referenceId"),
+    ("twoFactor", "userId"),
+)
 _CLEANUP_LOCK_WAIT_S = 2.0
 _CLEANUP_LOCK_POLL_S = 0.25
 _ACCOUNT_KEY_SCAN_LIMIT = 1000  # TS exact-match.ts: 10 pages of 100
@@ -507,22 +517,16 @@ class InternalAdapter:
     ) -> dict[str, Any] | None:
         """Set the credential password after a reset (TS v1.7.30 utils/password.ts
         ``resetCredentialPassword``). One transaction, sessions first: a failure never
-        leaves a new password next to sessions that should be gone. ``verify_email`` marks
-        the address verified in the same transaction and returns the updated user (TS
-        9488e7acc, email OTP reset).
+        leaves a new password next to sessions that should be gone.
 
-        Ours, TS does not: proving an unverified address also strips what the account
-        accrued before the proof, every session and every non-credential link, like
-        ``revoke_unproven_account_access``. Whoever pre-registered the address keeps no
-        way in once its owner takes it back."""
+        ``verify_email`` is for a reset that proved the inbox of an unverified user: the
+        same transaction strips the access it accrued before (see
+        :meth:`_strip_unproven_access`, keeping the credential just set) and returns the
+        updated user. TS 9488e7acc only flips ``emailVerified`` on the OTP reset."""
 
         async def write(tx: InternalAdapter) -> dict[str, Any] | None:
-            if revoke or verify_email:
+            if revoke:
                 await tx.delete_user_sessions(user_id)
-            if verify_email:
-                for linked in await tx.adapter.find_many("account", [Where("userId", user_id)]):
-                    if linked.get("providerId") != "credential":
-                        await tx.delete_account(linked["id"])
             account = await tx.adapter.find_one(
                 "account",
                 [
@@ -547,10 +551,33 @@ class InternalAdapter:
                     account["id"], {"password": password_hash, "updatedAt": _now()}
                 )
             if verify_email:
-                return await tx.update_user(user_id, {"emailVerified": True})
+                return await tx._strip_unproven_access(user_id, keep_credential=True)
             return None
 
         return await self.transaction(write)
+
+    async def _strip_unproven_access(
+        self, user_id: str, *, keep_credential: bool = False
+    ) -> dict[str, Any] | None:
+        """Remove what an unverified user accrued before control of its email was proven,
+        then mark the email verified and return the user. Accounts and sessions as TS
+        ``revokeUnprovenAccountAccess`` does; plugin credentials too (passkeys, SIWE
+        wallets, API keys, 2FA enrollment), which TS keeps. ``keep_credential`` spares the
+        credential account a password reset has just written."""
+        for account in await self.adapter.find_many(
+            "account", [Where("userId", user_id)], limit=_NO_LIMIT
+        ):
+            if not (keep_credential and account.get("providerId") == "credential"):
+                await self.delete_account(account["id"])
+        schema = self.adapter.schema
+        for model, owner in _UNPROVEN_CREDENTIALS:
+            if model in schema:
+                await self._delete_many(model, [Where(owner, user_id)])
+        await self.delete_user_sessions(user_id)
+        changes: dict[str, Any] = {"emailVerified": True}
+        if "twoFactorEnabled" in schema.get("user", {}):
+            changes["twoFactorEnabled"] = False  # its enrollment row is gone
+        return await self.update_user(user_id, changes)
 
     async def update_user(self, user_id: str, data: dict[str, Any]) -> dict[str, Any] | None:
         return await self._update("user", [Where("id", user_id)], data, custom_fn=None)
@@ -975,10 +1002,7 @@ class InternalAdapter:
             user = await self.adapter.find_one("user", [Where("id", user_id)])
             if user is None or user.get("emailVerified"):
                 return user
-            for account in await self.adapter.find_many("account", [Where("userId", user_id)]):
-                await self.delete_account(account["id"])
-            await self.delete_user_sessions(user_id)
-            return await self.update_user(user_id, {"emailVerified": True})
+            return await self._strip_unproven_access(user_id)
         finally:
             with contextlib.suppress(Exception):
                 await self.delete_verification_by_identifier(lock)

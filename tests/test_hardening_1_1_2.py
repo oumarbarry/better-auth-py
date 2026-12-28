@@ -1153,3 +1153,94 @@ async def test_list_members_refuses_hidden_member_fields():
             r = await client.get(base + query)
             assert r.status_code == 400 and r.json()["code"] == "FIELD_NOT_ALLOWED", r.text
         assert (await client.get(base + "&sortBy=role")).status_code == 200
+
+
+# --- an email proof strips every way in the account had before -------------------------
+
+
+def _strip_auth(**kwargs):
+    from better_auth.plugins_ext.api_key import ApiKeyPlugin
+    from better_auth.plugins_ext.passkey import PasskeyPlugin
+    from better_auth.plugins_ext.siwe import SiwePlugin
+    from better_auth.plugins_ext.two_factor import TwoFactorPlugin
+    from conftest import make_auth
+
+    async def nonce():
+        return "n" * 17
+
+    async def verify(args):
+        return True
+
+    plugins = [
+        ApiKeyPlugin(),
+        PasskeyPlugin(),
+        SiwePlugin(domain="example.com", get_nonce=nonce, verify_message=verify),
+        TwoFactorPlugin(),
+    ]
+    return make_auth(plugins=plugins, **kwargs)
+
+
+async def _plant_squatter_access(auth, uid, accounts=1):
+    for i in range(accounts):
+        await auth.adapter.create(
+            "account",
+            {"id": f"gh{i}", "userId": uid, "providerId": "github", "accountId": f"sq-{i}"},
+        )
+    await auth.adapter.create("passkey", {"id": "pk", "userId": uid, "publicKey": "k"})
+    await auth.adapter.create("walletAddress", {"id": "w", "userId": uid, "address": "0x1"})
+    await auth.adapter.create("apikey", {"id": "ak", "referenceId": uid, "key": "h"})
+    await auth.adapter.create("twoFactor", {"id": "tf", "userId": uid, "secret": "s"})
+    await auth.adapter.update("user", [Where("id", uid)], {"twoFactorEnabled": True})
+
+
+async def _assert_only_credential_left(auth, uid, *, credential=True):
+    accounts = await auth.adapter.find_many("account", [Where("userId", uid)], limit=1000)
+    assert [a["providerId"] for a in accounts] == (["credential"] if credential else [])
+    for model in ("passkey", "walletAddress", "apikey", "twoFactor"):
+        assert await auth.adapter.find_many(model) == [], model
+    user = await auth.adapter.find_one("user", [Where("id", uid)])
+    assert user is not None
+    assert user["emailVerified"] is True and user["twoFactorEnabled"] is False
+
+
+async def test_promoting_an_unverified_user_strips_every_account_and_plugin_credential():
+    auth = _strip_auth()
+    async with make_client(auth) as client:
+        uid = (await sign_up(client))["user"]["id"]
+        await _plant_squatter_access(auth, uid, accounts=150)
+        await auth.internal.revoke_unproven_account_access(uid)
+        assert (await client.get("/api/auth/get-session")).json() is None
+    await _assert_only_credential_left(auth, uid, credential=False)
+
+
+async def test_the_email_reset_link_proves_the_address_and_strips_earlier_access():
+    from better_auth import EmailAndPassword
+
+    links = []
+
+    async def send_reset(user, url, token):
+        links.append(token)
+
+    auth = _strip_auth(
+        email_and_password=EmailAndPassword(enabled=True, send_reset_password=send_reset)
+    )
+    async with make_client(auth) as squatter:
+        uid = (await sign_up(squatter))["user"]["id"]
+        await _plant_squatter_access(auth, uid)
+        async with make_client(auth) as owner:
+            await owner.post(
+                "/api/auth/request-password-reset",
+                json={"email": SIGNUP["email"], "redirectTo": "/"},
+            )
+            r = await owner.post(
+                "/api/auth/reset-password",
+                json={"token": links[0], "newPassword": "owner-pass-123"},
+            )
+            assert r.status_code == 200, r.text
+            signed = await owner.post(
+                "/api/auth/sign-in/email",
+                json={"email": SIGNUP["email"], "password": "owner-pass-123"},
+            )
+            assert signed.status_code == 200, signed.text
+        assert (await squatter.get("/api/auth/get-session")).json() is None
+    await _assert_only_credential_left(auth, uid)

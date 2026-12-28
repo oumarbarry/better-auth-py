@@ -748,14 +748,17 @@ async def reset_password(ctx: Ctx) -> AuthResponse:
     consumed = await ctx.internal.consume_verification_value(identifier)
     if consumed is None or consumed["value"] != user_id:
         raise APIError(400, "INVALID_TOKEN", "Invalid token")
-    await ctx.internal.reset_credential_password(
+    # Ours, TS keeps emailVerified as it was: the link reached the inbox, which proves the
+    # address, so an unverified user is promoted and loses what it accrued before.
+    updated = await ctx.internal.reset_credential_password(
         user_id,
         password_hash,
         ctx.auth.email_and_password.revoke_sessions_on_password_reset,
+        verify_email=not reset_user["emailVerified"],
     )
     on_password_reset = ctx.auth.email_and_password.on_password_reset
     if on_password_reset is not None:
-        await on_password_reset({"user": reset_user}, ctx.request)
+        await on_password_reset({"user": updated or reset_user}, ctx.request)
     return AuthResponse(body={"status": True})
 
 
