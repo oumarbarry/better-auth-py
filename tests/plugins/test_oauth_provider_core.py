@@ -794,6 +794,70 @@ async def test_private_key_jwt_rejections():
     )
 
 
+async def test_private_key_jwt_requires_matching_string_sub_and_iss():
+    # TS b39c50f98: checked before any client lookup
+    auth, key = await _pk_setup()
+    bad = "client assertion must contain matching non-empty sub and iss claims"
+    long_id = "c" * 256
+    async with client_for(auth) as c:
+        for claims in (
+            {"sub": 123, "iss": 123},
+            {"sub": "pk-client", "iss": "other"},
+            {"sub": "pk-client", "iss": None},
+            {"sub": long_id, "iss": long_id},
+        ):
+            now = int(time.time())
+            payload = {"aud": TOKEN_URL, "exp": now + 60, "iat": now, "jti": "j-2", **claims}
+            payload = {k: v for k, v in payload.items() if v is not None}
+            # signed as raw JWS: PyJWT itself refuses a non-string iss
+            assertion = pyjwt.api_jws.PyJWS().encode(
+                json.dumps(payload).encode(), key, algorithm="ES256", headers={"kid": "k1"}
+            )
+            res = await token(
+                c,
+                grant_type="client_credentials",
+                client_assertion_type=ASSERTION_TYPE,
+                client_assertion=assertion,
+            )
+            assert res.status_code == 400, (claims, res.text)
+            assert res.json() == {"error": "invalid_client", "error_description": bad}
+
+
+async def test_private_key_jwt_malformed_stored_jwks_is_invalid_client():
+    for stored, description in (
+        ("{not json", "jwks must be an RFC 7517 JWK Set object with a non-empty keys array"),
+        (json.dumps({"keys": [{"kty": "EC", "x": "a" * 70000}]}), "jwks must not exceed 64 KiB"),
+    ):
+        key, _jwk = _ec_keypair()
+        auth = provider_auth()
+        await seed(
+            auth,
+            client_id="pk-client",
+            secret=None,
+            tokenEndpointAuthMethod="private_key_jwt",
+            jwks=stored,
+            clientCredentialsScopes=["read:posts"],
+        )
+        async with client_for(auth) as c:
+            res = await token(
+                c,
+                grant_type="client_credentials",
+                client_assertion_type=ASSERTION_TYPE,
+                client_assertion=_assertion(key),
+            )
+        assert res.status_code == 400, res.text
+        assert res.json() == {"error": "invalid_client", "error_description": description}
+
+
+def test_inline_client_jwks_is_bounded():
+    _key, jwk = _ec_keypair()
+    many = ca.validate_public_client_jwks({"keys": [jwk] * 101})
+    assert many == {"valid": False, "error": "jwks must contain at most 100 keys"}
+    big = ca.validate_public_client_jwks({"keys": [{**jwk, "pad": "a" * 70000}]})
+    assert big == {"valid": False, "error": "jwks must not exceed 64 KiB"}
+    assert ca.validate_public_client_jwks({"keys": [jwk] * 100})["valid"] is True
+
+
 async def test_private_key_jwt_client_cannot_use_a_secret():
     auth, _ = await _pk_setup()
     async with client_for(auth) as c:

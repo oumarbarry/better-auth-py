@@ -33,7 +33,14 @@ from .utils import CLIENT_ASSERTION_TYPE, PRIVATE_KEY_JWT_SIGNING_ALGORITHMS, OA
 _JWKS_CACHE_TTL_S = 5 * 60
 _JWKS_CACHE_MAX_ENTRIES = 500
 _JWKS_FETCH_TIMEOUT_S = 5
-_MAX_JWKS_RESPONSE_BYTES = 64 * 1024
+#: TS b39c50f98 client-jwks.ts: an inline or fetched client key set stays this small
+MAX_CLIENT_JWKS_KEYS = 100
+MAX_CLIENT_JWKS_BYTES = 64 * 1024
+_MAX_JWKS_RESPONSE_BYTES = MAX_CLIENT_JWKS_BYTES
+#: TS ``MAX_CLIENT_ID_LENGTH`` (utils/index.ts)
+MAX_CLIENT_ID_LENGTH = 255
+_TOO_LARGE = "jwks must not exceed 64 KiB"
+_NOT_A_JWK_SET = "jwks must be an RFC 7517 JWK Set object with a non-empty keys array"
 _JSON_CONTENT_TYPE = re.compile(r"^application/(?:[-\w.]+\+)?json\s*(?:;|$)", re.IGNORECASE)
 
 #: ``{cache key: (jwks, fetched_at)}`` shared per process.
@@ -88,10 +95,15 @@ def validate_public_client_jwks(value: Any) -> dict[str, Any]:
     keys usable for ``private_key_jwt``. Returns ``{valid, jwks}`` or ``{valid, error}``."""
     keys = value.get("keys") if isinstance(value, dict) else None
     if not isinstance(keys, list) or not keys:
-        return {
-            "valid": False,
-            "error": "jwks must be an RFC 7517 JWK Set object with a non-empty keys array",
-        }
+        return {"valid": False, "error": _NOT_A_JWK_SET}
+    if len(keys) > MAX_CLIENT_JWKS_KEYS:
+        return {"valid": False, "error": "jwks must contain at most 100 keys"}
+    try:
+        serialized = json.dumps(value, separators=(",", ":"), ensure_ascii=False)
+    except (TypeError, ValueError):
+        return {"valid": False, "error": _TOO_LARGE}
+    if len(serialized.encode()) > MAX_CLIENT_JWKS_BYTES:
+        return {"valid": False, "error": _TOO_LARGE}
     for key in keys:
         if not isinstance(key, dict):
             return {
@@ -179,8 +191,19 @@ async def _fetch_client_jwks(ctx: Ctx, client: dict[str, Any]) -> dict[str, Any]
     """TS ``fetchClientJwks``: inline ``jwks`` first, else the cached ``jwksUri`` set. A failed
     refresh serves a stale entry for up to twice the TTL, then fails closed."""
     if client.get("jwks"):
+        # TS b39c50f98: a stored set that is too big or malformed is the client's fault
         jwks = client["jwks"]
-        return json.loads(jwks) if isinstance(jwks, str) else jwks
+        if isinstance(jwks, str):
+            if len(jwks.encode()) > MAX_CLIENT_JWKS_BYTES:
+                raise _invalid_client(_TOO_LARGE)
+            try:
+                jwks = json.loads(jwks)
+            except ValueError:
+                raise _invalid_client(_NOT_A_JWK_SET) from None
+        result = validate_public_client_jwks(jwks)
+        if not result["valid"]:
+            raise _invalid_client(result["error"])
+        return result["jwks"]
     jwks_uri = client.get("jwksUri")
     if not jwks_uri:
         raise _invalid_client("client has no JWKS configured")
@@ -329,12 +352,18 @@ async def verify_client_assertion(
         unverified = pyjwt.decode(client_assertion, options={"verify_signature": False})
     except Exception:
         raise _invalid_client("malformed client assertion: invalid JWT payload") from None
-    client_id = unverified.get("sub") or unverified.get("iss")
-    if not client_id:
-        raise _invalid_client(
-            "client assertion must contain sub or iss claim identifying the client"
-        )
-    if client_id_hint and client_id_hint != client_id:
+    # TS b39c50f98: both claims, equal, non-empty strings of a client_id's size, checked
+    # before the lookup so nothing else reaches the database
+    sub, iss = unverified.get("sub"), unverified.get("iss")
+    if not (
+        isinstance(sub, str)
+        and isinstance(iss, str)
+        and 0 < len(sub) <= MAX_CLIENT_ID_LENGTH
+        and sub == iss
+    ):
+        raise _invalid_client("client assertion must contain matching non-empty sub and iss claims")
+    client_id = sub
+    if client_id_hint is not None and client_id_hint != client_id:
         raise _invalid_client("client_id in body does not match assertion sub/iss")
 
     client = await get_client(ctx, opts, client_id)
