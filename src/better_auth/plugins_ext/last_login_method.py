@@ -47,6 +47,10 @@ def _default_resolve_method(path: str, params: dict[str, str]) -> str | None:
         return "magic-link"
     if path == "/sign-in/email-otp":
         return "email-otp"
+    if path == "/sign-in/username":  # TS b15d1a705
+        return "username"
+    if path == "/sign-in/phone-number":
+        return "phone-number"
     return None
 
 

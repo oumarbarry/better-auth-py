@@ -65,6 +65,7 @@ _LINK_OR_VERIFY_PREFIXES = (
     "/passkey/verify-authentication",
     "/phone-number/verify",
     "/verify-email",
+    "/siwe/verify",  # TS bd4a281c0
 )
 
 

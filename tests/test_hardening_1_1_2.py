@@ -1269,3 +1269,42 @@ async def test_session_token_responses_are_marked_no_store():
             assert r.status_code == 200, (path, r.text)
             assert r.headers.get("cache-control") == "no-store", path
             assert r.headers.get("pragma") == "no-cache", path
+
+
+# --- sign-in paths the plugins missed ----------------------------------------------------
+
+
+def test_last_login_method_names_username_and_phone_number_sign_ins():
+    from better_auth.plugins_ext.last_login_method import _default_resolve_method
+
+    assert _default_resolve_method("/sign-in/username", {}) == "username"
+    assert _default_resolve_method("/sign-in/phone-number", {}) == "phone-number"
+
+
+async def test_a_siwe_sign_in_links_the_anonymous_user_away():
+    from better_auth.plugins_ext.anonymous import AnonymousPlugin
+    from better_auth.plugins_ext.siwe import SiwePlugin
+    from conftest import make_auth
+
+    nonce = "A1b2C3d4E5f6G7h8J"
+    message = (
+        "example.com wants you to sign in with your Ethereum account:\n"
+        "0x000000000000000000000000000000000000dEaD\n\nSign in.\n\n"
+        "URI: https://example.com\nVersion: 1\nChain ID: 1\n"
+        f"Nonce: {nonce}\nIssued At: 2024-01-01T00:00:00.000Z"
+    )
+
+    async def get_nonce():
+        return nonce
+
+    async def verify_message(args):
+        return True
+
+    siwe = SiwePlugin(domain="example.com", get_nonce=get_nonce, verify_message=verify_message)
+    auth = make_auth(plugins=[AnonymousPlugin(), siwe])
+    async with make_client(auth) as client:
+        anon = (await client.post("/api/auth/sign-in/anonymous", json={})).json()["user"]["id"]
+        await client.post("/api/auth/siwe/nonce", json={})
+        r = await client.post("/api/auth/siwe/verify", json={"message": message, "signature": "s"})
+        assert r.status_code == 200, r.text
+    assert await auth.adapter.find_one("user", [Where("id", anon)]) is None
