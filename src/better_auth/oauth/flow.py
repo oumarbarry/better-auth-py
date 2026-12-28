@@ -90,7 +90,7 @@ def _token_fields(ctx: Ctx, tokens: OAuthTokens) -> dict[str, Any]:
     return {
         "accessToken": _encrypt(ctx, tokens.access_token),
         "refreshToken": _encrypt(ctx, tokens.refresh_token),
-        "idToken": tokens.id_token,
+        "idToken": _encrypt(ctx, tokens.id_token),
         "accessTokenExpiresAt": tokens.access_token_expires_at,
         "refreshTokenExpiresAt": tokens.refresh_token_expires_at,
         # TS callback.ts:262-266 stores ``tokens.scopes?.join(",")``
@@ -1410,7 +1410,7 @@ async def refresh_token(ctx: Ctx) -> AuthResponse:
             "accessTokenExpiresAt": tokens.access_token_expires_at,
             "refreshTokenExpiresAt": tokens.refresh_token_expires_at
             or account.get("refreshTokenExpiresAt"),
-            "idToken": tokens.id_token or account.get("idToken"),
+            "idToken": _encrypt(ctx, tokens.id_token) or account.get("idToken"),
             "updatedAt": utcnow(),
         },
         ctx=ctx,
@@ -1426,7 +1426,7 @@ async def refresh_token(ctx: Ctx) -> AuthResponse:
             "refreshTokenExpiresAt": tokens.refresh_token_expires_at
             or account.get("refreshTokenExpiresAt"),
             "scope": scope,
-            "idToken": tokens.id_token or account.get("idToken"),
+            "idToken": tokens.id_token or _decrypt(ctx, account.get("idToken")),
             "providerId": account["providerId"],
             # TS v1.7.6 account.ts:942-943: the Better Auth account row id
             "accountId": account["id"],
@@ -1455,7 +1455,7 @@ async def _valid_access_token(ctx: Ctx, account: dict[str, Any], provider: Provi
                 else account.get("refreshToken"),
                 "refreshTokenExpiresAt": new_tokens.refresh_token_expires_at
                 or account.get("refreshTokenExpiresAt"),
-                "idToken": new_tokens.id_token or account.get("idToken"),
+                "idToken": _encrypt(ctx, new_tokens.id_token) or account.get("idToken"),
                 "updatedAt": utcnow(),
             },
             ctx=ctx,
@@ -1469,7 +1469,8 @@ async def _valid_access_token(ctx: Ctx, account: dict[str, Any], provider: Provi
         if new_tokens
         else account.get("accessTokenExpiresAt"),
         "scopes": parse_stored_scopes(account.get("scope")),
-        "idToken": (new_tokens.id_token if new_tokens else None) or account.get("idToken"),
+        "idToken": (new_tokens.id_token if new_tokens else None)
+        or _decrypt(ctx, account.get("idToken")),
     }
 
 

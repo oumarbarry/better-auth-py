@@ -34,6 +34,9 @@ from .oauth import (
     sign_in_social,
 )
 from .oauth.flow import (
+    _decrypt as decrypt_oauth_token,
+)
+from .oauth.flow import (
     _valid_access_token,
     account_selection,
     parse_stored_scopes,
@@ -358,7 +361,7 @@ async def _provider_logout_url(ctx: Ctx, user_id: str, body: dict[str, Any]) -> 
         create = providers[account["providerId"]].create_end_session_url
         try:
             url = create(
-                id_token=account.get("idToken"),
+                id_token=decrypt_oauth_token(ctx, account.get("idToken")),
                 post_logout_redirect_uri=post_logout,
                 state=body.get("state"),
             )
