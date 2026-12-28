@@ -517,7 +517,7 @@ class TwoFactorPlugin(Plugin):
 
     async def _verify_two_factor(self, ctx: Ctx) -> _Challenge:
         auth = self.auth
-        result = await ctx.get_authoritative_session()
+        result = await ctx.get_authoritative_session(allow_outside_store=True)
         if result is not None and result.get("session"):
             user = result["user"]
             key = f"{user['id']}!{result['session']['id']}"
@@ -558,7 +558,7 @@ class TwoFactorPlugin(Plugin):
 
     async def _route_enable(self, ctx: Ctx) -> AuthResponse:
         # Enabling replaces the session, so a cached cookie must not outlive a revocation.
-        result = await ctx.require_authoritative_session()
+        result = await ctx.require_authoritative_session(allow_outside_store=True)
         user = result["user"]
         body = ctx.body()
         await self._require_password(user["id"], body.get("password"), self.allow_passwordless)
@@ -574,10 +574,7 @@ class TwoFactorPlugin(Plugin):
         async def enable_user() -> list[str]:
             updated = await self.auth.internal.update_user(user["id"], {"twoFactorEnabled": True})
             assert updated is not None
-            _new_session, cookies = await create_session(
-                self.auth, updated["id"], ctx.request, remember_me=True, user=updated, ctx=ctx
-            )
-            await self.auth.internal.delete_session(result["session"]["token"])
+            _new_session, cookies = await self._replace_session(ctx, result["session"], updated)
             return cookies
 
         cookies: list[str] = []
@@ -619,7 +616,7 @@ class TwoFactorPlugin(Plugin):
     async def _route_disable(self, ctx: Ctx) -> AuthResponse:
         # Sensitive: a DB-backed (cache-bypassing) session so a replayed cookie-cache
         # payload cannot authorize it.
-        result = await ctx.require_authoritative_session()
+        result = await ctx.require_authoritative_session(allow_outside_store=True)
         user = result["user"]
         body = ctx.body()
         await self._require_password(user["id"], body.get("password"), self.allow_passwordless)
@@ -627,10 +624,7 @@ class TwoFactorPlugin(Plugin):
         updated = await self.auth.internal.update_user(user["id"], {"twoFactorEnabled": False})
         assert updated is not None
         await self.auth.adapter.delete_many(self.table, [Where("userId", updated["id"])])
-        _new_session, cookies = await create_session(
-            self.auth, updated["id"], ctx.request, remember_me=True, user=updated, ctx=ctx
-        )
-        await self.auth.internal.delete_session(result["session"]["token"])
+        _new_session, cookies = await self._replace_session(ctx, result["session"], updated)
 
         resp = AuthResponse(body={"status": True})
         for cookie in cookies:
@@ -667,6 +661,19 @@ class TwoFactorPlugin(Plugin):
             period=self._totp_period,
         )
         return AuthResponse(body={"totpURI": uri})
+
+    async def _replace_session(
+        self, ctx: Ctx, old: dict[str, Any], user: dict[str, Any]
+    ) -> tuple[dict[str, Any], list[str]]:
+        """A fresh session in place of ``old`` after 2FA changes. A session built from an
+        API key has no row to replace and must not turn into one (TS 9ec7f6cf1)."""
+        if ctx._session_outside_store:
+            return old, []
+        session, cookies = await create_session(
+            self.auth, user["id"], ctx.request, remember_me=True, user=user, ctx=ctx
+        )
+        await self.auth.internal.delete_session(old["token"])
+        return session, cookies
 
     async def _claim_totp_step(self, two_factor_id: str, user_id: str, step: int) -> bool:
         """Record that a TOTP step was used; False when it already was, so each code
@@ -767,10 +774,7 @@ class TwoFactorPlugin(Plugin):
                     user["id"], {"twoFactorEnabled": True}
                 )
                 assert updated is not None
-                new_session, cookies = await create_session(
-                    self.auth, user["id"], ctx.request, remember_me=True, user=updated, ctx=ctx
-                )
-                await self.auth.internal.delete_session(active["token"])
+                new_session, cookies = await self._replace_session(ctx, active, updated)
                 # Mark verified only after all session ops succeed (retry-safe).
                 await self.auth.adapter.update(
                     self.table, [Where("id", tf["id"])], {"verified": True}
@@ -843,15 +847,7 @@ class TwoFactorPlugin(Plugin):
                     challenge.user["id"], {"twoFactorEnabled": True}
                 )
                 assert updated is not None
-                new_session, cookies = await create_session(
-                    self.auth,
-                    challenge.user["id"],
-                    ctx.request,
-                    remember_me=True,
-                    user=updated,
-                    ctx=ctx,
-                )
-                await self.auth.internal.delete_session(active["token"])
+                new_session, cookies = await self._replace_session(ctx, active, updated)
                 resp = AuthResponse(
                     body={
                         "token": new_session["token"],

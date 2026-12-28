@@ -162,6 +162,9 @@ async def set_session_cookies(
     token cookie plus the cookie cache rebuilt from the current session and user."""
     from .cookie_cache import set_cookie_cache_async
 
+    # An API key is checked on every request; a cookie would outlive the key (TS 9ec7f6cf1).
+    if request.session_outside_store:
+        return []
     cookies = [refresh_session_cookie(auth, request, session["token"])]
     dont_remember = cookie_name(auth, "dont_remember") in request.cookies()
     cache_cookie = await set_cookie_cache_async(auth, session, user, dont_remember)

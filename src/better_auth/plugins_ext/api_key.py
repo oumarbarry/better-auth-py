@@ -405,7 +405,11 @@ class ApiKeyPlugin(Plugin):
         return await self._create(ctx, body, server=True)
 
     async def _route_create(self, ctx: Ctx) -> AuthResponse:
-        return AuthResponse(body=await self._create(ctx, ctx.body(_BODY_TYPES), server=False))
+        # the response carries the key in clear: no cache may keep it (TS 352503768)
+        return AuthResponse(
+            body=await self._create(ctx, ctx.body(_BODY_TYPES), server=False),
+            headers=[("cache-control", "no-store"), ("pragma", "no-cache")],
+        )
 
     async def _create(self, ctx: Ctx, body: dict[str, Any], *, server: bool) -> dict[str, Any]:
         opts = self._resolve_config(body.get("configId"))
@@ -931,7 +935,8 @@ class ApiKeyPlugin(Plugin):
         return _strip_key(new_row)
 
     async def _route_delete(self, ctx: Ctx) -> AuthResponse:
-        session = await ctx.require_session()
+        # like create and update: the stored session, never a cached or key-built one
+        session = await ctx.require_authoritative_session()
         if session["user"].get("banned") is True:
             raise APIError(401, "USER_BANNED", API_KEY_ERROR_CODES["USER_BANNED"])
         body = ctx.body(_BODY_TYPES)

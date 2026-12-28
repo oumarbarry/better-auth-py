@@ -73,6 +73,9 @@ class AuthRequest:
     #: absolute request URL (scheme, host, path, query) when the integration knows it;
     #: TS reads ``request.url`` for the same-origin inference in the origin check
     url: str | None = None
+    #: True when a plugin built the session itself (an API key, checked on each
+    #: request): such a session gets no session cookies.
+    session_outside_store: bool = False
 
     def cookies(self) -> dict[str, str]:
         """The request's cookies. Not ``http.cookies.SimpleCookie``: it stops at the first
@@ -144,8 +147,15 @@ class Ctx:
     _body: dict[str, Any] | None = None
     _session: Any = None
     _session_loaded: bool = False
-    #: True when a plugin built the session itself (an API key, checked on each request)
-    _session_outside_store: bool = False
+
+    @property
+    def _session_outside_store(self) -> bool:
+        """True when a plugin built the session itself (an API key)."""
+        return self.request.session_outside_store
+
+    @_session_outside_store.setter
+    def _session_outside_store(self, value: bool) -> None:
+        self.request.session_outside_store = value
 
     @property
     def adapter(self):
@@ -177,20 +187,29 @@ class Ctx:
             self._session_loaded = True
         return self._session
 
-    async def get_authoritative_session(self) -> dict[str, Any] | None:
+    async def get_authoritative_session(
+        self, *, allow_outside_store: bool = False
+    ) -> dict[str, Any] | None:
         """The session read from the database, never from the cookie cache (TS v1.7.30
         ``getAuthoritativeSessionFromCtx``): for changes to a sign-in method, where a
-        session revoked a minute ago must not pass."""
-        if not self._session_outside_store:
-            from .session import get_session
+        session revoked a minute ago must not pass.
 
-            self._session, _cookies = await get_session(self.auth, self.request, disable_cache=True)
-            self._session_loaded = True
+        A session a plugin built without a stored row (an API key) has nothing to
+        re-read: it is refused unless ``allow_outside_store`` (TS 60d9eeb87).
+        """
+        if self._session_outside_store:
+            return self._session if allow_outside_store else None
+        from .session import get_session
+
+        self._session, _cookies = await get_session(self.auth, self.request, disable_cache=True)
+        self._session_loaded = True
         return self._session
 
-    async def require_authoritative_session(self) -> dict[str, Any]:
+    async def require_authoritative_session(
+        self, *, allow_outside_store: bool = False
+    ) -> dict[str, Any]:
         """:meth:`require_session` on the database's answer."""
-        result = await self.get_authoritative_session()
+        result = await self.get_authoritative_session(allow_outside_store=allow_outside_store)
         if result is None:
             raise APIError(401, "UNAUTHORIZED")
         return result

@@ -515,8 +515,12 @@ class JWTPlugin(Plugin):
         return AuthResponse(body=await self._jwks_body())
 
     async def _route_token(self, ctx: Ctx) -> AuthResponse:
-        session = await ctx.require_session()  # TS sessionMiddleware -> 401 when unauthenticated
-        return AuthResponse(body={"token": await self._get_jwt_token(session)})
+        # a JWT outlives the session: sign only a session the store still holds (60d9eeb87)
+        session = await ctx.require_authoritative_session(allow_outside_store=True)
+        return AuthResponse(
+            body={"token": await self._get_jwt_token(session)},
+            headers=[("cache-control", "no-store"), ("pragma", "no-cache")],
+        )
 
     # --- set-auth-jwt after-hook (TS hooks.after on /get-session) ---------------------
 
@@ -532,6 +536,13 @@ class JWTPlugin(Plugin):
         # /get-session body IS the resolved {session, user} (TS ctx.context.session), or None.
         session = response.body
         if not (isinstance(session, dict) and session.get("session")):
+            return None
+        # An answer from the cookie cache may be a session revoked since: still returned,
+        # but not signed into a JWT (60d9eeb87).
+        if (
+            self.auth.session_options.cookie_cache.enabled
+            and await ctx.get_authoritative_session(allow_outside_store=True) is None
+        ):
             return None
         token = await self._get_jwt_token(session)
         response.headers.append(("set-auth-jwt", token))

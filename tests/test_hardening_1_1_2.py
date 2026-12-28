@@ -180,3 +180,90 @@ def test_wildcard_semantics_are_kept():
     assert matches_origin_pattern("https://ab.example.com", "https://a?.example.com")
     assert not matches_origin_pattern("https://abc.example.com", "https://a?.example.com")
     assert matches_origin_pattern("myapp://x/y", "myapp://**")
+
+
+# --- sensitive routes check the session in the store ------------------------------------
+
+
+def _provenance_auth():
+    from better_auth.config import CookieCache, SessionOptions
+    from better_auth.plugins_ext.api_key import ApiKeyPlugin
+    from better_auth.plugins_ext.jwt import JWTPlugin
+    from better_auth.plugins_ext.organization import OrganizationPlugin
+    from conftest import make_auth
+
+    return make_auth(
+        session=SessionOptions(cookie_cache=CookieCache(enabled=True, max_age=300)),
+        plugins=[
+            JWTPlugin(),
+            OrganizationPlugin(),
+            ApiKeyPlugin({"enable_session_for_api_keys": True}),
+        ],
+    )
+
+
+def _cookie_names(response):
+    return {h.split("=", 1)[0] for h in response.headers.get_list("set-cookie")}
+
+
+async def test_a_revoked_session_cannot_act_on_its_cookie_cache_alone():
+    auth = _provenance_auth()
+    async with make_client(auth) as client:
+        signup = await sign_up(client)
+        org = (
+            await client.post("/api/auth/organization/create", json={"name": "A", "slug": "a"})
+        ).json()
+        key = (await client.post("/api/auth/api-key/create", json={"name": "k"})).json()
+        await auth.adapter.delete_many("session", [Where("userId", signup["user"]["id"])])
+
+        cached = await client.get("/api/auth/get-session")
+        assert "set-auth-jwt" not in cached.headers
+        assert (await client.get("/api/auth/token")).status_code == 401
+        assert (await client.get("/api/auth/list-sessions")).status_code == 401
+        renamed = await client.post("/api/auth/update-user", json={"name": "x"})
+        assert renamed.status_code == 401
+        assert not _cookie_names(renamed) & {
+            "better-auth.session_token",
+            "better-auth.session_data",
+        }
+        assert (await client.post("/api/auth/update-session", json={})).status_code == 401
+        invite = await client.post(
+            "/api/auth/organization/invite-member",
+            json={"organizationId": org["id"], "email": "x@y.co", "role": "member"},
+        )
+        assert invite.status_code == 401
+        deleted = await client.post("/api/auth/api-key/delete", json={"keyId": key["id"]})
+        assert deleted.status_code == 401
+    user = await auth.adapter.find_one("user", [Where("id", signup["user"]["id"])])
+    assert user["name"] != "x"
+
+
+async def test_an_api_key_session_cannot_reach_session_credentials():
+    auth = _provenance_auth()
+    async with make_client(auth) as client:
+        await sign_up(client)
+        org = (
+            await client.post("/api/auth/organization/create", json={"name": "A", "slug": "a"})
+        ).json()
+        key = (await client.post("/api/auth/api-key/create", json={"name": "k"})).json()
+        other = (await client.post("/api/auth/api-key/create", json={"name": "o"})).json()
+    headers = {"x-api-key": key["key"]}
+    async with make_client(auth) as client:
+        assert (await client.get("/api/auth/list-sessions", headers=headers)).status_code == 401
+        invite = await client.post(
+            "/api/auth/organization/invite-member",
+            headers=headers,
+            json={"organizationId": org["id"], "email": "x@y.co", "role": "member"},
+        )
+        assert invite.status_code == 401
+        deleted = await client.post(
+            "/api/auth/api-key/delete", headers=headers, json={"keyId": other["id"]}
+        )
+        assert deleted.status_code == 401
+        # Allowed, but a key checked on every request gets no session cookies.
+        renamed = await client.post("/api/auth/update-user", headers=headers, json={"name": "y"})
+        assert renamed.status_code == 200, renamed.text
+        assert not _cookie_names(renamed) & {
+            "better-auth.session_token",
+            "better-auth.session_data",
+        }

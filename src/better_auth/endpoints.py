@@ -407,7 +407,8 @@ async def sign_out(ctx: Ctx) -> AuthResponse:
 
 
 async def list_sessions(ctx: Ctx) -> AuthResponse:
-    result = await ctx.require_session()
+    # lists every session token: a revoked cached session or an API key must not (60d9eeb87)
+    result = await ctx.require_authoritative_session()
     sessions = await ctx.adapter.find_many(
         "session",
         [Where("userId", result["user"]["id"]), Where("expiresAt", utcnow(), "gt")],
@@ -457,7 +458,8 @@ async def update_session(ctx: Ctx) -> AuthResponse:
     which is the 400 "No fields to update". This closes a privilege-escalation
     vector where a client could pre-write plugin-owned authority fields.
     """
-    result = await ctx.require_session()
+    # re-signs the session cookie: the cookie cache alone is not enough (60d9eeb87)
+    result = await ctx.require_authoritative_session(allow_outside_store=True)
     updates = ctx.auth.parse_session_input(ctx.body(), "update")
     if not updates:
         raise APIError(400, "BAD_REQUEST", "No fields to update")
@@ -486,7 +488,8 @@ async def update_user(ctx: Ctx) -> AuthResponse:
     error code is unreachable through this stack and is intentionally not
     duplicated here.
     """
-    result = await ctx.require_session()
+    # re-signs the session cookie: the cookie cache alone is not enough (60d9eeb87)
+    result = await ctx.require_authoritative_session(allow_outside_store=True)
     body = ctx.body()
     if body.get("email"):
         raise APIError(400, "EMAIL_CAN_NOT_BE_UPDATED", "Email can not be updated")

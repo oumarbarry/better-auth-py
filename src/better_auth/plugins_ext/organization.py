@@ -1513,7 +1513,8 @@ class OrganizationPlugin(Plugin):
         )
 
     async def _invite_member(self, ctx: Ctx) -> AuthResponse:
-        session = await self._require_session(ctx)
+        # sends a credential to someone else: not on a revoked cached session or API key
+        session = await ctx.require_authoritative_session()
         user = session["user"]
         body = ctx.body(_BODY_TYPES)
         org_id = body.get("organizationId") or session["session"].get("activeOrganizationId")
