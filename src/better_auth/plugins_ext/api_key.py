@@ -34,7 +34,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from ..access_control import role as make_role
-from ..adapters.base import Where
+from ..adapters.base import NO_LIMIT, Where
 from ..crypto import default_key_hasher, generate_random_string
 from ..ip import get_request_ip
 from ..plugins import HookSet, Plugin, PluginHook, Route
@@ -964,7 +964,11 @@ class ApiKeyPlugin(Plugin):
         reference_id = organization_id or session["user"]["id"]
         expected_ref_type = "organization" if organization_id else "user"
 
-        rows = await ctx.adapter.find_many("apikey", [Where("referenceId", reference_id)])
+        # ponytail: every key of the reference, then filter and page in memory (the config
+        # match is not a query); page in the query if one owner holds thousands of keys
+        rows = await ctx.adapter.find_many(
+            "apikey", [Where("referenceId", reference_id)], limit=NO_LIMIT
+        )
 
         def keep(row: dict[str, Any]) -> bool:
             key_cfg = self._config_for_key(row.get("configId"))

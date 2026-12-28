@@ -1959,3 +1959,19 @@ async def test_sso_lists_the_providers_of_every_org_the_user_administers():
         )
         providers = (await client.get("/api/auth/sso/providers")).json()["providers"]
     assert sorted(p["providerId"] for p in providers) == ["a", "b"]
+
+
+async def test_list_api_keys_counts_and_pages_over_every_key():
+    from better_auth.plugins_ext.api_key import ApiKeyPlugin
+
+    auth = _capped(plugins=[ApiKeyPlugin()])
+    async with make_client(auth) as client:
+        await sign_up(client)
+        ids = []
+        for name in ("a", "b"):
+            r = await client.post("/api/auth/api-key/create", json={"name": name})
+            ids.append(r.json()["id"])
+        body = (await client.get("/api/auth/api-key/list")).json()
+        assert body["total"] == len(body["apiKeys"]) == 2, body
+        body = (await client.get("/api/auth/api-key/list?limit=1&offset=1")).json()
+        assert body["total"] == 2 and [k["id"] for k in body["apiKeys"]] == ids[1:], body
