@@ -539,9 +539,14 @@ async def update_session(ctx: Ctx) -> AuthResponse:
     )
     if new_session is None:
         if written is None or not ctx._session_outside_store:
-            # ours: TS signs the request's values into the cookie when a hook vetoes. A
-            # veto, or a stored session gone mid-request, answers as update-user does.
-            raise APIError(400, "FAILED_TO_UPDATE_SESSION", "Failed to update session")
+            # TS v1.7.30 update-session.ts:88-94: no stored row means revoked (or vetoed):
+            # clear the cookies and fail closed rather than sign the request's values.
+            raise APIError(
+                401,
+                "FAILED_TO_GET_SESSION",
+                "Failed to get session",
+                headers=[("set-cookie", c) for c in delete_session_cookies(ctx.auth)],
+            )
         # a session with no stored row (an API key): what the hooks let through
         new_session = {**result["session"], **written}
     response = AuthResponse(body={"session": ctx.auth.parse_session_output(new_session)})

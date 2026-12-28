@@ -1557,9 +1557,11 @@ async def test_a_vetoed_update_session_signs_nothing():
     async with make_client(auth) as client:
         await sign_up(client)
         r = await client.post("/api/auth/update-session", json={"role": "admin"})
-        assert r.status_code == 400 and r.json()["code"] == "FAILED_TO_UPDATE_SESSION", r.text
-        got = (await client.get("/api/auth/get-session")).json()
-    assert got["session"].get("role") is None
+        assert r.status_code == 401 and r.json()["code"] == "FAILED_TO_GET_SESSION", r.text
+        # TS clears the cookies: the client is signed out, nothing refused was signed
+        assert (await client.get("/api/auth/get-session")).json() is None
+    stored = await auth.adapter.find_many("session")
+    assert all(row.get("role") is None for row in stored)
 
 
 async def test_jwt_keys_past_the_first_page_sign_verify_and_publish():
