@@ -503,13 +503,15 @@ class InternalAdapter:
         return user
 
     async def reset_credential_password(
-        self, user_id: str, password_hash: str, revoke: bool
-    ) -> None:
+        self, user_id: str, password_hash: str, revoke: bool, *, verify_email: bool = False
+    ) -> dict[str, Any] | None:
         """Set the credential password after a reset (TS v1.7.30 utils/password.ts
         ``resetCredentialPassword``). One transaction, sessions first: a failure never
-        leaves a new password next to sessions that should be gone."""
+        leaves a new password next to sessions that should be gone. ``verify_email`` marks
+        the address verified in the same transaction and returns the updated user (TS
+        9488e7acc, email OTP reset)."""
 
-        async def write(tx: InternalAdapter) -> None:
+        async def write(tx: InternalAdapter) -> dict[str, Any] | None:
             if revoke:
                 await tx.delete_user_sessions(user_id)
             account = await tx.adapter.find_one(
@@ -535,8 +537,11 @@ class InternalAdapter:
                 await tx.update_account(
                     account["id"], {"password": password_hash, "updatedAt": _now()}
                 )
+            if verify_email:
+                return await tx.update_user(user_id, {"emailVerified": True})
+            return None
 
-        await self.transaction(write)
+        return await self.transaction(write)
 
     async def update_user(self, user_id: str, data: dict[str, Any]) -> dict[str, Any] | None:
         return await self._update("user", [Where("id", user_id)], data, custom_fn=None)

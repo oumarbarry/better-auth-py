@@ -406,6 +406,11 @@ class EmailOTPPlugin(Plugin):
         if user is None:
             # safe to leak existence: the caller already holds a valid OTP
             raise APIError(400, "USER_NOT_FOUND", "User not found")
+        if user["emailVerified"]:
+            # TS 92132d81c: a leftover code must not sign in an account already verified
+            return AuthResponse(
+                body={"status": True, "token": None, "user": self.auth.parse_user_output(user)}
+            )
         cfg = self.auth.email_verification
         before = getattr(cfg, "before_email_verification", None)
         if before is not None:
@@ -537,13 +542,16 @@ class EmailOTPPlugin(Plugin):
         password_hash = await self.auth.hash_password_checked(body["password"], ctx.request.path)
         await self._atomic_verify(identifier, body["otp"])
         cfg = self.auth.email_and_password
-        await self.auth.internal.reset_credential_password(
-            user["id"], password_hash, cfg.revoke_sessions_on_password_reset
+        # TS 9488e7acc: the reset proves the inbox, so the email is verified in the same
+        # transaction and the callback gets the user as stored afterwards
+        updated = await self.auth.internal.reset_credential_password(
+            user["id"],
+            password_hash,
+            cfg.revoke_sessions_on_password_reset,
+            verify_email=not user["emailVerified"],
         )
         if cfg.on_password_reset is not None:
-            await cfg.on_password_reset({"user": user}, ctx.request)
-        if not user["emailVerified"]:
-            await self.auth.internal.update_user(user["id"], {"emailVerified": True})
+            await cfg.on_password_reset({"user": updated or user}, ctx.request)
         return AuthResponse(body={"success": True})
 
     # --- change email (sensitive: authoritative, cache-bypassing session read) --------

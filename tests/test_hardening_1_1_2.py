@@ -1001,3 +1001,81 @@ async def test_a_reused_otp_consumed_during_the_resend_stays_consumed():
         assert first["status"] == 200
         replay = await client.post("/api/auth/sign-in/email-otp", json=sign_in)
         assert replay.status_code == 400, replay.text
+
+
+def _otp_auth(box, **kwargs):
+    from better_auth.plugins_ext.email_otp import EmailOTPPlugin
+    from conftest import make_auth
+
+    plugin = EmailOTPPlugin(send_verification_otp=lambda d, c=None: box.update(otp=d["otp"]))
+    return make_auth(plugins=[plugin], **kwargs)
+
+
+async def test_otp_password_reset_verifies_the_email_with_the_password():
+    from better_auth import EmailAndPassword
+
+    seen = []
+
+    async def on_reset(data, request):
+        seen.append(data["user"]["emailVerified"])
+
+    box = {}
+    failing = {"on": False}
+
+    def refuse(data, ctx=None):
+        if failing["on"] and "emailVerified" in data:
+            raise RuntimeError("database down")
+
+    auth = _otp_auth(
+        box,
+        email_and_password=EmailAndPassword(enabled=True, on_password_reset=on_reset),
+        database_hooks={"user": {"update": {"before": refuse}}},
+    )
+    reset = "/api/auth/email-otp/reset-password"
+    async with make_client(auth) as client:
+        await sign_up(client)
+        body = {"email": SIGNUP["email"]}
+        await client.post("/api/auth/email-otp/request-password-reset", json=body)
+        r = await client.post(reset, json={**body, "otp": box["otp"], "password": "new-pass-1234"})
+        assert r.status_code == 200, r.text
+        assert seen == [True]
+        await auth.adapter.update(
+            "user", [Where("email", SIGNUP["email"])], {"emailVerified": False}
+        )
+        failing["on"] = True
+        await client.post("/api/auth/email-otp/request-password-reset", json=body)
+        r = await client.post(reset, json={**body, "otp": box["otp"], "password": "other-pass-99"})
+        assert r.status_code == 500, r.text
+        # the password was not changed without the verification beside it
+        signed = await client.post(
+            "/api/auth/sign-in/email", json={**body, "password": "new-pass-1234"}
+        )
+        assert signed.status_code == 200, signed.text
+
+
+async def test_otp_verify_email_on_a_verified_account_does_nothing():
+    from better_auth import EmailVerification
+
+    box = {}
+    calls = []
+
+    async def before(user, request):
+        calls.append(user)
+
+    verification = EmailVerification(auto_sign_in_after_verification=True)
+    verification.before_email_verification = before  # ty: ignore[unresolved-attribute]
+    auth = _otp_auth(box, email_verification=verification)
+    async with make_client(auth) as client:
+        await sign_up(client)
+    await auth.adapter.update("user", [Where("email", SIGNUP["email"])], {"emailVerified": True})
+    async with make_client(auth) as client:
+        body = {"email": SIGNUP["email"], "type": "email-verification"}
+        await client.post("/api/auth/email-otp/send-verification-otp", json=body)
+        r = await client.post(
+            "/api/auth/email-otp/verify-email", json={"email": SIGNUP["email"], "otp": box["otp"]}
+        )
+        assert r.status_code == 200, r.text
+        assert r.json()["status"] is True and r.json()["token"] is None
+        assert r.json()["user"]["email"] == SIGNUP["email"]
+        assert "better-auth.session_token" not in client.cookies
+    assert calls == []
