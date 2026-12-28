@@ -40,3 +40,5 @@ jobs:
       - uses: astral-sh/setup-uv@v5
       - run: uv build
       - run: uvx twine check dist/*
+      # PyPI will refuse source archives with GNU tar headers; they must be pax.
+      - run: python3 -c "import glob,gzip,sys; bad=[f for f in glob.glob('dist/*.tar.gz') if b'ustar  \\0' in gzip.open(f).read()]; sys.exit(f'GNU tar headers in {bad}' if bad else 0)"

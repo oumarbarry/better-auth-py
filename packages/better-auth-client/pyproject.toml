@@ -35,7 +35,7 @@ Issues = "https://github.com/oumarbarry/better-auth-py/issues"
 Changelog = "https://github.com/oumarbarry/better-auth-py/blob/main/packages/better-auth-client/CHANGELOG.md"
 
 [build-system]
-requires = ["uv_build>=0.11.23,<0.12.0"]
+requires = ["uv_build>=0.13.0,<0.14.0"]
 build-backend = "uv_build"
 
 [tool.uv.build-backend]
