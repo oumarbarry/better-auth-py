@@ -30,7 +30,7 @@ from urllib.parse import parse_qsl, quote_plus, urlencode, urlsplit, urlunsplit
 
 import jwt as pyjwt
 
-from ...adapters.base import Where
+from ...adapters.base import NO_LIMIT, Where
 from ...crypto import generate_id, sign_value, unsign_value
 from ...session import build_cookie, cookie_name, delete_session_cookies, utcnow
 from ...types import AuthResponse, Ctx
@@ -75,14 +75,14 @@ async def prepare_backchannel_logout_plan(
     try:
         where = [Where("sessionId", session_id)]
         access_tokens, refresh_tokens = await asyncio.gather(
-            auth.adapter.find_many("oauthAccessToken", where),
-            auth.adapter.find_many("oauthRefreshToken", where),
+            auth.adapter.find_many("oauthAccessToken", where, limit=NO_LIMIT),
+            auth.adapter.find_many("oauthRefreshToken", where, limit=NO_LIMIT),
         )
         client_ids = {t["clientId"] for t in [*access_tokens, *refresh_tokens]}
         if not client_ids:
             return None
         clients = await auth.adapter.find_many(
-            "oauthClient", [Where("clientId", sorted(client_ids), "in")]
+            "oauthClient", [Where("clientId", sorted(client_ids), "in")], limit=len(client_ids)
         )
         # Logout Tokens are signed on the jwt plugin's JWKS: no delivery when it is disabled.
         eligible = (

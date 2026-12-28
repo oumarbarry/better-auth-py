@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import unquote
 
-from ...adapters.base import Where
+from ...adapters.base import NO_LIMIT, Where
 from ...session import utcnow
 from ...types import APIError, AuthResponse, Ctx
 from .resources import JWS_ALGORITHMS, assert_identifier_valid, invalidate_resource_cache
@@ -242,7 +242,7 @@ async def list_resources_endpoint(ctx: Ctx, opts: Any) -> list[dict[str, Any]]:
     """GET /admin/oauth2/resources (endpoints.ts:167)."""
     session = await ctx.get_session()
     await assert_resource_privileges(ctx, session, opts, "list")
-    return await ctx.adapter.find_many("oauthResource", []) or []
+    return await ctx.adapter.find_many("oauthResource", [], limit=NO_LIMIT) or []
 
 
 async def get_resource_endpoint(ctx: Ctx, opts: Any, identifier: str) -> dict[str, Any]:

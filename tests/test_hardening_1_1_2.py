@@ -1831,3 +1831,62 @@ async def test_accept_invitation_honours_a_membership_limit_of_zero():
             "/api/auth/organization/accept-invitation", json={"invitationId": inv["id"]}
         )
     assert r.json().get("code") == "ORGANIZATION_MEMBERSHIP_LIMIT_REACHED", r.text
+
+
+async def test_oauth_provider_reads_see_every_row():
+    from better_auth.plugins_ext.jwt import JWTPlugin
+    from better_auth.plugins_ext.oauth_provider import OAuthProviderPlugin
+    from better_auth.plugins_ext.oauth_provider.logout import prepare_backchannel_logout_plan
+    from better_auth.plugins_ext.oauth_provider.resources import (
+        _assert_client_linked_to_resources,
+        get_resource_custom_claims,
+        invalidate_resource_cache,
+    )
+    from better_auth.session import utcnow
+    from better_auth.types import AuthRequest, Ctx
+
+    plugin = OAuthProviderPlugin(login_page="/login", consent_page="/consent")
+    auth = _capped(plugins=[JWTPlugin(), plugin])
+    async with make_client(auth) as client:
+        uid = (await sign_up(client))["user"]["id"]
+        for n in ("1", "2"):
+            await auth.adapter.create(
+                "oauthClient",
+                {"clientId": f"c{n}", "userId": uid, "redirectUris": ["https://a.example/cb"]},
+            )
+            await auth.adapter.create(
+                "oauthConsent", {"clientId": f"c{n}", "userId": uid, "scopes": ["openid"]}
+            )
+            identifier = f"https://api{n}.example.com"
+            await auth.adapter.create(
+                "oauthResource",
+                {"identifier": identifier, "name": n, "customClaims": {f"k{n}": n}},
+            )
+            await auth.adapter.create(
+                "oauthClientResource", {"clientId": "c1", "resourceId": identifier}
+            )
+            for model in ("oauthAccessToken", "oauthRefreshToken"):
+                await auth.adapter.create(
+                    model,
+                    {
+                        "token": f"{model}{n}",
+                        "clientId": "c1",
+                        "sessionId": "s1",
+                        "userId": uid,
+                        "scopes": ["openid"],
+                        "expiresAt": utcnow(),
+                    },
+                )
+        assert len((await client.get("/api/auth/oauth2/get-clients")).json()) == 2
+        assert len((await client.get("/api/auth/oauth2/get-consents")).json()) == 2
+        cookie = "; ".join(f"{k}={v}" for k, v in client.cookies.items())
+    headers = {"origin": "http://testserver", "cookie": cookie}
+    ctx = Ctx(auth=auth, request=AuthRequest(method="GET", path="/x", headers=headers))
+    assert len(await plugin.admin_list_oauth_resources(ctx)) == 2
+    resources = ["https://api1.example.com", "https://api2.example.com"]
+    assert await get_resource_custom_claims(ctx, resources) == {"k1": "1", "k2": "2"}
+    await _assert_client_linked_to_resources(ctx, "c1", [{"identifier": r} for r in resources])
+    plan = await prepare_backchannel_logout_plan(auth, plugin, "s1", uid)
+    assert plan is not None
+    assert len(plan["accessTokenIds"]) == len(plan["refreshTokenIds"]) == 2
+    invalidate_resource_cache()

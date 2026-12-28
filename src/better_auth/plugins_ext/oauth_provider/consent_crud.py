@@ -11,7 +11,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
-from ...adapters.base import Where
+from ...adapters.base import NO_LIMIT, Where
 from ...session import utcnow
 from ...types import APIError, Ctx
 from .client_crud import get_client
@@ -44,7 +44,9 @@ async def get_consent_endpoint(ctx: Ctx, opts: Any) -> dict[str, Any]:
 
 async def get_consents_endpoint(ctx: Ctx, opts: Any) -> list[dict[str, Any]]:
     session = await _require_session(ctx)
-    return await ctx.adapter.find_many("oauthConsent", [Where("userId", session["user"]["id"])])
+    return await ctx.adapter.find_many(
+        "oauthConsent", [Where("userId", session["user"]["id"])], limit=NO_LIMIT
+    )
 
 
 async def delete_consent_endpoint(ctx: Ctx, opts: Any) -> None:

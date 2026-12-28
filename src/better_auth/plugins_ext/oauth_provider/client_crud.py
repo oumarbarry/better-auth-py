@@ -11,7 +11,7 @@ import inspect
 from datetime import datetime, timezone
 from typing import Any
 
-from ...adapters.base import Where
+from ...adapters.base import NO_LIMIT, Where
 from ...session import utcnow
 from ...types import APIError, AuthResponse, Ctx
 from .register import (
@@ -176,7 +176,7 @@ async def get_clients_endpoint(ctx: Ctx, opts: Any) -> list[dict[str, Any]] | No
         where = [Where("userId", session["user"]["id"])]
     else:
         raise APIError(400, "BAD_REQUEST", "either user_id or reference_id must be provided")
-    rows = await ctx.adapter.find_many("oauthClient", where)
+    rows = await ctx.adapter.find_many("oauthClient", where, limit=NO_LIMIT)
     return [_strip_secret(row) for row in rows]
 
 

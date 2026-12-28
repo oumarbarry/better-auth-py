@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urlsplit
 
-from ...adapters.base import Where
+from ...adapters.base import NO_LIMIT, Where
 from ...origin import is_trusted_origin
 from ...session import utcnow
 from ...types import APIError, AuthResponse, Ctx
@@ -862,7 +862,7 @@ async def persist_client_registration(
             {
                 link["resourceId"]
                 for link in await adapter.find_many(
-                    "oauthClientResource", [Where("clientId", client_id)]
+                    "oauthClientResource", [Where("clientId", client_id)], limit=NO_LIMIT
                 )
             }
             if resources
