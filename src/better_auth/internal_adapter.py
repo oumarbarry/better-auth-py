@@ -21,6 +21,7 @@ import inspect
 import json
 import logging
 import unicodedata
+import uuid
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -94,6 +95,45 @@ def _nfc(value: str) -> str:
 
 def _ttl_seconds(expires_ms: float, now_ms: float) -> int:
     return max(int((expires_ms - now_ms) // 1000), 0)
+
+
+def _deterministic_id_candidates(digest: bytes, generate_id: Any) -> tuple[str, str | None]:
+    """The ids a derived row may live under, in the order to try (TS
+    get-id-field.ts ``encodeDeterministicId``, and the reverted 9f92fda76
+    ``encodeDeterministicIdCandidates``): a uuid-shaped id when ids are uuids, else
+    base64url of the digest, then its first 36 characters for varchar(36) columns."""
+    if generate_id == "uuid":
+        b = bytearray(digest[:16])
+        b[6] = (b[6] & 0x0F) | 0x50
+        b[8] = (b[8] & 0x3F) | 0x80
+        return str(uuid.UUID(bytes=bytes(b))), None
+    full = b64url_encode_nopad(digest)
+    # a serial id column never holds a derived id
+    return full, (full[:36] if len(full) > 36 and generate_id != "serial" else None)
+
+
+_VALUE_TOO_LONG = {"1406", "2628", "8152", "22001"}  # MySQL, SQL Server x2, SQLSTATE
+
+
+def _is_value_too_long(error: BaseException) -> bool:
+    """Whether a write failed because a value is longer than its column (TS
+    core/db/errors.ts ``isValueTooLong``, reverted 9f92fda76). Follows SQLAlchemy's
+    ``.orig`` and the exception chain."""
+    seen: set[int] = set()
+    todo: list[Any] = [error]
+    while todo:
+        err = todo.pop()
+        if err is None or id(err) in seen:
+            continue
+        seen.add(id(err))
+        codes = [getattr(err, a, None) for a in ("pgcode", "sqlstate", "code", "errno")]
+        args = getattr(err, "args", ())
+        if args:
+            codes.append(args[0])
+        if any(str(c) in _VALUE_TOO_LONG for c in codes if c is not None):
+            return True
+        todo += [getattr(err, "orig", None), err.__cause__, err.__context__]
+    return False
 
 
 async def _maybe_await(value: Any) -> Any:
@@ -936,8 +976,9 @@ class InternalAdapter:
         the row. The memory adapter refuses a duplicate id too, so reservations hold
         there (TS's memory adapter does not, so TS is best-effort there).
         """
-        reservation_id = b64url_encode_nopad(
-            hashlib.sha256(("reserve:" + identifier).encode()).digest()
+        full_id, short_id = _deterministic_id_candidates(
+            hashlib.sha256(("reserve:" + identifier).encode()).digest(),
+            getattr(getattr(self.adapter, "advanced", None), "generate_id", True),
         )
         _, stored = await self._stored_identifier(identifier)
         if self.secondary_storage and not self.verification_store_in_database:
@@ -947,11 +988,12 @@ class InternalAdapter:
                 "verification values."
             )
         now = _now()
-        try:
+
+        async def create_marker(row_id: str) -> None:
             await self.adapter.create(
                 "verification",
                 {
-                    "id": reservation_id,
+                    "id": row_id,
                     "identifier": stored,
                     "value": value,
                     "expiresAt": expires_at,
@@ -960,10 +1002,36 @@ class InternalAdapter:
                 },
                 force_allow_id=True,
             )
-        except Exception:
-            if await self.adapter.find_one("verification", [Where("id", reservation_id)]):
-                return False
-            raise
+
+        async def marker_exists(row_id: str | None) -> bool:
+            return bool(row_id) and bool(
+                await self.adapter.find_one("verification", [Where("id", row_id)])
+            )
+
+        # TS 9f92fda76 (reverted upstream, so v1.7.32 still fails on MySQL): the full id
+        # is 43 characters and a varchar(36) id column (MySQL, SQL Server) refuses it.
+        # Such a column falls back to the first 36 characters; every other database
+        # keeps the full id, so markers still collide with rows earlier releases wrote.
+        if await marker_exists(short_id):
+            return False
+        reservation_id = full_id
+        try:
+            await create_marker(full_id)
+        except Exception as error:
+            if short_id and _is_value_too_long(error):
+                reservation_id = short_id
+                try:
+                    await create_marker(short_id)
+                except Exception:
+                    if await marker_exists(short_id):
+                        return False
+                    raise
+            else:
+                # a create error is ambiguous across adapters: confirm the duplicate
+                # by re-reading (non-strict MySQL truncates to the short id)
+                if await marker_exists(full_id) or await marker_exists(short_id):
+                    return False
+                raise
         if self.secondary_storage:
             ttl = _ttl_seconds(_dt_ms(expires_at), _now_ms())
             if ttl > 0:
