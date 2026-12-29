@@ -275,16 +275,18 @@ async def test_increment_one_set_only_and_mixed(adapter):
 
 async def test_concurrent_increments_lose_nothing(adapter):
     # TS v1.7.6 atomic-fallback.ts:178: the counter value is part of the CAS guard, so
-    # interleaved increments retry instead of overwriting each other.
+    # interleaved increments retry instead of overwriting each other. Ten callers outrun
+    # the fallback's five attempts, so a SQL dialect without RETURNING needs its own path
+    # (TS kysely-adapter.ts:931, MySQL locks the row with SELECT ... FOR UPDATE).
     await adapter.create("counter", {"key": "k", "count": 0})
     await asyncio.gather(
         *(
             adapter.increment_one("counter", [Where("key", "k")], increment={"count": 1})
-            for _ in range(4)
+            for _ in range(10)
         )
     )
     row = await adapter.find_one("counter", [Where("key", "k")])
-    assert row is not None and row["count"] == 4
+    assert row is not None and row["count"] == 10
 
 
 async def test_concurrent_consumers_get_one_row(adapter):

@@ -397,8 +397,8 @@ class SQLAlchemyAdapter(BaseAdapter):
 
     # --- native atomic methods (RETURNING dialects: PostgreSQL, SQLite >= 3.35) ---------
     # One statement bound to a single row picked by `where`, with `where` re-checked on
-    # the row it writes. Other dialects (MySQL, MariaDB: no same-table subquery in a
-    # write) use the shared guarded fallbacks.
+    # the row it writes. MySQL and MariaDB (no same-table subquery in a write) lock the
+    # row for increments and use the shared guarded fallback for consume.
 
     def _native(self, returning: bool) -> bool:
         return returning and self.engine.dialect.name in ("postgresql", "sqlite")
@@ -432,7 +432,8 @@ class SQLAlchemyAdapter(BaseAdapter):
         set: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         increment = check_increment(increment, set)
-        if not self._native(self.engine.dialect.update_returning):
+        locking = self.engine.dialect.name in ("mysql", "mariadb")
+        if not locking and not self._native(self.engine.dialect.update_returning):
             return await super().increment_one(model, where, increment, set)
         table = self._table(model)
         values: dict[str, Any] = {
@@ -440,12 +441,25 @@ class SQLAlchemyAdapter(BaseAdapter):
         }
         if set is not None:
             values.update({k: _to_storage(v) for k, v in self._in(model, set, "update").items()})
-        stmt = (
-            table.update()
-            .where(self._one_row(table, self._condition(table, where)))
-            .values(**values)
-            .returning(*table.c)
-        )
+        cond = self._condition(table, where)
+        if locking:
+            # TS kysely-adapter.ts:931 (v1.7.6): no UPDATE ... RETURNING, so lock the row with
+            # SELECT ... FOR UPDATE and update it in the same transaction. Concurrent callers
+            # wait on the lock instead of exhausting the compare-and-swap retries.
+            pk = table.c["id"]
+            pick = sa_select(pk).limit(1).with_for_update()
+            if cond is not None:
+                pick = pick.where(cond)
+            async with self._connection(write=True) as conn:
+                row_id = (await conn.execute(pick)).scalar()
+                if row_id is None:
+                    return None
+                guard = pk == row_id if cond is None else and_(pk == row_id, cond)
+                if not (await conn.execute(table.update().where(guard).values(**values))).rowcount:
+                    return None
+                row = (await conn.execute(table.select().where(pk == row_id))).first()
+            return self._row(model, row, None) if row is not None else None
+        stmt = table.update().where(self._one_row(table, cond)).values(**values).returning(*table.c)
         async with self._connection(write=True) as conn:
             row = (await conn.execute(stmt)).first()
         return self._row(model, row, None) if row is not None else None
