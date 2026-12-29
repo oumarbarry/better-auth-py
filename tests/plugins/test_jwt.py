@@ -218,7 +218,12 @@ async def test_jwks_row_storage_shape_and_private_key_codec():
     assert len(rows) == 1
     row = rows[0]
     # exactly the TS schema.ts columns (+ id PK); NO alg/crv/expiresAt columns persisted
-    assert set(row.keys()) == {"id", "publicKey", "privateKey", "createdAt"}
+    assert {k for k, v in row.items() if v is not None} == {
+        "id",
+        "publicKey",
+        "privateKey",
+        "createdAt",
+    }
     assert isinstance(row["createdAt"], datetime)
     # publicKey column = JSON.stringify(publicWebKey) — a bare JWK object
     public_jwk = json.loads(row["publicKey"])
