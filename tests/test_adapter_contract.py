@@ -103,7 +103,21 @@ async def test_update_bumps_updated_at(adapter):
     assert updated["updatedAt"] >= original
 
 
-# --- contract expansion (item 2) ---------------------------------------------
+async def test_fields_outside_the_schema_are_dropped(adapter):
+    # TS v1.7.6 factory.ts:212 transformInput copies schema fields only, so a key with
+    # no column never reaches the database (SQL would refuse it).
+    row = await _user(adapter, notAColumn="x")
+    assert "notAColumn" not in row
+    updated = await adapter.update(
+        "user", [Where("id", row["id"])], {"name": "Grace", "notAColumn": "y"}
+    )
+    assert updated is not None and updated["name"] == "Grace" and "notAColumn" not in updated
+    assert await adapter.update_many("user", [Where("id", row["id"])], {"notAColumn": "z"}) == 1
+    stored = await adapter.find_one("user", [Where("id", row["id"])])
+    assert stored is not None and "notAColumn" not in stored
+
+
+# --- contract expansion (item 2)---------------------------------------------
 
 
 async def test_count(adapter):

@@ -132,13 +132,16 @@ async def test_dcr_rejects_skip_consent_and_unsupported_grants():
         assert empty.json()["error"] == "invalid_client_metadata"
 
 
-async def test_client_secret_expiration_number_is_an_absolute_exp():
-    # toExpJWT: a number is the exp claim itself (register.ts:846).
+async def test_client_secret_expiration_is_not_stored():
+    # register.ts:1009 computes an expiry into `expiresAt`, but the oauthClient schema has
+    # no such column (schema.ts:4), so the adapter drops it (factory.ts:212) and the
+    # response reads the stored row: the secret never expires, and says so.
     auth = provider_auth(client_registration_client_secret_expiration=4102444800)
     async with make_client(auth) as client:
         await sign_up(client)
-        body = (await register(client, redirect_uris=[RP])).json()
-        assert body["client_secret_expires_at"] == 4102444800
+        response = await register(client, redirect_uris=[RP])
+        assert response.status_code == 201, response.text
+        assert response.json()["client_secret_expires_at"] == 0
 
 
 # --- confidential DCR without PKCE (a8200b297) ------------------------------------------

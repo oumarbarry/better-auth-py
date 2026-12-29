@@ -14,6 +14,7 @@ import pytest
 
 from better_auth import IPAddressOptions, Where
 from better_auth.crypto import default_key_hasher
+from better_auth.plugins_ext.admin import AdminPlugin
 from better_auth.plugins_ext.api_key import API_KEY_ERROR_CODES, ApiKeyPlugin
 from better_auth.plugins_ext.organization import OrganizationPlugin
 from better_auth.session import utcnow
@@ -360,7 +361,8 @@ async def test_update_client_cannot_set_server_only():
 
 
 async def test_delete_and_banned_gate():
-    auth = ak_auth()
+    # the banned column comes from the admin plugin; without it the update writes nothing
+    auth = make_auth(plugins=[ApiKeyPlugin(), AdminPlugin()])
     async with make_client(auth) as client:
         await sign_up(client)
         created = await client.post("/api/auth/api-key/create", json={"name": "a"})

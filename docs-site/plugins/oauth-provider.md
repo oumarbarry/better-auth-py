@@ -92,7 +92,7 @@ All options are keyword arguments of `OAuthProviderPlugin`.
 | `client_registration_default_resources` | `list[str] \| None` | `None` | Resources linked to every registered client. Every value must be in `resources`. |
 | `client_registration_allowed_resources` | `list[str] \| None` | `None` | Extra resources a registered client may request. Every value must be in `resources`. |
 | `client_registration_require_pkce` | `bool` | `True` | `False` lets confidential registered clients skip PKCE. |
-| `client_registration_client_secret_expiration` | `int \| str \| datetime \| None` | `None` | Expiry of dynamically registered client secrets. A duration string (`"30d"`) is added to the issue time. A number or `datetime` is the expiry time itself. |
+| `client_registration_client_secret_expiration` | `int \| str \| datetime \| None` | `None` | Kept for compatibility with TypeScript, where it has no effect: the `oauthClient` table has no column for a secret expiry, so dynamically registered secrets never expire and `client_secret_expires_at` is `0`. |
 | `client_privileges` | `callable \| None` | `None` | Gate for client management actions. |
 | `client_reference` | `callable \| None` | `None` | `(session) -> reference id` stored on created clients (for example an organization id). |
 | `allow_public_client_prelogin` | `bool` | `False` | Enable `/oauth2/public-client-prelogin`. |
