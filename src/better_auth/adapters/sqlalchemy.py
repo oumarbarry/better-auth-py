@@ -37,6 +37,7 @@ from sqlalchemy import (
 from sqlalchemy import (
     select as sa_select,
 )
+from sqlalchemy.dialects import mysql
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 from sqlalchemy.sql import ColumnElement
 
@@ -65,7 +66,12 @@ def _col_type(name: str, spec: Field) -> Any:
     if t == "boolean":
         return Boolean()
     if t == "datetime":
-        return DateTime()
+        # A bare MySQL DATETIME drops the milliseconds, so rows created in the same
+        # second no longer sort by time. TS get-migration.ts:903 uses timestamp(3), but
+        # MariaDB (and MySQL with explicit_defaults_for_timestamp off) gives the first
+        # TIMESTAMP column ON UPDATE CURRENT_TIMESTAMP: session.expiresAt would move on
+        # every update. DATETIME(3) stores the same values without that.
+        return DateTime().with_variant(mysql.DATETIME(fsp=3), "mysql", "mariadb")
     raise ValueError(f"Unknown field type {t!r}")
 
 
@@ -358,12 +364,17 @@ class SQLAlchemyAdapter(BaseAdapter):
             return
         table = self._table(model)
         cond = self._condition(table, where)
-        # single delete: bound to one row via a subquery on the primary key
+        # single delete: pick one primary key, then delete that row. A same-table
+        # subquery (``DELETE ... WHERE id IN (SELECT id ... LIMIT 1)``) is refused by
+        # MySQL and MariaDB (error 1235), which broke sign-out and every single delete.
         pk = table.c["id"]
-        inner = sa_select(pk).where(cond).limit(1) if cond is not None else sa_select(pk).limit(1)
-        stmt = table.delete().where(pk.in_(inner))
+        pick = sa_select(pk).limit(1)
+        if cond is not None:
+            pick = pick.where(cond)
         async with self._connection(write=True) as conn:
-            await conn.execute(stmt)
+            row_id = (await conn.execute(pick)).scalar()
+            if row_id is not None:
+                await conn.execute(table.delete().where(pk == row_id))
 
     async def delete_many(self, model: str, where: list[Where]) -> int:
         table = self._table(model)

@@ -8,6 +8,7 @@ options (item 6) and transactions (item 8).
 from __future__ import annotations
 
 import asyncio
+import os
 
 import pytest
 from sqlalchemy.ext.asyncio import create_async_engine
@@ -44,9 +45,18 @@ async def _make(kind: str, advanced: AdvancedDatabase | None = None):
         adapter = (MemoryAdapter if kind == "memory" else FallbackAdapter)(advanced=advanced)
         adapter.init(_SCHEMA)
         return adapter, None
-    engine = create_async_engine("sqlite+aiosqlite://", poolclass=StaticPool)
+    # BETTER_AUTH_TEST_SQL_URL runs the SQL cases on a real server, for example
+    # mysql+aiomysql://root:test@127.0.0.1:33306/ba (tables are dropped after each test)
+    url = os.environ.get("BETTER_AUTH_TEST_SQL_URL")
+    engine = (
+        create_async_engine(url)
+        if url
+        else create_async_engine("sqlite+aiosqlite://", poolclass=StaticPool)
+    )
     adapter = SQLAlchemyAdapter(engine, advanced=advanced)
     adapter.init(_SCHEMA)
+    async with engine.begin() as conn:
+        await conn.run_sync(adapter.metadata.drop_all)
     await adapter.create_tables()
     return adapter, engine
 
@@ -495,3 +505,14 @@ async def test_memory_committed_transaction_merges_with_concurrent_writes():
     assert emails == {"kept@example.com", "tx@example.com", "concurrent@example.com"}
     row = await adapter.find_one("user", [Where("id", kept["id"])])
     assert row is not None and row["name"] == "new"
+
+
+async def test_delete_removes_one_matching_row(adapter):
+    # MySQL refused the old ``DELETE ... WHERE id IN (SELECT ... LIMIT 1)`` (1235)
+    a = await _user(adapter, email="a@example.com", name="Same")
+    b = await _user(adapter, email="b@example.com", name="Same")
+    await adapter.delete("user", [Where("name", "Same")])
+    left = await adapter.find_many("user", [Where("name", "Same")])
+    assert len(left) == 1 and left[0]["id"] in (a["id"], b["id"])
+    await adapter.delete("user", [Where("id", left[0]["id"])])
+    assert await adapter.find_many("user", [Where("name", "Same")]) == []
