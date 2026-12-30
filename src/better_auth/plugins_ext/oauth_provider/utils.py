@@ -664,6 +664,33 @@ def normalize_timestamp_value(value: Any) -> datetime | None:
     return None
 
 
+async def get_consent_reference_id(opts: Any, context: dict[str, Any]) -> str | None:
+    """TS ``getConsentReferenceId`` (99cdfe7c2): ``postLogin.consentReferenceId``, with an
+    empty value meaning no reference."""
+    fn = (getattr(opts, "post_login", None) or {}).get("consentReferenceId")
+    if not fn:
+        return None
+    value = fn(context)
+    return (await value if inspect.isawaitable(value) else value) or None
+
+
+async def find_consent(
+    ctx: Ctx, client_id: str, user_id: str, reference_id: str | None
+) -> dict[str, Any] | None:
+    """TS ``findConsent`` (99cdfe7c2): the consent stored for exactly this reference. Without
+    one, only consent stored without a reference (null or empty) matches."""
+    where = [Where("clientId", client_id), Where("userId", user_id)]
+    if reference_id:
+        return await ctx.adapter.find_one(
+            "oauthConsent", [*where, Where("referenceId", reference_id)]
+        )
+    for empty in (None, ""):
+        found = await ctx.adapter.find_one("oauthConsent", [*where, Where("referenceId", empty)])
+        if found:
+            return found
+    return None
+
+
 async def find_active_session_id(ctx: Ctx, session_id: str | None) -> str | None:
     """TS ``findActiveSessionId``: the id when that session exists and has not expired."""
     if not session_id:

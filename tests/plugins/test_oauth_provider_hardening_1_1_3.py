@@ -493,3 +493,52 @@ async def test_public_client_prelogin_only_returns_the_signed_querys_client():
             "error": "invalid_client",
             "error_description": "client_id does not match the signed oauth_query",
         }
+
+
+# --- 99cdfe7c2: consent kept separate per reference -----------------------------------
+
+
+def _reference_auth(reference):
+    from test_oauth_provider_consent import provider_auth as consent_auth
+
+    return consent_auth(
+        post_login={
+            "page": "https://app.example.com/post-login",
+            "shouldRedirect": lambda _ctx: False,
+            "consentReferenceId": lambda _ctx: reference["value"],
+        }
+    )
+
+
+async def test_consent_without_reference_does_not_use_or_overwrite_an_org_consent():
+    from test_oauth_provider_consent import CONSENT as CONSENT_PAGE
+    from test_oauth_provider_consent import authorize_url, seed_client, user_id
+    from test_oauth_provider_consent import make_client as consent_client
+
+    reference = {"value": "org-1"}
+    auth = _reference_auth(reference)
+    await seed_client(auth, scopes=["openid"])
+    async with consent_client(auth) as client:
+        await sign_up(client)
+        uid = await user_id(auth)
+        await auth.adapter.create(
+            "oauthConsent",
+            {"clientId": "client-1", "userId": uid, "scopes": ["openid"], "referenceId": "org-1"},
+        )
+        # the org consent covers the org reference
+        res = await client.get(authorize_url(scope="openid"))
+        assert "code=" in res.headers["location"]
+
+        for value in (None, ""):
+            reference["value"] = value
+            res = await client.get(authorize_url(scope="openid"))
+            assert res.headers["location"].startswith(CONSENT_PAGE), value
+
+        query = res.headers["location"].split("?", 1)[1]
+        res = await client.post(
+            "/api/auth/oauth2/consent", json={"accept": True, "oauth_query": query}
+        )
+        assert "code=" in res.json()["url"]
+    rows = await auth.adapter.find_many("oauthConsent", [])
+    assert sorted((r["referenceId"] or "") for r in rows) == ["", "org-1"]
+    assert all(r["referenceId"] in ("org-1", None) for r in rows)

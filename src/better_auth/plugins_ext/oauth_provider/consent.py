@@ -35,7 +35,9 @@ from .claims import (
 from .signed_query import parse_query
 from .utils import (
     OAuthError,
+    find_consent,
     format_error_url,
+    get_consent_reference_id,
     is_session_fresh_for_signed_query,
     parse_prompt,
     remove_max_age_from_query,
@@ -142,24 +144,11 @@ async def consent_endpoint(ctx: Ctx, opts: Any, authorize: Any) -> Any:
         ctx.request.headers["accept"] = "application/json"
         return await authorize(ctx, search_params_to_query(pairs), {})
 
-    reference_id = None
-    post_login = getattr(opts, "post_login", None)
-    if post_login and post_login.get("consentReferenceId"):
-        reference_id = await _maybe_await(
-            post_login["consentReferenceId"](
-                {
-                    "user": session["user"],
-                    "session": session["session"],
-                    "scopes": requested_scopes or original_requested_scopes,
-                }
-            )
-        )
-
     scopes = requested_scopes or original_requested_scopes
-    where = [Where("clientId", client_id), Where("userId", session["user"]["id"])]
-    if reference_id:
-        where.append(Where("referenceId", reference_id))
-    found = await ctx.adapter.find_one("oauthConsent", where)
+    reference_id = await get_consent_reference_id(
+        opts, {"user": session["user"], "session": session["session"], "scopes": scopes}
+    )
+    found = await find_consent(ctx, client_id, session["user"]["id"], reference_id)
 
     now = datetime.fromtimestamp(int(utcnow().timestamp()), tz=timezone.utc)
     resources = [v for k, v in pairs if k == "resource"] or None

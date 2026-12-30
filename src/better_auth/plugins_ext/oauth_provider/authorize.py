@@ -41,7 +41,9 @@ from .token import _resource_issue
 from .utils import (
     OAuthError,
     client_allows_grant,
+    find_consent,
     format_error_url,
+    get_consent_reference_id,
     handle_redirect,
     is_loopback_ip,
     is_pkce_required,
@@ -669,13 +671,9 @@ async def authorize_endpoint(
             ctx, opts, query, "consent", session_id=session["session"]["id"]
         )
 
-    reference_id = None
-    if post_login and post_login.get("consentReferenceId"):
-        reference_id = await _maybe_await(
-            post_login["consentReferenceId"](
-                {"user": session["user"], "session": session["session"], "scopes": requested_scopes}
-            )
-        )
+    reference_id = await get_consent_reference_id(
+        opts, {"user": session["user"], "session": session["session"], "scopes": requested_scopes}
+    )
 
     auth_time = int(_created_at(session["session"]).timestamp() * 1000)
 
@@ -693,7 +691,7 @@ async def authorize_endpoint(
             resource=requested_resources,
         )
 
-    consent = await _find_consent(ctx, client["clientId"], session["user"]["id"], reference_id)
+    consent = await find_consent(ctx, client["clientId"], session["user"]["id"], reference_id)
     consented_claims = (consent or {}).get("requestedUserInfoClaims") or []
     consented_resources = (consent or {}).get("resources") or []
     # Re-prompt when a scope, a claims.userinfo name (e3125e872) or a resource (b4b086722) is
@@ -786,14 +784,3 @@ def _match_redirect_uri(registered_uris: list[str], requested: str | None) -> bo
         if without_port and _strip_loopback_redirect_port(registered) == without_port:
             return True
     return False
-
-
-async def _find_consent(
-    ctx: Ctx, client_id: str, user_id: str, reference_id: str | None
-) -> dict[str, Any] | None:
-    from ...adapters.base import Where
-
-    where = [Where("clientId", client_id), Where("userId", user_id)]
-    if reference_id:
-        where.append(Where("referenceId", reference_id))
-    return await ctx.adapter.find_one("oauthConsent", where)
