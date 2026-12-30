@@ -144,7 +144,8 @@ async def test_verifies_token_endpoint_proof_and_returns_thumbprint():
         NOW,
         None,
     )
-    assert proof.expires_at == datetime.fromtimestamp(NOW + 300, tz=timezone.utc)
+    # one second past the window, which accepts the proof until NOW + 300 inclusive
+    assert proof.expires_at == datetime.fromtimestamp(NOW + 301, tz=timezone.utc)
     replay_input = f"{proof.jkt}\nGET\n{URL}\nproof-jti".encode()
     assert proof.replay_key == (
         base64.urlsafe_b64encode(hashlib.sha256(replay_input).digest()).rstrip(b"=").decode()

@@ -377,7 +377,9 @@ async def verify_dpop_proof(
     replay_key = b64url_encode_nopad(
         hashlib.sha256(f"{jkt}\n{htm.upper()}\n{normalized_htu}\n{jti}".encode()).digest()
     )
-    expires_at = datetime.fromtimestamp(iat + proof_max_age_seconds, tz=timezone.utc)
+    # ``now_seconds`` is floored, so the window above accepts the proof until one second after
+    # ``iat + proof_max_age_seconds``; the reservation must outlive it (TS 54c1b693c).
+    expires_at = datetime.fromtimestamp(iat + proof_max_age_seconds + 1, tz=timezone.utc)
     if replay_store is not None and not await replay_store.reserve(
         key=replay_key,
         expires_at=expires_at,

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
+import jwt as pyjwt
 from test_oauth_provider_device import approved_code, device_auth, poll, public_device_client
 from test_oauth_provider_dpop_tokens import API, TOKEN_URL, Key, code_form, post_token
 from test_oauth_provider_token import (
@@ -542,3 +543,31 @@ async def test_consent_without_reference_does_not_use_or_overwrite_an_org_consen
     rows = await auth.adapter.find_many("oauthConsent", [])
     assert sorted((r["referenceId"] or "") for r in rows) == ["", "org-1"]
     assert all(r["referenceId"] in ("org-1", None) for r in rows)
+
+
+# --- 54c1b693c: DPoP replay reservation outlives the accepted window ------------------
+
+
+async def test_dpop_replay_is_refused_at_the_last_accepted_second():
+    import pytest
+
+    from better_auth.plugins_ext.oauth_provider import dpop
+
+    key = Key()
+    proof = await key.proof("POST", TOKEN_URL)
+    iat = pyjwt.decode(proof, options={"verify_signature": False})["iat"]
+    store = dpop.create_in_memory_dpop_replay_store()
+
+    async def verify(now):
+        return await dpop.verify_dpop_proof(
+            proof_jwt=proof,
+            method="POST",
+            url=TOKEN_URL,
+            now_seconds=now,
+            proof_max_age_seconds=60,
+            replay_store=store,
+        )
+
+    await verify(iat)
+    with pytest.raises(dpop.DpopProofError, match="already been used"):
+        await verify(iat + 60)  # still inside the window: now - iat > 60 is false
