@@ -7,6 +7,83 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+## [1.1.3] - 2026-12-31
+
+A fix release for MySQL, plus security fixes. Upgrade from any earlier
+version. MySQL had never been tested before: two-factor sign-in broke there in
+1.1.2, and deleting a single row never worked. There are no new tables or
+columns.
+
+### Before you upgrade
+
+- ID tokens (social sign-in, SSO, OAuth proxy) must carry `iss`, `sub`, `aud`,
+  `exp` and `iat`, as in better-auth. A token without one of them is refused.
+  Clocks may drift by 30 seconds.
+- Organization: `create-role` and `update-role` trim the role name and refuse
+  a name that is empty or contains a comma (`x,owner`) with `400
+  INVALID_ROLE_NAME`.
+- OAuth provider: a refresh token without the `offline_access` scope stops
+  working once its session ends (`invalid_grant` at `/oauth2/token`,
+  `active: false` at introspection), as in better-auth. Clients that need
+  access after sign-out must ask for `offline_access`.
+- OAuth provider: back-channel Logout Tokens are no longer sent to loopback,
+  private, link-local or cloud metadata addresses, including host names that
+  resolve to them. Such a client is skipped with a warning.
+- SSO: an ID token without `sub` answers `token_not_verified`, as in
+  better-auth, instead of `id_token_subject_missing`.
+
+### Security
+
+- Two-factor: an expired sign-in challenge cookie answers `401
+  INVALID_TWO_FACTOR_COOKIE` and no longer sends codes.
+- Two-factor: enabling, disabling or enrolling no longer makes an old session
+  fresh, so `session.fresh_age` still asks for a recent sign-in.
+- OAuth proxy: a proxied callback now runs the same checks as a normal one:
+  issuer (RFC 9207), ID token nonce and account subject. It also finds
+  generic OAuth providers.
+- SSRF (the server being made to call internal addresses): IPv6 literals such
+  as `::127.0.0.1`, `::ffff:0:127.0.0.1` or `4000::1` were treated as public.
+  This covers SSO discovery and OAuth provider JWKS and client registration
+  URLs.
+- OAuth provider: a token request refused for a wrong `code_verifier`,
+  `redirect_uri`, `resource` or DPoP proof no longer uses up the authorization
+  code or device code, so a typo does not burn it. With verification values
+  kept only in secondary storage, exchanging a code answered `500`.
+- OAuth provider: replaying a refresh token after sign-out, replaying a
+  rotated DPoP-bound token without a valid proof, or revoking another
+  client's revoked token no longer revokes the caller's other grants.
+- OAuth provider: an access token issued while reuse detection revokes its
+  family no longer stays valid (memory adapter), and the same race on SQL
+  answers `400 invalid_grant` instead of `500`.
+- OAuth provider: a refresh after the session ended no longer puts `sid` in
+  the new tokens.
+- OAuth provider: a consent given for an organization is no longer reused or
+  overwritten by a request without a consent reference.
+- OAuth provider: denying consent goes to the error page, not the client, when
+  the client was disabled or its `redirect_uri` removed since `/authorize`.
+- OAuth provider: `/oauth2/public-client-prelogin` answers `401
+  invalid_client` when `client_id` differs from the signed query.
+- OAuth provider: a DPoP proof could be replayed during the last second it was
+  accepted.
+- A malformed `BETTER_AUTH_SECRETS` entry no longer prints the secret in the
+  error message, only its position.
+
+### Fixed
+
+- MySQL: two-factor sign-in answered `500` since 1.1.2 (an internal id longer
+  than the 36 characters of the id column).
+- MySQL: deleting a single row failed since 1.0.0, for example on sign-out or
+  session revocation.
+- MySQL: concurrent increments on the same row failed, for example API key
+  rate limits and remaining uses under load.
+- MySQL: new tables store dates with milliseconds (`DATETIME(3)`), as
+  better-auth does. Existing tables are not changed.
+- SQL adapters: fields without a column are dropped before writing, as in
+  better-auth. Registering an OAuth client answered `500` when
+  `client_registration_client_secret_expiration` was set. That option never
+  had an effect and better-auth ignores it too: `client_secret_expires_at` is
+  `0`.
+
 ## [1.1.2] - 2026-12-29
 
 A security release. Upgrade from any earlier version. better-auth merged fixes
