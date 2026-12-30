@@ -286,12 +286,13 @@ def parse_secrets_env(env_value: str | None) -> list[tuple[int, str]] | None:
     if not env_value:
         return None
     out: list[tuple[int, str]] = []
-    for raw in env_value.split(","):
+    # TS 4cdcb1c00: errors name the entry's position, never its text (it holds a secret)
+    for position, raw in enumerate(env_value.split(","), 1):
         item = raw.strip()
         colon = item.find(":")
         if colon == -1:
             raise ValueError(
-                f'Invalid BETTER_AUTH_SECRETS entry: "{item}". '
+                f"Invalid BETTER_AUTH_SECRETS entry at position {position}. "
                 'Expected format: "<version>:<secret>"'
             )
         version_str = item[:colon]
@@ -301,7 +302,7 @@ def parse_secrets_env(env_value: str | None) -> list[tuple[int, str]] | None:
             version = -1
         if version < 0 or str(version) != version_str.strip():
             raise ValueError(
-                f'Invalid version in BETTER_AUTH_SECRETS: "{version_str}". '
+                f"Invalid version in BETTER_AUTH_SECRETS entry at position {position}. "
                 "Version must be a non-negative integer."
             )
         value = item[colon + 1 :].strip()

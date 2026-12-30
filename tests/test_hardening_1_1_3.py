@@ -65,3 +65,21 @@ async def test_id_token_is_refused_when_no_audience_is_configured():
         )
         is None
     )
+
+
+# --- BETTER_AUTH_SECRETS errors name the position, not the secret (TS 4cdcb1c00) --------
+
+
+def test_secrets_env_errors_do_not_echo_the_secret():
+    import pytest
+
+    from better_auth.crypto import parse_secrets_env
+
+    for env, message in (
+        ("1:ok,hunter2-secret", "entry at position 2"),
+        ("hunter2:secret", "entry at position 1"),
+    ):
+        with pytest.raises(ValueError) as error:
+            parse_secrets_env(env)
+        assert "hunter2" not in str(error.value)
+        assert message in str(error.value)
