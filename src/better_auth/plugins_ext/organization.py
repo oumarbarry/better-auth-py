@@ -184,6 +184,7 @@ ERROR_CODES: dict[str, str] = {
     "TOO_MANY_ROLES": "This organization has too many roles",
     "INVALID_RESOURCE": "The provided permission includes an invalid resource",
     "ROLE_NAME_IS_ALREADY_TAKEN": "That role name is already taken",
+    "INVALID_ROLE_NAME": "Role name is invalid",
     "CANNOT_DELETE_A_PRE_DEFINED_ROLE": "Cannot delete a pre-defined role",
     "ROLE_IS_ASSIGNED_TO_MEMBERS": (
         "Cannot delete a role that is assigned to members."
@@ -245,6 +246,15 @@ def parse_role_list(roles: Any) -> list[str]:
     if not all(isinstance(entry, str) for entry in entries):
         raise APIError(400, "INVALID_BODY", "role must be a string or a list of strings")
     return [name for entry in entries for part in entry.split(",") if (name := part.strip())]
+
+
+def _normalize_role_name(role: str) -> str:
+    """TS crud-access-control.ts ``normalizeRoleName`` (b87f41f1a): role columns are read
+    through ``parse_role_list``, so a dynamic role name must read back as itself."""
+    name = role.strip().lower()
+    if parse_role_list(name) != [name]:
+        raise _err(400, "INVALID_ROLE_NAME")
+    return name
 
 
 def parse_roles(roles: str | list[str]) -> str:
@@ -2786,7 +2796,7 @@ class OrganizationPlugin(Plugin):
         if not org_id:
             raise _err(400, "YOU_MUST_BE_IN_AN_ORGANIZATION_TO_CREATE_A_ROLE")
 
-        role_name = role_name.lower()  # normalizeRoleName
+        role_name = _normalize_role_name(role_name)
         self._check_role_name_taken_by_predefined(role_name)
 
         member = await self._check_membership(ctx, user["id"], org_id)
@@ -2980,7 +2990,7 @@ class OrganizationPlugin(Plugin):
             )
             update_data["permission"] = new_permission
         if new_role_name:
-            new_role_name = new_role_name.lower()
+            new_role_name = _normalize_role_name(new_role_name)
             self._check_role_name_taken_by_predefined(new_role_name)
             await self._check_role_name_taken_in_db(ctx, org_id, new_role_name)
             update_data["role"] = new_role_name
