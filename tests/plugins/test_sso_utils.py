@@ -163,6 +163,15 @@ def test_validate_email_domain_mismatch() -> None:
         "metadata",  # cloud metadata FQDN
         "localhost",  # localhost
         "tenant.localhost",  # RFC 6761 .localhost
+        # TS cbbfab2ad: IPv6 is public only inside 2000::/3
+        "::127.0.0.1",  # IPv4-compatible loopback
+        "::10.0.0.1",  # IPv4-compatible private
+        "::ffff:0:127.0.0.1",  # IPv4-translated loopback
+        "4000::1",  # outside global unicast
+        "5f00::1",  # SRv6 SID
+        "fec0::1",  # deprecated site-local
+        "64:ff9b::7f00:1",  # NAT64 of loopback
+        "2002:c0a8:101::1",  # 6to4 of 192.168.1.1
     ],
 )
 def test_non_public_hosts_rejected(host: str) -> None:
@@ -177,6 +186,7 @@ def test_non_public_hosts_rejected(host: str) -> None:
         "8.8.8.8",  # public IPv4
         "1.1.1.1",
         "2606:4700:4700::1111",  # public IPv6 (cloudflare)
+        "64:ff9b::808:808",  # NAT64 of a public IPv4
         "accounts.google.com",
     ],
 )
