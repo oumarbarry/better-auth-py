@@ -61,11 +61,13 @@ from ..oauth.flow import (
     OAuthLinkError,
     _absolute_url,
     _callback_params,
+    _CallbackError,
     _error_redirect,
-    _parse_callback_user,
     _parse_state,
     _StateError,
     auth_state_identifier,
+    exchange_oauth_callback,
+    get_provider,
     handle_oauth_user_info,
     link_oauth_account,
 )
@@ -389,40 +391,20 @@ class OAuthProxyPlugin(Plugin):
             logger.warning("OAuth callback missing authorization code")
             return _error_redirect(ctx, "no_code", error_url)
 
-        provider = ctx.auth.social_providers.get(ctx.params.get("provider", ""))
+        provider = await get_provider(ctx, ctx.params.get("provider", ""))
         if provider is None:
             logger.warning("OAuth provider not found")
             return _error_redirect(ctx, "oauth_provider_not_found", error_url)
 
-        redirect_uri = f"{ctx.auth.base_url}{ctx.auth.base_path}/callback/{provider.provider_id}"
+        # TS b18e3b8fd: the same iss, nonce binding, exchange and subject checks as the
+        # standard callback.
         try:
-            tokens = await provider.exchange(
-                ctx.auth.http,
-                code=code,
-                redirect_uri=redirect_uri,
-                code_verifier=state_data.get("codeVerifier"),
-            )
-        except Exception as error:
-            logger.error("Failed to validate authorization code: %s", error)
-            return _error_redirect(ctx, "invalid_code", error_url)
-
-        # Apple's one-time form_post `user` payload — generic on tokens, only apple.py reads
-        # it (see oauth/flow.py:_parse_callback_user / oauth/providers_ext/apple.py:fetch_user).
-        tokens.user = _parse_callback_user(params.get("user"))
-        try:
-            info = await provider.fetch_user(tokens, ctx.auth.http)
-        except Exception:
-            info = None
-        if info is None:
-            logger.error("Unable to get user info from provider")
-            return _error_redirect(ctx, "unable_to_get_user_info", error_url)
+            tokens, info = await exchange_oauth_callback(ctx, provider, code, params, state_data)
+        except _CallbackError as err:
+            return _error_redirect(ctx, err.code, error_url)
         if not info.email:
             logger.error("Provider did not return email")
             return _error_redirect(ctx, "email_not_found", error_url)
-        if not info.id:
-            # TS v1.7.6 index.ts:556-572: no provider account identity to carry.
-            logger.error("Unable to derive provider account identity")
-            return _error_redirect(ctx, "unable_to_get_user_info", error_url)
 
         # stateData.callbackURL is the rewritten proxy URL; the ORIGINAL destination is its
         # embedded `callbackURL` query param.

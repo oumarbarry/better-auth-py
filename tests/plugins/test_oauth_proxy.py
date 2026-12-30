@@ -853,3 +853,48 @@ async def test_after_callback_unwraps_legacy_proxy_redirect():
     )
     await plugin._after_callback(ctx)
     assert ctx.response.redirect_to == "/dashboard"
+
+
+# --- proxied callbacks run the standard callback checks (TS b18e3b8fd) -------------------
+
+
+class _NonceGitHub(GitHub):
+    seen: list[str | None] = []
+
+    async def fetch_user(self, tokens: Any, http: httpx.AsyncClient) -> Any:
+        self.seen.append(tokens.expected_id_token_nonce)
+        return await super().fetch_user(tokens, http)
+
+
+def _proxy_pair(provider: GitHub) -> tuple[BetterAuth, BetterAuth]:
+    plugin = OAuthProxyPlugin(production_url="http://production.example.com")
+    preview = make_instance("http://preview.example.com", plugin)
+    production = make_instance("http://production.example.com", OAuthProxyPlugin())
+    for auth in (preview, production):
+        auth.social_providers["github"] = provider
+    return preview, production
+
+
+async def test_proxied_callback_checks_the_issuer():
+    preview, production = _proxy_pair(
+        GitHub(client_id="cid", client_secret="csecret", issuer="https://github.com/login/oauth")
+    )
+    async with make_client(preview) as pv, make_client(production) as prod:
+        state = state_of(await start_sign_in(pv, "/dashboard"))
+        response = await prod.get(
+            f"/api/auth/callback/github?code=abc&state={state}&iss=https://evil.example"
+        )
+    assert "error=issuer_mismatch" in response.headers["location"]
+
+
+async def test_proxied_callback_binds_the_id_token_nonce():
+    _NonceGitHub.seen = []
+    preview, production = _proxy_pair(
+        _NonceGitHub(client_id="cid", client_secret="csecret", requires_id_token_nonce=True)
+    )
+    async with make_client(preview) as pv, make_client(production) as prod:
+        url = await start_sign_in(pv, "/dashboard")
+        nonce = parse_qs(urlsplit(url).query)["nonce"][0]
+        response = await prod.get(f"/api/auth/callback/github?code=abc&state={state_of(url)}")
+    assert "/oauth-proxy" in response.headers["location"]
+    assert _NonceGitHub.seen == [nonce]

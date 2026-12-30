@@ -1061,38 +1061,7 @@ async def _complete_callback(
     provider = await get_provider(ctx, provider_id)
     if provider is None:
         raise _CallbackError("oauth_provider_not_found")
-    iss = params.get("iss")
-    if iss and provider.issuer and iss != provider.issuer:
-        logger.error("OAuth issuer mismatch: expected %s, got %s", provider.issuer, iss)
-        raise _CallbackError("issuer_mismatch")
-    # generic-oauth ``require_issuer_validation`` (deprecated 1.x option, off by default)
-    if not iss and provider.issuer and getattr(provider, "require_issuer", False):
-        raise _CallbackError("issuer_missing")
-    id_token_nonce = data.get("idTokenNonce")
-    if provider.binds_id_token_nonce and not id_token_nonce:
-        raise _CallbackError("nonce_binding_missing")
-
-    try:
-        tokens = await provider.exchange(
-            ctx.auth.http,
-            code=code,
-            redirect_uri=_redirect_uri(ctx, provider),
-            code_verifier=data.get("codeVerifier"),
-        )
-    except Exception:
-        logger.exception("OAuth code exchange failed")
-        raise _CallbackError("invalid_code") from None
-    if tokens is None:
-        raise _CallbackError("invalid_code")
-    tokens.user = _parse_callback_user(params.get("user"))
-    tokens.expected_id_token_nonce = id_token_nonce
-    try:
-        info = await provider.fetch_user(tokens, ctx.auth.http)
-    except (httpx.HTTPError, OAuthFetchError, ValueError):
-        raise _CallbackError("unable_to_get_user_info") from None
-    # TS v1.7.6 callback.ts:232-255: no profile or no valid account subject
-    if not is_valid_account_subject(info.id):
-        raise _CallbackError("unable_to_get_user_info")
+    tokens, info = await exchange_oauth_callback(ctx, provider, code, params, data)
 
     link = data.get("link")
     if link is not None:
@@ -1126,6 +1095,48 @@ async def _complete_callback(
     for cookie in cookies:
         response.set_cookie(cookie)
     return response
+
+
+async def exchange_oauth_callback(
+    ctx: Ctx, provider: ProviderConfig, code: str, params: dict[str, str], data: dict[str, Any]
+) -> tuple[OAuthTokens, OAuthUserInfo]:
+    """Turn a provider callback into a verified identity: RFC 9207 ``iss``, nonce binding,
+    code exchange, profile and account subject. Every route completing a provider callback
+    (the standard one and oauth-proxy's) goes through here, as TS oauth2/callback.ts
+    ``exchangeOAuthCallback`` (b18e3b8fd). Raises :class:`_CallbackError`."""
+    iss = params.get("iss")
+    if iss and provider.issuer and iss != provider.issuer:
+        logger.error("OAuth issuer mismatch: expected %s, got %s", provider.issuer, iss)
+        raise _CallbackError("issuer_mismatch")
+    # generic-oauth ``require_issuer_validation`` (deprecated 1.x option, off by default)
+    if not iss and provider.issuer and getattr(provider, "require_issuer", False):
+        raise _CallbackError("issuer_missing")
+    id_token_nonce = data.get("idTokenNonce")
+    if provider.binds_id_token_nonce and not id_token_nonce:
+        raise _CallbackError("nonce_binding_missing")
+
+    try:
+        tokens = await provider.exchange(
+            ctx.auth.http,
+            code=code,
+            redirect_uri=_redirect_uri(ctx, provider),
+            code_verifier=data.get("codeVerifier"),
+        )
+    except Exception:
+        logger.exception("OAuth code exchange failed")
+        raise _CallbackError("invalid_code") from None
+    if tokens is None:
+        raise _CallbackError("invalid_code")
+    tokens.user = _parse_callback_user(params.get("user"))
+    tokens.expected_id_token_nonce = id_token_nonce
+    try:
+        info = await provider.fetch_user(tokens, ctx.auth.http)
+    except (httpx.HTTPError, OAuthFetchError, ValueError):
+        raise _CallbackError("unable_to_get_user_info") from None
+    # TS v1.7.6 callback.ts:232-255: no profile or no valid account subject
+    if not is_valid_account_subject(info.id):
+        raise _CallbackError("unable_to_get_user_info")
+    return tokens, info
 
 
 async def _callback_link(
