@@ -305,26 +305,46 @@ async def _create_opaque_access_token(
     ``createOpaqueAccessToken`` (token.ts:473)."""
     gen = getattr(opts, "generate_opaque_access_token", None)
     tok = await _await(gen()) if gen else generate_random_string(32, _TOKEN_ALPHABET)
-    await ctx.adapter.create(
-        "oauthAccessToken",
-        {
-            "token": await store_token(opts.store_tokens, tok, "access_token"),
-            "clientId": client.get("clientId"),
-            "sessionId": sid,
-            "userId": user.get("id") if user else None,
-            "referenceId": reference_id,
-            "authorizationCodeId": authorization_code_id,
-            "resources": resources,
-            "refreshId": refresh_id,
-            "confirmation": confirmation,
-            "requestedUserInfoClaims": requested_user_info_claims or None,
-            "scopes": scopes,
-            "createdAt": datetime.fromtimestamp(iat, tz=timezone.utc),
-            "expiresAt": datetime.fromtimestamp(exp, tz=timezone.utc),
-        },
-    )
+    stored_token = await store_token(opts.store_tokens, tok, "access_token")
+    try:
+        await ctx.adapter.create(
+            "oauthAccessToken",
+            {
+                "token": stored_token,
+                "clientId": client.get("clientId"),
+                "sessionId": sid,
+                "userId": user.get("id") if user else None,
+                "referenceId": reference_id,
+                "authorizationCodeId": authorization_code_id,
+                "resources": resources,
+                "refreshId": refresh_id,
+                "confirmation": confirmation,
+                "requestedUserInfoClaims": requested_user_info_claims or None,
+                "scopes": scopes,
+                "createdAt": datetime.fromtimestamp(iat, tz=timezone.utc),
+                "expiresAt": datetime.fromtimestamp(exp, tz=timezone.utc),
+            },
+        )
+    except Exception:
+        # A concurrent reuse detection or code replay can delete the refresh token issued
+        # with this one before this insert runs (TS 900195df3).
+        if refresh_id and not await _refresh_token_exists(ctx, refresh_id):
+            logger.warning(
+                "access token not stored: its refresh token was revoked during issuance",
+                exc_info=True,
+            )
+            raise _grant_revoked_during_issuance() from None
+        raise
     prefix = (getattr(opts, "prefix", None) or {}).get("opaqueAccessToken", "")
     return prefix + tok
+
+
+async def _refresh_token_exists(ctx: Ctx, refresh_id: str) -> bool:
+    return bool(await ctx.adapter.find_one("oauthRefreshToken", [Where("id", refresh_id)]))
+
+
+def _grant_revoked_during_issuance() -> OAuthError:
+    return OAuthError(400, "invalid_grant", "grant revoked during token issuance")
 
 
 #: TS ``ID_TOKEN_SCOPE_CLAIM_GUARDS`` (token.ts:75): the standard UserInfo claim names seeded

@@ -297,3 +297,33 @@ async def test_revoking_another_clients_revoked_token_keeps_own_family():
         assert res.status_code == 200
         refreshed = await token(c, **{**_refresh_form(own), "client_id": "client-2"})
         assert refreshed.status_code == 200, refreshed.text
+
+
+# --- 900195df3 / db930d901: an issuance that loses to family revocation -----------------
+
+
+def _revoke_family_before_access_insert(auth, *, fail_insert):
+    """Run a concurrent family teardown right before the access-token insert."""
+    original = auth.adapter.create
+
+    async def create(model, data, *args, **kwargs):
+        if model == "oauthAccessToken" and data.get("refreshId"):
+            await auth.adapter.delete_many("oauthRefreshToken", [])
+            if fail_insert:  # a database enforcing the refreshId foreign key
+                raise RuntimeError("FOREIGN KEY constraint failed")
+        return await original(model, data, *args, **kwargs)
+
+    auth.adapter.create = create
+
+
+async def test_access_insert_rejected_by_the_foreign_key_answers_invalid_grant():
+    auth = provider_auth()
+    async with make_client(auth) as c:
+        offline = await _offline_grant(c, auth)
+        _revoke_family_before_access_insert(auth, fail_insert=True)
+        res = await token(c, **_refresh_form(offline["refresh_token"]))
+        assert res.status_code == 400
+        assert res.json() == {
+            "error": "invalid_grant",
+            "error_description": "grant revoked during token issuance",
+        }
