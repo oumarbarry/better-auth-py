@@ -1079,11 +1079,11 @@ async def _check_verification_value(
     client_id: str,
     redirect_uri: str | None,
     resources: list[str] | None,
-) -> tuple[dict[str, Any], str, str, list[str] | None, list[str] | None]:
+) -> tuple[dict[str, Any], str, dict[str, Any], list[str] | None, list[str] | None]:
     """Read and check the verification value without consuming it, TS
     ``checkVerificationValue`` (b9c259b61): the caller consumes the code only after every
     request-level check passes, so a rejected verifier, binding or DPoP proof leaves the code
-    for a retry. Returns the value, the stored code id, the verification row id, the effective
+    for a retry. Returns the value, the stored code id, the verification row, the effective
     resources and the resources the grant authorized."""
     code_id = await store_token(opts.store_tokens, code, "authorization_code")
     verification = await ctx.internal.find_verification_value(code_id)
@@ -1119,7 +1119,7 @@ async def _check_verification_value(
         for resource in resources:
             if resource not in stored:
                 raise OAuthError(400, "invalid_target", "requested resource not authorized")
-    return value, code_id, verification["id"], resources or stored, stored
+    return value, code_id, verification, resources or stored, stored
 
 
 async def _reject_authorization_code(ctx: Ctx, code_id: str) -> NoReturn:
@@ -1154,7 +1154,7 @@ async def handle_authorization_code_grant(ctx: Ctx, opts: Any, body: dict[str, A
     (
         value,
         code_id,
-        verification_id,
+        verification,
         effective_resources,
         authorized_resources,
     ) = await _check_verification_value(ctx, opts, code, client_id, redirect_uri, resources)
@@ -1234,8 +1234,13 @@ async def handle_authorization_code_grant(ctx: Ctx, opts: Any, body: dict[str, A
     )
     # Atomic single-use redemption (RFC 6749 §4.1.2), claimed only after every check above.
     # Lookup and consume each take the newest row, so issue only when they are the same row.
+    # A secondary-storage-only value has no id, so the stored value is compared too.
     consumed = await ctx.internal.consume_verification_value(code_id)
-    if not consumed or consumed.get("id") != verification_id:
+    if (
+        not consumed
+        or consumed.get("id") != verification.get("id")
+        or consumed.get("value") != verification.get("value")
+    ):
         await _reject_authorization_code(ctx, code_id)
     await record_replay()
 

@@ -12,6 +12,9 @@ from test_oauth_provider_device import approved_code, device_auth, poll, public_
 from test_oauth_provider_dpop_tokens import API, TOKEN_URL, Key, code_form, post_token
 from test_oauth_provider_token import (
     CB,
+    CONSENT,
+    LOGIN,
+    ORIGIN,
     SECRET,
     VERIFIER,
     get_code,
@@ -24,8 +27,11 @@ from test_oauth_provider_token import (
 )
 
 from better_auth.adapters.base import Where
+from better_auth.plugins_ext.jwt import JWTPlugin
+from better_auth.plugins_ext.oauth_provider import OAuthProviderPlugin
+from better_auth.secondary_storage import MemorySecondaryStorage
+from conftest import make_auth, sign_up
 from conftest import make_client as make_test_client
-from conftest import sign_up
 
 # --- b9c259b61: request checks run before the code is consumed ------------------------
 
@@ -232,3 +238,23 @@ async def test_offline_refresh_after_session_end_omits_sid_and_refuses_to_narrow
         assert [r["sessionId"] for r in rows] == [session_id]  # still bound for cleanup
         access = await auth.adapter.find_many("oauthAccessToken", [])
         assert access[-1]["sessionId"] is None
+
+
+async def test_code_redemption_works_with_secondary_storage_only_verification():
+    # secondary storage without store_in_database keeps verification values only in the cache
+    auth = make_auth(
+        base_url=ORIGIN,
+        secondary_storage=MemorySecondaryStorage(),
+        plugins=[JWTPlugin(), OAuthProviderPlugin(login_page=LOGIN, consent_page=CONSENT)],
+    )
+    assert auth.verification.store_in_database is False
+    await seed(auth)
+    async with make_client(auth) as c:
+        await sign_up(c)
+        form = await code_form(c)
+        bad = await token(c, **{**form, "redirect_uri": "https://app.example.com/other"})
+        assert bad.json()["error_description"] == "redirect_uri mismatch"
+        res = await token(c, **form)
+        assert res.status_code == 200, res.text
+        again = await token(c, **form)
+        assert again.json() == {"error": "invalid_grant", "error_description": "invalid code"}
