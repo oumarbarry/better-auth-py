@@ -31,7 +31,12 @@ from .resources import (
     to_audience_claim,
     to_resource_list,
 )
-from .token import authenticate_client, create_user_tokens, validate_client_credentials
+from .token import (
+    authenticate_client,
+    check_dpop_proof_before_consume,
+    create_user_tokens,
+    validate_client_credentials,
+)
 from .utils import OAuthError, normalize_client_authentication_parameters
 
 if TYPE_CHECKING:
@@ -176,7 +181,7 @@ async def exchange_device_code(ctx: Ctx, opts: Any, body: dict[str, Any]) -> Any
                     raise OAuthError(400, "invalid_scope", f"client does not allow scope {scope}")
         return Where("oauthClientId", client["clientId"]), {"client": client, "scopes": scopes}
 
-    async def prepare(record: dict[str, Any], context: dict[str, Any]) -> list[str] | None:
+    async def prepare(record: dict[str, Any], context: dict[str, Any]) -> tuple[Any, Any, Any]:
         requested = to_resource_list(body.get("resource"))
         bound = record.get("resources")
         if requested and (not bound or any(r not in bound for r in requested)):
@@ -192,12 +197,18 @@ async def exchange_device_code(ctx: Ctx, opts: Any, body: dict[str, Any]) -> Any
             client_id=context["client"]["clientId"],
             requested_scopes=context["scopes"],
         )
-        return resources
+        # Check the DPoP proof here too, so a rejected proof leaves the code (b9c259b61).
+        confirmation, record_replay = await check_dpop_proof_before_consume(
+            ctx, opts, client=context["client"], scopes=context["scopes"], resources=resources
+        )
+        return resources, confirmation, record_replay
 
     try:
         result = await redeem_device_code(ctx, device_code, authorize, prepare)
     except DeviceAuthorizationError as error:
         raise OAuthError(error.status, error.error, error.description) from None
+    resources, confirmation, record_replay = result["redemption"]
+    await record_replay()
     return await create_user_tokens(
         ctx,
         opts,
@@ -205,7 +216,8 @@ async def exchange_device_code(ctx: Ctx, opts: Any, body: dict[str, Any]) -> Any
         scopes=result["context"]["scopes"],
         grant_type=DEVICE_CODE_GRANT_TYPE,
         user=result["user"],
-        resources=result["redemption"],
+        resources=resources,
+        confirmation=confirmation,
     )
 
 

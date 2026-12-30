@@ -26,7 +26,7 @@ import json
 import logging
 import math
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, NoReturn
 from urllib.parse import parse_qsl
 
 import jwt as pyjwt
@@ -587,6 +587,7 @@ async def _resolve_dpop_token_binding(
     grant_issuance: dict[str, Any],
     verification_value: dict[str, Any] | None = None,
     refresh_token: dict[str, Any] | None = None,
+    replay_store: Any = None,
 ) -> dict[str, Any] | None:
     """TS ``resolveDpopTokenBinding``: verify a DPoP proof on the token request and return the
     ``{jkt}`` confirmation to bind; a proof is required when the client, a resource, the
@@ -614,11 +615,59 @@ async def _resolve_dpop_token_binding(
             expected_jkt=expected_jkt,
             proof_max_age_seconds=dpop_opts.get("proofMaxAgeSeconds"),
             signing_algorithms=dpop_opts.get("signingAlgorithms"),
-            replay_store=dpop.create_dpop_replay_store(ctx.auth.internal),
+            replay_store=replay_store or dpop.create_dpop_replay_store(ctx.auth.internal),
         )
     except dpop.DpopProofError as error:
         raise OAuthError(400, "invalid_dpop_proof", str(error)) from None
     return {"jkt": proof.jkt}
+
+
+class _DeferredReplay:
+    """Holds the proof's replay reservation until the one-time code is consumed."""
+
+    reservation: tuple[str, datetime] | None = None
+
+    async def reserve(self, *, key: str, expires_at: datetime, now: datetime) -> bool:
+        self.reservation = (key, expires_at)
+        return True
+
+
+async def check_dpop_proof_before_consume(
+    ctx: Ctx,
+    opts: Any,
+    *,
+    client: dict[str, Any],
+    scopes: list[str],
+    resources: list[str] | None,
+    verification_value: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any] | None, Any]:
+    """TS ``checkDpopProofBeforeConsume`` (b9c259b61): check the token request's DPoP proof
+    before a one-time code is consumed, so a rejected proof leaves the code for a retry.
+    Returns the confirmation and ``record_replay``: await it once the code is consumed
+    (recording earlier would report the loser of a concurrent redemption as a replayed proof
+    instead of a spent code)."""
+    policy = await resolve_resource_policy(
+        ctx, opts, resource=resources, client_id=client["clientId"], requested_scopes=scopes
+    )
+    deferred = _DeferredReplay()
+    confirmation = await _resolve_dpop_token_binding(
+        ctx,
+        opts,
+        client=client,
+        grant_issuance=policy,
+        verification_value=verification_value,
+        replay_store=deferred,
+    )
+
+    async def record_replay() -> None:
+        if deferred.reservation is None:
+            return
+        store = dpop.create_dpop_replay_store(ctx.auth.internal)
+        key, expires_at = deferred.reservation
+        if not await store.reserve(key=key, expires_at=expires_at, now=utcnow()):
+            raise OAuthError(400, "invalid_dpop_proof", "DPoP proof jti has already been used")
+
+    return confirmation, record_replay
 
 
 def confirmation_token_type(confirmation: Any) -> str:
@@ -774,6 +823,7 @@ async def create_user_tokens(
     resources: list[str] | None = None,
     original_resources: list[str] | None = None,
     requested_user_info_claims: list[str] | None = None,
+    confirmation: dict[str, Any] | None = None,
 ):
     """Assemble the token response, TS ``createUserTokens`` (token.ts:1094). The resource policy
     narrows scopes and lifetimes; JWT access when an audience is present else opaque; refresh
@@ -842,7 +892,9 @@ async def create_user_tokens(
         else {}
     ) or {}
 
-    confirmation = await _resolve_dpop_token_binding(
+    # A confirmation the caller already proved (a DPoP proof checked before the code was
+    # consumed) takes precedence over the token request's proof (TS token.ts createUserTokens).
+    confirmation = confirmation or await _resolve_dpop_token_binding(
         ctx,
         opts,
         client=client,
@@ -1012,15 +1064,17 @@ async def _check_verification_value(
     client_id: str,
     redirect_uri: str | None,
     resources: list[str] | None,
-) -> tuple[dict[str, Any], str, list[str] | None, list[str] | None]:
-    """Atomic single-use code redemption + verification-value validation, TS
-    ``checkVerificationValue`` (token.ts:1361). Returns the value, the stored code id, the
-    effective resources and the resources the grant authorized."""
+) -> tuple[dict[str, Any], str, str, list[str] | None, list[str] | None]:
+    """Read and check the verification value without consuming it, TS
+    ``checkVerificationValue`` (b9c259b61): the caller consumes the code only after every
+    request-level check passes, so a rejected verifier, binding or DPoP proof leaves the code
+    for a retry. Returns the value, the stored code id, the verification row id, the effective
+    resources and the resources the grant authorized."""
     code_id = await store_token(opts.store_tokens, code, "authorization_code")
-    verification = await ctx.internal.consume_verification_value(code_id)
-    if not verification:
-        await revoke_tokens_issued_for_authorization_code(ctx, code_id)
-        raise OAuthError(400, "invalid_grant", "invalid code")
+    verification = await ctx.internal.find_verification_value(code_id)
+    expires_at = normalize_timestamp_value((verification or {}).get("expiresAt"))
+    if not verification or expires_at is None or expires_at < utcnow():
+        await _reject_authorization_code(ctx, code_id)
 
     try:
         value: Any = json.loads(verification["value"])
@@ -1050,7 +1104,14 @@ async def _check_verification_value(
         for resource in resources:
             if resource not in stored:
                 raise OAuthError(400, "invalid_target", "requested resource not authorized")
-    return value, code_id, resources or stored, stored
+    return value, code_id, verification["id"], resources or stored, stored
+
+
+async def _reject_authorization_code(ctx: Ctx, code_id: str) -> NoReturn:
+    """An unknown, expired or already-redeemed code revokes the tokens it issued (RFC 6749
+    §4.1.2), TS ``rejectAuthorizationCode``."""
+    await revoke_tokens_issued_for_authorization_code(ctx, code_id)
+    raise OAuthError(400, "invalid_grant", "invalid code")
 
 
 async def handle_authorization_code_grant(ctx: Ctx, opts: Any, body: dict[str, Any]):
@@ -1075,9 +1136,13 @@ async def handle_authorization_code_grant(ctx: Ctx, opts: Any, body: dict[str, A
         )
 
     resources = to_resource_list(body.get("resource"))
-    value, code_id, effective_resources, authorized_resources = await _check_verification_value(
-        ctx, opts, code, client_id, redirect_uri, resources
-    )
+    (
+        value,
+        code_id,
+        verification_id,
+        effective_resources,
+        authorized_resources,
+    ) = await _check_verification_value(ctx, opts, code, client_id, redirect_uri, resources)
     query = value["query"]
     scope_str = query.get("scope")
     scopes = scope_str.split(" ") if scope_str else None
@@ -1144,6 +1209,21 @@ async def handle_authorization_code_grant(ctx: Ctx, opts: Any, body: dict[str, A
     else:
         auth_time = normalize_timestamp_value(session.get("createdAt"))
 
+    confirmation, record_replay = await check_dpop_proof_before_consume(
+        ctx,
+        opts,
+        client=client,
+        scopes=scopes,
+        resources=effective_resources,
+        verification_value=value,
+    )
+    # Atomic single-use redemption (RFC 6749 §4.1.2), claimed only after every check above.
+    # Lookup and consume each take the newest row, so issue only when they are the same row.
+    consumed = await ctx.internal.consume_verification_value(code_id)
+    if not consumed or consumed.get("id") != verification_id:
+        await _reject_authorization_code(ctx, code_id)
+    await record_replay()
+
     return await create_user_tokens(
         ctx,
         opts,
@@ -1162,6 +1242,7 @@ async def handle_authorization_code_grant(ctx: Ctx, opts: Any, body: dict[str, A
         ),
         resources=effective_resources,
         original_resources=authorized_resources,
+        confirmation=confirmation,
     )
 
 
