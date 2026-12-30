@@ -442,3 +442,29 @@ async def test_proofless_replay_of_rotated_dpop_token_keeps_the_family():
         )
         assert replay.json()["error"] == "invalid_grant"
         assert await auth.adapter.find_many("oauthRefreshToken", []) == []
+
+
+# --- fd66861c3: consent denial revalidates the client and redirect_uri ---------------
+
+
+async def test_consent_denial_for_a_disabled_client_goes_to_the_error_page():
+    from urllib.parse import parse_qs, urlsplit
+
+    from test_oauth_provider_consent import CB as CONSENT_CB
+    from test_oauth_provider_consent import _consent_redirect_query, seed_client
+    from test_oauth_provider_consent import make_client as consent_client
+    from test_oauth_provider_consent import provider_auth as consent_auth
+
+    for change in ({"disabled": True}, {"redirectUris": ["https://app.example.com/new"]}):
+        auth = consent_auth()
+        await seed_client(auth, scopes=["openid"])
+        async with consent_client(auth) as client:
+            await sign_up(client)
+            query = await _consent_redirect_query(client, scope="openid", state="s1")
+            await auth.adapter.update("oauthClient", [Where("clientId", "client-1")], change)
+            res = await client.post(
+                "/api/auth/oauth2/consent", json={"accept": False, "oauth_query": query}
+            )
+            url = res.json()["url"]
+            assert not url.startswith(CONSENT_CB), change
+            assert parse_qs(urlsplit(url).query)["error"] == ["access_denied"]

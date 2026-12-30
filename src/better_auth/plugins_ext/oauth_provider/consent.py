@@ -19,7 +19,12 @@ from typing import Any
 from ...adapters.base import Where
 from ...session import utcnow
 from ...types import APIError, AuthResponse, Ctx
-from .authorize import get_issuer, get_oauth_state
+from .authorize import (
+    get_error_url,
+    get_issuer,
+    get_oauth_state,
+    resolve_trusted_redirect_uri,
+)
 from .claims import (
     filter_claims_request_user_info_claims,
     get_requested_user_info_claims,
@@ -107,19 +112,22 @@ async def consent_endpoint(ctx: Ctx, opts: Any, authorize: Any) -> Any:
         raise OAuthError(400, "invalid_request", "Claim not originally requested")
 
     # Strict boolean true.
+    # The client may have been disabled or its redirect_uri removed since /authorize, so
+    # revalidate before redirecting a denial (TS fd66861c3).
     if body.get("accept") is not True:
-        return AuthResponse(
-            body={
-                "redirect": True,
-                "url": format_error_url(
-                    get("redirect_uri") or "",
-                    "access_denied",
-                    "User denied access",
-                    get("state"),
-                    get_issuer(ctx, opts),
-                ),
-            }
+        redirect_uri = await resolve_trusted_redirect_uri(ctx, opts, client_id, get("redirect_uri"))
+        url = (
+            format_error_url(
+                redirect_uri,
+                "access_denied",
+                "User denied access",
+                get("state"),
+                get_issuer(ctx, opts),
+            )
+            if redirect_uri
+            else get_error_url(ctx, "access_denied", "User denied access")
         )
+        return AuthResponse(body={"redirect": True, "url": url})
 
     session = await ctx.get_session()
     if session is None:

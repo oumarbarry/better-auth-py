@@ -83,7 +83,7 @@ def _error_page(ctx: Ctx) -> str:
     return getattr(cfg, "error_url", None) or f"{ctx.auth.base_url}{ctx.auth.base_path}/error"
 
 
-def _get_error_url(ctx: Ctx, error: str, description: str) -> str:
+def get_error_url(ctx: Ctx, error: str, description: str) -> str:
     """Error page for pre-redirect_uri-validation failures — TS ``getErrorURL``."""
     return format_error_url(_error_page(ctx), error, description)
 
@@ -355,6 +355,28 @@ def _derive_response_mode(raw: dict[str, Any]) -> str:
     return "query"
 
 
+async def resolve_trusted_redirect_uri(
+    ctx: Ctx, opts: Any, client_id: str | None, redirect_uri: str | None
+) -> str | None:
+    """TS ``resolveTrustedRedirectUri``: ``redirect_uri`` when it is registered for an enabled
+    client, else ``None`` so callers fall back to the error page (no open redirect)."""
+    if not client_id or not redirect_uri:
+        return None
+    from .client_crud import get_client
+
+    try:
+        client = await get_client(ctx, opts, client_id)
+    except Exception:
+        return None
+    if not client or client.get("disabled"):
+        return None
+    return (
+        redirect_uri
+        if _match_redirect_uri(client.get("redirectUris") or [], redirect_uri)
+        else None
+    )
+
+
 async def redirect_on_error(
     ctx: Ctx, opts: Any, raw: dict[str, Any], error: str, description: str
 ) -> AuthResponse:
@@ -362,21 +384,7 @@ async def redirect_on_error(
     ``redirect_uri`` of an enabled client (RFC 6749 §4.1.2.1), else to the error page."""
     client_id = raw.get("client_id") if isinstance(raw.get("client_id"), str) else None
     redirect_uri = raw.get("redirect_uri") if isinstance(raw.get("redirect_uri"), str) else None
-    trusted = None
-    if client_id and redirect_uri:
-        from .client_crud import get_client
-
-        try:
-            client = await get_client(ctx, opts, client_id)
-        except Exception:
-            client = None
-        redirect_uris = (client or {}).get("redirectUris") or []
-        if (
-            client
-            and not client.get("disabled")
-            and _match_redirect_uri(redirect_uris, redirect_uri)
-        ):
-            trusted = redirect_uri
+    trusted = await resolve_trusted_redirect_uri(ctx, opts, client_id, redirect_uri)
     if trusted:
         state = raw.get("state") if isinstance(raw.get("state"), str) else None
         return handle_redirect(
@@ -390,7 +398,7 @@ async def redirect_on_error(
                 _derive_response_mode(raw),
             ),
         )
-    return handle_redirect(ctx, _get_error_url(ctx, error, description))
+    return handle_redirect(ctx, get_error_url(ctx, error, description))
 
 
 def request_query(ctx: Ctx) -> dict[str, Any]:
@@ -492,11 +500,11 @@ async def authorize_endpoint(
     select_account = getattr(opts, "select_account", None)
     if "select_account" in prompt_set and not (select_account and select_account.get("page")):
         return handle_redirect(
-            ctx, _get_error_url(ctx, "unsupported_prompt_select_account", "unsupported prompt type")
+            ctx, get_error_url(ctx, "unsupported_prompt_select_account", "unsupported prompt type")
         )
     if query.get("response_type") != "code":
         return handle_redirect(
-            ctx, _get_error_url(ctx, "unsupported_response_type", "unsupported response type")
+            ctx, get_error_url(ctx, "unsupported_response_type", "unsupported response type")
         )
 
     # 4. Client validation.
@@ -504,13 +512,13 @@ async def authorize_endpoint(
 
     client = await get_client(ctx, opts, query["client_id"])
     if not client:
-        return handle_redirect(ctx, _get_error_url(ctx, "invalid_client", "client_id is required"))
+        return handle_redirect(ctx, get_error_url(ctx, "invalid_client", "client_id is required"))
     if client.get("disabled"):
-        return handle_redirect(ctx, _get_error_url(ctx, "client_disabled", "client is disabled"))
+        return handle_redirect(ctx, get_error_url(ctx, "client_disabled", "client is disabled"))
     if not client_allows_grant(client, "authorization_code"):
         return handle_redirect(
             ctx,
-            _get_error_url(
+            get_error_url(
                 ctx,
                 "unauthorized_client",
                 "client is not authorized to use the authorization_code grant",
@@ -520,7 +528,7 @@ async def authorize_endpoint(
     # 5. redirect_uri match — exact string OR RFC 8252 §7.3 loopback-IP (port-agnostic).
     matched = _match_redirect_uri(client.get("redirectUris") or [], query.get("redirect_uri"))
     if not matched or not query.get("redirect_uri"):
-        return handle_redirect(ctx, _get_error_url(ctx, "invalid_redirect", "invalid redirect uri"))
+        return handle_redirect(ctx, get_error_url(ctx, "invalid_redirect", "invalid redirect uri"))
 
     def rp_error(error: str, description: str) -> AuthResponse:
         return handle_redirect(
