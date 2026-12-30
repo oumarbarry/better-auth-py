@@ -704,6 +704,23 @@ async def test_disable_clears_two_factor_and_revokes_trust() -> None:
     assert res.body["user"]["email"] == "user@example.com"
 
 
+async def test_replaced_session_keeps_its_creation_time() -> None:
+    # TS 6b883aca5: enabling or disabling 2FA must not make a stale session fresh
+    from datetime import timedelta
+
+    from better_auth.session import utcnow
+
+    auth, _box, _plugin = build()
+    s, uid = await enroll(auth)
+    old = utcnow() - timedelta(days=2)
+    await auth.adapter.update("session", [Where("userId", uid)], {"createdAt": old})
+    res = await s.post("/two-factor/disable", {"password": PW})
+    assert res.status == 200
+    sessions = await auth.adapter.find_many("session", [Where("userId", uid)])
+    assert len(sessions) == 1
+    assert abs((sessions[0]["createdAt"] - old).total_seconds()) < 1
+
+
 async def test_disable_requires_valid_password() -> None:
     auth, _box, _plugin = build()
     s, _uid = await enroll(auth)

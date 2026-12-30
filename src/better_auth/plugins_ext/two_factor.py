@@ -679,12 +679,19 @@ class TwoFactorPlugin(Plugin):
     async def _replace_session(
         self, ctx: Ctx, old: dict[str, Any], user: dict[str, Any]
     ) -> tuple[dict[str, Any], list[str]]:
-        """A fresh session in place of ``old`` after 2FA changes. A session built from an
-        API key has no row to replace and must not turn into one (TS 9ec7f6cf1)."""
+        """A new session in place of ``old`` after 2FA changes, keeping its createdAt. A
+        session built from an API key has no row to replace and must not turn into one
+        (TS 9ec7f6cf1)."""
         if ctx._session_outside_store:
             return old, []
         session, cookies = await create_session(
-            self.auth, user["id"], ctx.request, remember_me=True, user=user, ctx=ctx
+            self.auth,
+            user["id"],
+            ctx.request,
+            remember_me=True,
+            user=user,
+            ctx=ctx,
+            created_at=_as_datetime(old.get("createdAt")),
         )
         await self.auth.internal.delete_session(old["token"])
         return session, cookies

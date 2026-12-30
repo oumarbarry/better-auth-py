@@ -100,8 +100,12 @@ async def create_session(
     remember_me: bool = True,
     user: dict[str, Any] | None = None,
     ctx: Ctx | None = None,
+    created_at: datetime | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
     """Create a DB session and return ``(session, set_cookie_values)``.
+
+    ``created_at`` keeps the age of a session being replaced, so the replacement is no
+    fresher for ``session.freshAge`` (TS internal-adapter.ts 6b883aca5).
 
     When the cookie cache is enabled, also emits the signed ``session_data`` cache
     cookie (reading the user when not given) so the next ``/get-session`` can skip the DB.
@@ -120,7 +124,7 @@ async def create_session(
         "expiresAt": now + timedelta(seconds=expires_in),
         "ipAddress": get_request_ip(request, auth.ip_address) or "",
         "userAgent": request.headers.get("user-agent", ""),
-        "createdAt": now,
+        "createdAt": created_at or now,
         "updatedAt": now,
     }
     created = await auth.internal.create("session", session, ctx=ctx)  # runs databaseHooks

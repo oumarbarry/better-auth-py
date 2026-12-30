@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import pytest
@@ -886,3 +886,13 @@ async def test_reserve_verification_value_is_uuid_shaped_with_uuid_ids():
     assert await ia.reserve_verification_value("lock:a", "1", expires)
     [row] = await adapter.find_many("verification", [])
     assert uuid.UUID(row["id"]).version == 5
+
+
+async def test_create_session_keeps_an_override_created_at():
+    # TS internal-adapter.ts (6b883aca5): `createdAt: rest.createdAt ?? new Date()`
+    ia = InternalAdapter(_adapter())
+    user = await _user(ia)
+    old = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    session = _row(await ia.create_session(user["id"], override={"createdAt": old}))
+    assert session["createdAt"] == old
+    assert session["updatedAt"] > old

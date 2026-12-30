@@ -1119,7 +1119,7 @@ class InternalAdapter:
             "expiresAt": now + timedelta(seconds=expires_in),
             "userId": user_id,
             "token": generate_id(32),
-            "createdAt": now,
+            "createdAt": rest.get("createdAt") or now,  # TS 6b883aca5
             "updatedAt": now,
         }
         custom_fn: CustomFn | None = None
