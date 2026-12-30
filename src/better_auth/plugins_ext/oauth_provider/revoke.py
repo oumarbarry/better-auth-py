@@ -109,7 +109,10 @@ async def _revoke_refresh_token(ctx: Ctx, opts: Any, token: str, client_id: str)
     if not refresh:
         raise OAuthError(400, "invalid_request", "token not found")
     if refresh.get("revoked"):
-        await invalidate_refresh_family(ctx, client_id, refresh["userId"])
+        # Only the owner can replay a token: a token from another client must not delete
+        # the presenting client's own grants (TS 1904081ba).
+        if refresh.get("clientId") == client_id:
+            await invalidate_refresh_family(ctx, client_id, refresh["userId"])
         raise OAuthError(400, "invalid_request", "refresh token revoked")
     if not refresh.get("clientId") or refresh["clientId"] != client_id:
         return None

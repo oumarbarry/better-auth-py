@@ -258,3 +258,42 @@ async def test_code_redemption_works_with_secondary_storage_only_verification():
         assert res.status_code == 200, res.text
         again = await token(c, **form)
         assert again.json() == {"error": "invalid_grant", "error_description": "invalid code"}
+
+
+# --- 1904081ba: a foreign revoked refresh token keeps the presenting client's grants ---
+
+
+async def test_revoking_another_clients_revoked_token_keeps_own_family():
+    auth = provider_auth()
+    await seed(auth, client_id="client-2")
+    async with make_client(auth) as c:
+        offline = await _offline_grant(c, auth)  # client-1
+        rotated = await token(c, **_refresh_form(offline["refresh_token"]))
+        assert rotated.status_code == 200  # the first token is now revoked
+        code = await get_code(
+            c, scope="openid offline_access", client_id="client-2", verifier=VERIFIER
+        )
+        own = (
+            await token(
+                c,
+                grant_type="authorization_code",
+                client_id="client-2",
+                client_secret=SECRET,
+                code=code,
+                redirect_uri=CB,
+                code_verifier=VERIFIER,
+            )
+        ).json()["refresh_token"]
+
+        res = await c.post(
+            "/api/auth/oauth2/revoke",
+            data={
+                "client_id": "client-2",
+                "client_secret": SECRET,
+                "token": offline["refresh_token"],
+                "token_type_hint": "refresh_token",
+            },
+        )
+        assert res.status_code == 200
+        refreshed = await token(c, **{**_refresh_form(own), "client_id": "client-2"})
+        assert refreshed.status_code == 200, refreshed.text
