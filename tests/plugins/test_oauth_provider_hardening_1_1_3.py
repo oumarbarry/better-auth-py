@@ -571,3 +571,41 @@ async def test_dpop_replay_is_refused_at_the_last_accepted_second():
     await verify(iat)
     with pytest.raises(dpop.DpopProofError, match="already been used"):
         await verify(iat + 60)  # still inside the window: now - iat > 60 is false
+
+
+# --- a2b111695 (reverted upstream, kept here): back-channel logout SSRF guard ----------
+
+
+async def test_backchannel_logout_is_not_sent_to_internal_addresses(monkeypatch):
+    from test_oauth_provider_logout import RP, issue
+    from test_oauth_provider_logout import make_client as logout_client
+    from test_oauth_provider_logout import provider_auth as logout_auth
+    from test_oauth_provider_logout import seed as logout_seed
+
+    from better_auth.plugins_ext.oauth_provider import logout
+
+    dns = {
+        "internal.example.com": ["10.0.0.7"],
+        "mixed.example.com": ["93.184.216.34", "::1"],
+        "rp.example.com": ["93.184.216.34"],
+    }
+
+    async def resolve(host):
+        return dns[host]
+
+    monkeypatch.setattr(logout, "_resolve_host", resolve)
+    for uri, delivered in (
+        ("https://127.0.0.1/logout", False),
+        ("https://169.254.169.254/latest", False),
+        ("https://internal.example.com/logout", False),
+        ("https://mixed.example.com/logout", False),
+        ("https://rp.example.com/logout", True),
+    ):
+        rp = RP()
+        auth = logout_auth(rp=rp)
+        await logout_seed(auth, backchannelLogoutUri=uri)  # bypasses registration checks
+        async with logout_client(auth) as c:
+            await sign_up(c)
+            await issue(c)
+            assert (await c.post("/api/auth/sign-out")).status_code == 200
+        assert bool(rp.received) is delivered, uri

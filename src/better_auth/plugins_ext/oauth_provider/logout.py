@@ -23,6 +23,7 @@ import asyncio
 import json
 import logging
 import math
+import socket
 import time
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
@@ -32,8 +33,10 @@ import jwt as pyjwt
 
 from ...adapters.base import NO_LIMIT, Where
 from ...crypto import generate_id, sign_value, unsign_value
+from ...origin import is_trusted_origin
 from ...session import build_cookie, cookie_name, delete_session_cookies, utcnow
 from ...types import AuthResponse, Ctx
+from ..sso.host import classify_host, is_public_routable_host
 from .authorize import get_issuer
 from .client_crud import get_client
 from .utils import (
@@ -133,6 +136,53 @@ async def apply_backchannel_logout_plan(auth: BetterAuth, plan: dict[str, Any]) 
         await _deliver_logout_tokens(auth, plan)
 
 
+async def _resolve_host(host: str) -> list[str]:
+    infos = await asyncio.get_running_loop().getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    return [str(info[4][0]) for info in infos]
+
+
+async def check_backchannel_logout_target(auth: BetterAuth, uri: str) -> str | None:
+    """Why ``uri`` must not receive a Logout Token, or ``None`` when delivery is allowed (TS
+    a2b111695, reverted upstream; kept as the port's own SSRF guard). Registration already
+    refuses private literal hosts, but a stored row can bypass it and a public name can
+    resolve to an internal address, so the host is classified and resolved at send time. A
+    trusted origin skips the DNS step, so an operator can allowlist an internal RP by name.
+
+    ponytail: resolve-then-check, not pinned: the HTTP client resolves the name again, so a
+    DNS rebind between the two lookups slips through. Pin the connection to the checked
+    address (a custom transport) if that threat matters."""
+    try:
+        parsed = urlsplit(uri)
+        hostname = parsed.hostname or ""
+        origin = f"https://{hostname}" + (f":{parsed.port}" if parsed.port else "")
+    except ValueError:
+        return "invalid backchannel_logout_uri"
+    if parsed.scheme.lower() != "https":
+        return "backchannel_logout_uri must use https"
+    host = classify_host(hostname)
+    if host.kind != "public":
+        return f'non-public host "{hostname}" ({host.kind})'
+    if host.literal != "fqdn":
+        return None
+    try:
+        if await is_trusted_origin(auth, None, origin, allow_relative=False):
+            return None
+    except Exception:
+        pass  # a trusted_origins callable that needs a request: resolve instead
+    try:
+        addresses = await asyncio.wait_for(
+            _resolve_host(hostname), BACKCHANNEL_DISPATCH_TIMEOUT_SECONDS
+        )
+    except Exception:
+        return f'DNS lookup failed for "{hostname}"'
+    if not addresses:
+        return f'DNS lookup returned no addresses for "{hostname}"'
+    for address in addresses:
+        if not is_public_routable_host(address):
+            return f'host "{hostname}" resolves to non-public address {address}'
+    return None
+
+
 async def _deliver_logout_tokens(auth: BetterAuth, plan: dict[str, Any]) -> None:
     """Sign one Logout Token per target and POST it form-encoded (logout.ts:269-327). Every
     per-client failure is logged, none propagates."""
@@ -142,6 +192,12 @@ async def _deliver_logout_tokens(auth: BetterAuth, plan: dict[str, Any]) -> None
 
     async def deliver(client: dict[str, Any], sub: str) -> None:
         try:
+            rejection = await check_backchannel_logout_target(auth, client["backchannelLogoutUri"])
+            if rejection:
+                logger.warning(
+                    "back-channel logout to client %s skipped: %s", client["clientId"], rejection
+                )
+                return
             # Spec 2.4: iss, aud, iat, exp, jti, events and sub + sid; never a nonce.
             token = await jwt_plugin.sign_jwt(
                 payload={

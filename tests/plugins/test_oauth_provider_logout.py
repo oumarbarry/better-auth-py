@@ -12,6 +12,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 import httpx
 import jwt as pyjwt
+import pytest
 from httpx import ASGITransport, AsyncClient
 
 from better_auth.adapters.base import Where
@@ -62,6 +63,17 @@ def success_page(note: str | None = None) -> str:
     """logout.ts:427-433."""
     message = f"Logged out. {note}" if note else "Logged out."
     return page("Logged out", f'<main><p data-oidc-logout-state="logged-out">{message}</p></main>')
+
+
+@pytest.fixture(autouse=True)
+def _public_rp_dns(monkeypatch):
+    """Back-channel delivery resolves the RP host first; answer offline with a public IP."""
+    from better_auth.plugins_ext.oauth_provider import logout
+
+    async def resolve(_host: str) -> list[str]:
+        return ["93.184.216.34"]
+
+    monkeypatch.setattr(logout, "_resolve_host", resolve)
 
 
 class RP:
