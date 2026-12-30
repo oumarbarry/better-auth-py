@@ -20,6 +20,10 @@ from .machinery import oauth_fetch
 
 _JWKS_TTL = 300  # seconds, like verify.ts
 _NO_KID_COOLDOWN = 30  # seconds
+# TS verify-id-token.ts (876608da8): every ID token carries these claims, and exp/nbf/iat
+# get openid-client's 30 s clock skew.
+_REQUIRED_CLAIMS = ["iss", "sub", "aud", "exp", "iat"]
+_CLOCK_TOLERANCE = 30  # seconds
 
 
 class _JWKSCache:
@@ -92,6 +96,8 @@ async def verify_id_token(
     ``algorithms`` pins the accepted JWS algorithms; unset, the token header's ``alg`` is
     accepted. Every JWKS key sharing the token's ``kid`` is tried in turn.
     """
+    if not audience:  # TS f5ea731e6: no client id configured, nothing to bind the token to
+        return None
     try:
         header = jwt.get_unverified_header(token)
         alg = header.get("alg")
@@ -108,7 +114,13 @@ async def verify_id_token(
         try:
             key = PyJWK.from_dict(jwk).key
             claims = jwt.decode(
-                token, key, algorithms=algorithms or [alg], audience=audience, issuer=issuer
+                token,
+                key,
+                algorithms=algorithms or [alg],
+                audience=audience,
+                issuer=issuer,
+                leeway=_CLOCK_TOLERANCE,
+                options={"require": _REQUIRED_CLAIMS},
             )
             break
         except (jwt.PyJWTError, ValueError):
@@ -123,10 +135,9 @@ async def verify_id_token(
         return None
     if nonce and not _nonce_matches(claims.get("nonce"), nonce, nonce_comparison):
         return None
-    if max_age is not None:
-        iat = claims.get("iat")
-        if iat is None or time.time() - int(iat) > max_age:
-            return None
+    # jose maxTokenAge: the age may overshoot by the clock tolerance
+    if max_age is not None and time.time() - int(claims["iat"]) - _CLOCK_TOLERANCE > max_age:
+        return None
     if verify_claims is not None and not verify_claims(claims):
         return None
     return claims

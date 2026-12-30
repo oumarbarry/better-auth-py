@@ -574,17 +574,23 @@ async def test_userinfo_subject_must_match_the_id_token() -> None:
 
 
 async def test_id_token_without_subject_is_refused() -> None:
-    jwks, sign = _rsa_jwks_and_signer()
-    claims = id_token_claims()
-    del claims["sub"]
-    auth = make_auth(
-        plugins=[SSOPlugin()], trusted_origins=[IDP], http_client=idp_http(jwks, sign(claims))
-    )
-    await seed_provider(auth)
-    state = await seed_state(auth)
-    async with make_client(auth) as client:
-        query = _query(await callback(client, auth, state=state))
-    assert query["error_description"] == ["id_token_subject_missing"]
+    # TS f5ea731e6: a missing sub fails the shared required-claims check; an empty one
+    # still reaches the subject check.
+    for sub, error in ((None, "token_not_verified"), ("", "id_token_subject_missing")):
+        jwks, sign = _rsa_jwks_and_signer()
+        claims = id_token_claims()
+        if sub is None:
+            del claims["sub"]
+        else:
+            claims["sub"] = sub
+        auth = make_auth(
+            plugins=[SSOPlugin()], trusted_origins=[IDP], http_client=idp_http(jwks, sign(claims))
+        )
+        await seed_provider(auth)
+        state = await seed_state(auth)
+        async with make_client(auth) as client:
+            query = _query(await callback(client, auth, state=state))
+        assert query["error_description"] == [error]
 
 
 async def test_validate_user_info_sees_the_sso_source() -> None:
