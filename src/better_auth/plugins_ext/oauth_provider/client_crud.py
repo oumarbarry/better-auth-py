@@ -23,6 +23,7 @@ from .register import (
     schema_to_oauth,
     validate_client_credentials_scopes,
 )
+from .signed_query import parse_query
 from .utils import (
     OAuthError,
     apply_client_secret_prefix,
@@ -160,6 +161,10 @@ async def get_client_public_prelogin_endpoint(ctx: Ctx, opts: Any) -> dict[str, 
     oauth_query = body.get("oauth_query") or ""
     if not verify_oauth_query_params(oauth_query, ctx.auth.verification_secrets):
         raise OAuthError(401, "invalid_signature", "invalid signature")
+    # The signed query authorizes a lookup of its own client only (TS dc07ae456).
+    signed_client_id = next((v for k, v in parse_query(oauth_query) if k == "client_id"), None)
+    if signed_client_id != body.get("client_id"):
+        raise OAuthError(401, "invalid_client", "client_id does not match the signed oauth_query")
     return await get_client_public_endpoint(ctx, opts, body["client_id"])
 
 

@@ -468,3 +468,28 @@ async def test_consent_denial_for_a_disabled_client_goes_to_the_error_page():
             url = res.json()["url"]
             assert not url.startswith(CONSENT_CB), change
             assert parse_qs(urlsplit(url).query)["error"] == ["access_denied"]
+
+
+# --- dc07ae456: prelogin lookup bound to the signed query's client_id -----------------
+
+
+async def test_public_client_prelogin_only_returns_the_signed_querys_client():
+    from test_oauth_provider_consent import make_client as consent_client
+    from test_oauth_provider_consent import provider_auth as consent_auth
+    from test_oauth_provider_consent import seed_client, signed
+
+    auth = consent_auth(allow_public_client_prelogin=True)
+    await seed_client(auth, name="One")
+    await seed_client(auth, clientId="client-2", name="Two")
+    async with consent_client(auth) as client:
+        query = signed(scope="openid")  # signed for client-1
+        path = "/api/auth/oauth2/public-client-prelogin"
+        ok = await client.post(path, json={"client_id": "client-1", "oauth_query": query})
+        assert ok.status_code == 200, ok.text
+        assert ok.json()["client_id"] == "client-1"
+        other = await client.post(path, json={"client_id": "client-2", "oauth_query": query})
+        assert other.status_code == 401
+        assert other.json() == {
+            "error": "invalid_client",
+            "error_description": "client_id does not match the signed oauth_query",
+        }
