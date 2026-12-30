@@ -15,10 +15,12 @@ from test_oauth_provider_token import (
     SECRET,
     VERIFIER,
     get_code,
+    introspect,
     make_client,
     provider_auth,
     seed,
     token,
+    unverified,
 )
 
 from better_auth.adapters.base import Where
@@ -127,3 +129,106 @@ async def test_rejected_dpop_proof_leaves_the_device_code_for_a_retry():
         assert res.status_code == 200, res.text
         assert res.json()["token_type"] == "DPoP"
         assert not await auth.adapter.find_many("deviceCode", [Where("deviceCode", device_code)])
+
+
+# --- 297ef887c + b0cda692b: session-bound refresh tokens end with their session --------
+
+
+async def _offline_grant(c, auth, **seed_fields):
+    await seed(auth, **seed_fields)
+    await sign_up(c)
+    code = await get_code(c, scope="openid offline_access", verifier=VERIFIER)
+    res = await token(
+        c,
+        grant_type="authorization_code",
+        client_id="client-1",
+        client_secret=SECRET,
+        code=code,
+        redirect_uri=CB,
+        code_verifier=VERIFIER,
+    )
+    assert res.status_code == 200, res.text
+    return res.json()
+
+
+def _refresh_form(refresh_token, **extra):
+    return {
+        "grant_type": "refresh_token",
+        "client_id": "client-1",
+        "client_secret": SECRET,
+        "refresh_token": refresh_token,
+        **extra,
+    }
+
+
+async def _end_sessions(auth):
+    await auth.adapter.update_many(
+        "session", [], {"expiresAt": datetime(2000, 1, 1, tzinfo=timezone.utc)}
+    )
+
+
+async def test_session_bound_refresh_token_stops_working_once_its_session_ends():
+    auth = provider_auth()
+    async with make_client(auth) as c:
+        offline = await _offline_grant(c, auth)
+        narrowed = await token(c, **_refresh_form(offline["refresh_token"], scope="openid"))
+        assert narrowed.status_code == 200, narrowed.text
+        bound = narrowed.json()["refresh_token"]  # no offline_access: bound to the session
+        await _end_sessions(auth)
+
+        res = await token(c, **_refresh_form(bound))
+        assert res.status_code == 400
+        assert res.json() == {
+            "error": "invalid_grant",
+            "error_description": "invalid refresh token",
+        }
+        intro = await introspect(c, client_id="client-1", client_secret=SECRET, token=bound)
+        assert intro.json() == {"active": False}
+
+
+async def test_revoked_session_bound_refresh_token_is_not_treated_as_replay():
+    auth = provider_auth()
+    async with make_client(auth) as c:
+        offline = await _offline_grant(c, auth)
+        bound = (await token(c, **_refresh_form(offline["refresh_token"], scope="openid"))).json()[
+            "refresh_token"
+        ]
+        # sign-out revoked the session-bound token and ended the session
+        rows = await auth.adapter.find_many("oauthRefreshToken", [])
+        bound_row = next(r for r in rows if r["scopes"] == ["openid"])
+        await auth.adapter.update(
+            "oauthRefreshToken",
+            [Where("id", bound_row["id"])],
+            {"revoked": datetime.now(timezone.utc)},
+        )
+        await _end_sessions(auth)
+        before = len(await auth.adapter.find_many("oauthRefreshToken", []))
+
+        res = await token(c, **_refresh_form(bound))
+        assert res.json()["error"] == "invalid_grant"
+        # reuse detection did not wipe the client's family
+        assert len(await auth.adapter.find_many("oauthRefreshToken", [])) == before
+
+
+async def test_offline_refresh_after_session_end_omits_sid_and_refuses_to_narrow():
+    auth = provider_auth()
+    async with make_client(auth) as c:
+        offline = await _offline_grant(c, auth, enableEndSession=True)
+        assert unverified(offline["id_token"])["sid"]
+        session_id = (await auth.adapter.find_many("session", []))[0]["id"]
+        await _end_sessions(auth)
+
+        # dropping offline_access would start a session-bound grant with no session
+        narrowed = await token(c, **_refresh_form(offline["refresh_token"], scope="openid"))
+        assert narrowed.json() == {
+            "error": "invalid_grant",
+            "error_description": "invalid refresh token",
+        }
+        # the presented offline token was not rotated and still works, without sid
+        res = await token(c, **_refresh_form(offline["refresh_token"]))
+        assert res.status_code == 200, res.text
+        assert "sid" not in unverified(res.json()["id_token"])
+        rows = await auth.adapter.find_many("oauthRefreshToken", [Where("revoked", None)])
+        assert [r["sessionId"] for r in rows] == [session_id]  # still bound for cleanup
+        access = await auth.adapter.find_many("oauthAccessToken", [])
+        assert access[-1]["sessionId"] is None

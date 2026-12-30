@@ -19,6 +19,7 @@ from urllib.parse import parse_qsl, quote_plus, unquote_plus, urlencode, urlspli
 
 import jwt as pyjwt
 
+from ...adapters.base import Where
 from ...crypto import (
     _constant_time_equal,
     _signature,
@@ -661,6 +662,34 @@ def normalize_timestamp_value(value: Any) -> datetime | None:
         except ValueError:
             return None
     return None
+
+
+async def find_active_session_id(ctx: Ctx, session_id: str | None) -> str | None:
+    """TS ``findActiveSessionId``: the id when that session exists and has not expired."""
+    if not session_id:
+        return None
+    session = await ctx.adapter.find_one("session", [Where("id", session_id)])
+    return session_id if session and session["expiresAt"] >= utcnow() else None
+
+
+def is_session_bound_refresh_token(refresh: dict[str, Any], scopes: Any) -> bool:
+    """TS ``isSessionBoundRefreshToken`` (297ef887c): without ``offline_access`` a grant ends
+    with the session that issued it (OIDC Back-Channel Logout 1.0 §2.7). A code-issued row
+    with no ``sessionId`` lost it to the foreign key; device-code rows never had a session."""
+    return "offline_access" not in (scopes or []) and bool(
+        refresh.get("sessionId") or refresh.get("authorizationCodeId")
+    )
+
+
+async def resolve_refresh_token_session(
+    ctx: Ctx, refresh: dict[str, Any]
+) -> tuple[str | None, bool]:
+    """TS ``resolveRefreshTokenSession``: the refresh token's live session id, and whether a
+    session-bound token has ended with its session. An ``offline_access`` token outlives its
+    session and only loses ``sid``."""
+    session_id = await find_active_session_id(ctx, refresh.get("sessionId"))
+    ended = not session_id and is_session_bound_refresh_token(refresh, refresh.get("scopes"))
+    return session_id, ended
 
 
 def search_params_to_query(pairs: Pairs) -> dict[str, Any]:

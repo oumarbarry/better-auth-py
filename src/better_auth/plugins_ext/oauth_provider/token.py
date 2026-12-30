@@ -65,9 +65,11 @@ from .utils import (
     get_jwt_plugin,
     get_supported_grant_types,
     is_pkce_required,
+    is_session_bound_refresh_token,
     normalize_timestamp_value,
     parse_client_metadata,
     resolve_ctx_secret_config,
+    resolve_refresh_token_session,
     resolve_subject_identifier,
     resolved_issuer,
     safe_url_issue,
@@ -486,6 +488,9 @@ async def _create_refresh_token(
     (token.ts:593)."""
     gen = getattr(opts, "generate_refresh_token", None)
     tok = await _await(gen()) if gen else generate_random_string(32, _TOKEN_ALPHABET)
+    # A rotated token stays bound to its parent's session after that session ends, so
+    # deleting the session still revokes it; only the ``sid`` claim drops (b0cda692b).
+    session_id = (original_refresh or {}).get("sessionId") or session_id
     new_row = {
         "token": await store_token(opts.store_tokens, tok, "refresh_token"),
         "clientId": client.get("clientId"),
@@ -870,6 +875,16 @@ async def create_user_tokens(
             or "offline_access" in scopes
         )
     )
+    # A refresh that drops offline_access (narrowed scope or a resource policy filter) asks
+    # for a session-bound grant, which cannot start once the session ended. Refuse before
+    # rotation so the presented offline_access token stays usable (297ef887c).
+    if (
+        is_refresh_token
+        and refresh_token
+        and not session_id
+        and is_session_bound_refresh_token(refresh_token, effective_scopes)
+    ):
+        raise OAuthError(400, "invalid_grant", "invalid refresh token")
     # JWT access tokens require the jwt plugin: disabled mode is always opaque (TS token.ts:1150).
     is_jwt_access_token = bool(audience) and not getattr(opts, "disable_jwt_plugin", False)
     is_id_token = bool(user and "openid" in effective_scopes)
@@ -1368,6 +1383,12 @@ async def handle_refresh_token_grant(ctx: Ctx, opts: Any, body: dict[str, Any]):
         auth_method=creds["auth_method"],
     )
 
+    # A session-bound refresh token is never rotated, so presenting one that was revoked at
+    # sign-out is not replay and must not tear down the client's other grants (297ef887c).
+    session_id, ended = await resolve_refresh_token_session(ctx, refresh_token)
+    if ended:
+        raise OAuthError(400, "invalid_grant", "invalid refresh token")
+
     if refresh_token.get("revoked"):
         if _within_reuse_interval(refresh_token):
             request = await _resolve_replay_request(
@@ -1404,7 +1425,7 @@ async def handle_refresh_token_grant(ctx: Ctx, opts: Any, body: dict[str, Any]):
         user=user,
         grant_type="refresh_token",
         reference_id=refresh_token.get("referenceId"),
-        session_id=refresh_token.get("sessionId"),
+        session_id=session_id,
         refresh_token=refresh_token,
         auth_time=auth_time,
         authorization_code_id=refresh_token.get("authorizationCodeId"),

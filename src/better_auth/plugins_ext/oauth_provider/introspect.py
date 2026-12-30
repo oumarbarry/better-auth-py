@@ -46,6 +46,7 @@ from .utils import (
     OAuthError,
     get_jwt_plugin,
     parse_client_metadata,
+    resolve_refresh_token_session,
     resolve_subject_identifier,
     resolved_issuer,
     store_token,
@@ -270,9 +271,9 @@ async def _validate_refresh_token(
     if refresh.get("revoked"):
         return dict(_INACTIVE)
 
-    session_id = refresh.get("sessionId")
-    if session_id and not await _session_alive(ctx, session_id):
-        session_id = None
+    session_id, ended = await resolve_refresh_token_session(ctx, refresh)
+    if ended:
+        return dict(_INACTIVE)
 
     user = None
     if refresh.get("userId"):
