@@ -392,6 +392,28 @@ async def test_missing_two_factor_cookie_is_rejected() -> None:
     assert res.body["message"] == ERROR_CODES["INVALID_TWO_FACTOR_COOKIE"]
 
 
+async def test_expired_two_factor_challenge_is_rejected() -> None:
+    # TS d34e6b130 verify-two-factor.ts: the challenge row's expiresAt is checked
+    from datetime import timedelta
+
+    from better_auth.session import utcnow
+
+    auth, box, _plugin = build()
+    _s, uid = await enroll(auth)
+    fresh = Session(auth)
+    await fresh.post("/sign-in/email", {"email": "user@example.com", "password": PW})
+    rows = await auth.adapter.find_many("verification", [Where("value", uid)])
+    for r in rows:
+        await auth.adapter.update(
+            "verification", [Where("id", r["id"])], {"expiresAt": utcnow() - timedelta(seconds=1)}
+        )
+    box["calls"].clear()
+    res = await fresh.post("/two-factor/send-otp", {})
+    assert res.status == 401
+    assert res.body["message"] == ERROR_CODES["INVALID_TWO_FACTOR_COOKIE"]
+    assert box["calls"] == []
+
+
 async def test_wrong_totp_on_sign_in_returns_invalid_code() -> None:
     auth, _box, _plugin = build()
     await enroll(auth)

@@ -549,7 +549,9 @@ class TwoFactorPlugin(Plugin):
         if not identifier:
             raise _err(401, "INVALID_TWO_FACTOR_COOKIE")
         verification = await auth.internal.find_verification_value(identifier)
-        if not verification:
+        # TS verify-two-factor.ts (d34e6b130): an expired challenge row is no challenge.
+        expires = _as_datetime(verification["expiresAt"]) if verification else None
+        if not verification or expires is None or expires <= utcnow():
             raise _err(401, "INVALID_TWO_FACTOR_COOKIE")
         user = await auth.adapter.find_one("user", [Where("id", verification["value"])])
         if not user:
