@@ -327,3 +327,84 @@ async def test_access_insert_rejected_by_the_foreign_key_answers_invalid_grant()
             "error": "invalid_grant",
             "error_description": "grant revoked during token issuance",
         }
+
+
+async def test_access_token_minted_during_family_revocation_does_not_survive():
+    auth = provider_auth()
+    async with make_client(auth) as c:
+        offline = await _offline_grant(c, auth)
+        before = len(await auth.adapter.find_many("oauthAccessToken", []))
+        _revoke_family_before_access_insert(auth, fail_insert=False)
+        res = await token(c, **_refresh_form(offline["refresh_token"]))
+        assert res.json() == {
+            "error": "invalid_grant",
+            "error_description": "grant revoked during token issuance",
+        }
+        assert len(await auth.adapter.find_many("oauthAccessToken", [])) == before
+
+
+async def test_family_teardown_deletes_access_tokens_stored_between_its_deletes():
+    from better_auth.plugins_ext.oauth_provider.token import invalidate_refresh_family
+    from better_auth.types import AuthRequest, Ctx
+
+    auth = provider_auth()
+    async with make_client(auth) as c:
+        await _offline_grant(c, auth)
+    refresh = (await auth.adapter.find_many("oauthRefreshToken", []))[0]
+    original = auth.adapter.delete_many
+
+    async def delete_many(model, where):
+        if model == "oauthRefreshToken":  # an in-flight issuance lands here
+            await auth.adapter.create(
+                "oauthAccessToken",
+                {
+                    "token": "late",
+                    "clientId": refresh["clientId"],
+                    "userId": refresh["userId"],
+                    "refreshId": refresh["id"],
+                    "scopes": ["openid"],
+                },
+            )
+        return await original(model, where)
+
+    auth.adapter.delete_many = delete_many
+    ctx = Ctx(auth=auth, request=AuthRequest(method="POST", path="/", headers={}, body=b""))
+    await invalidate_refresh_family(ctx, refresh["clientId"], refresh["userId"])
+    assert await auth.adapter.find_many("oauthAccessToken", [Where("refreshId", None, "ne")]) == []
+
+
+async def test_family_teardown_on_sql_deletes_only_refresh_linked_access_tokens():
+    from sqlalchemy.ext.asyncio import create_async_engine
+    from sqlalchemy.pool import StaticPool
+
+    from better_auth.adapters.sqlalchemy import SQLAlchemyAdapter
+
+    engine = create_async_engine("sqlite+aiosqlite://", poolclass=StaticPool)
+    adapter = SQLAlchemyAdapter(engine)
+    auth = make_auth(
+        base_url=ORIGIN,
+        adapter=adapter,
+        plugins=[JWTPlugin(), OAuthProviderPlugin(login_page=LOGIN, consent_page=CONSENT)],
+    )
+    await adapter.create_tables()
+    try:
+        async with make_client(auth) as c:
+            offline = await _offline_grant(c, auth)
+            no_refresh = await token(
+                c,
+                grant_type="authorization_code",
+                client_id="client-1",
+                client_secret=SECRET,
+                code=await get_code(c, scope="openid"),
+                redirect_uri=CB,
+            )
+            assert no_refresh.status_code == 200
+            rotated = await token(c, **_refresh_form(offline["refresh_token"]))
+            assert rotated.status_code == 200
+            replay = await token(c, **_refresh_form(offline["refresh_token"]))
+            assert replay.json()["error"] == "invalid_grant"
+            assert await auth.adapter.find_many("oauthRefreshToken", []) == []
+            left = await auth.adapter.find_many("oauthAccessToken", [])
+            assert [r["refreshId"] for r in left] == [None]
+    finally:
+        await engine.dispose()

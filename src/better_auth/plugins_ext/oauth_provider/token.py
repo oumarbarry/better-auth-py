@@ -307,7 +307,7 @@ async def _create_opaque_access_token(
     tok = await _await(gen()) if gen else generate_random_string(32, _TOKEN_ALPHABET)
     stored_token = await store_token(opts.store_tokens, tok, "access_token")
     try:
-        await ctx.adapter.create(
+        created = await ctx.adapter.create(
             "oauthAccessToken",
             {
                 "token": stored_token,
@@ -335,6 +335,12 @@ async def _create_opaque_access_token(
             )
             raise _grant_revoked_during_issuance() from None
         raise
+    # Adapters that do not enforce the refreshId foreign key (the memory adapter) accept the
+    # insert after that revocation. Revocation deletes linked access tokens again after the
+    # refresh rows, so an insert it misses always sees the refresh token gone here (db930d901).
+    if refresh_id and not await _refresh_token_exists(ctx, refresh_id):
+        await ctx.adapter.delete("oauthAccessToken", [Where("id", created["id"])])
+        raise _grant_revoked_during_issuance()
     prefix = (getattr(opts, "prefix", None) or {}).get("opaqueAccessToken", "")
     return prefix + tok
 
@@ -452,32 +458,35 @@ def _oidc_hash(token: str, signing_alg: str) -> str:
 
 async def invalidate_refresh_family(ctx: Ctx, client_id: str, user_id: str) -> None:
     """Tear down the whole ``(client, user)`` refresh family plus the access tokens that
-    reference those rows — TS ``invalidateRefreshFamily``. Access tokens are deleted first so
-    their FK parents can be removed.
+    reference those rows, TS ``invalidateRefreshFamily``. Access tokens are deleted first so
+    their FK parents can be removed, and again after: without a foreign key an in-flight
+    issuance can store one between the two deletes (db930d901, see
+    ``_create_opaque_access_token``).
 
-    ponytail: the two deletes are not a single transaction, matching TS
+    ponytail: the deletes are not a single transaction, matching TS
     ``TODO(invalidate-family-race)``; a concurrent rotation between them can re-seed the family.
     Close it with a transactional mint chain when the adapter contract exposes one."""
-    refresh_rows = await ctx.adapter.find_many(
-        "oauthRefreshToken",
-        [Where("clientId", client_id), Where("userId", user_id)],
-        limit=2**31 - 1,  # the default page of 100 would leave later access tokens alive
-    )
-    if refresh_rows:
-        await ctx.adapter.delete_many(
-            "oauthAccessToken",
-            [Where("refreshId", [r["id"] for r in refresh_rows], operator="in")],
-        )
+    # Every access token linked to this family carries the same client and user, so the delete
+    # needs no list of refresh ids (which a find_many page would cap).
+    linked = [
+        Where("clientId", client_id),
+        Where("userId", user_id),
+        Where("refreshId", None, operator="ne"),
+    ]
+    await ctx.adapter.delete_many("oauthAccessToken", linked)
     await ctx.adapter.delete_many(
         "oauthRefreshToken",
         [Where("clientId", client_id), Where("userId", user_id)],
     )
+    await ctx.adapter.delete_many("oauthAccessToken", linked)
 
 
 async def revoke_tokens_issued_for_authorization_code(ctx: Ctx, code_id: str) -> None:
     """A missing or replayed code revokes every token issued for it (RFC 6749 §4.1.2), TS
     ``revokeTokensIssuedForAuthorizationCode`` (token.ts:569). Cleanup failures are logged."""
-    for model in ("oauthAccessToken", "oauthRefreshToken"):
+    # Access tokens again last: without a foreign key an in-flight redemption can store one
+    # between the deletes (db930d901).
+    for model in ("oauthAccessToken", "oauthRefreshToken", "oauthAccessToken"):
         try:
             await ctx.adapter.delete_many(model, [Where("authorizationCodeId", code_id)])
         except Exception:
