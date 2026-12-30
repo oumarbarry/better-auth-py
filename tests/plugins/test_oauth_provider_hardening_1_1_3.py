@@ -408,3 +408,37 @@ async def test_family_teardown_on_sql_deletes_only_refresh_linked_access_tokens(
             assert [r["refreshId"] for r in left] == [None]
     finally:
         await engine.dispose()
+
+
+# --- fd72b12a4: DPoP proof checked before refresh token reuse detection --------------
+
+
+async def test_proofless_replay_of_rotated_dpop_token_keeps_the_family():
+    auth = provider_auth()
+    await seed(auth)
+    key = Key()
+    async with make_client(auth) as c:
+        await sign_up(c)
+        form = await code_form(c, scope="openid offline_access", verifier=VERIFIER)
+        form["code_verifier"] = VERIFIER
+        first = (await post_token(c, form, await key.proof("POST", TOKEN_URL))).json()
+        rotated = await post_token(
+            c, _refresh_form(first["refresh_token"]), await key.proof("POST", TOKEN_URL)
+        )
+        assert rotated.status_code == 200, rotated.text
+
+        stolen = await post_token(c, _refresh_form(first["refresh_token"]))
+        assert stolen.json() == {
+            "error": "invalid_dpop_proof",
+            "error_description": "DPoP proof header is required",
+        }
+        res = await post_token(
+            c, _refresh_form(rotated.json()["refresh_token"]), await key.proof("POST", TOKEN_URL)
+        )
+        assert res.status_code == 200, res.text
+        # a replay by the key holder still tears down the family
+        replay = await post_token(
+            c, _refresh_form(first["refresh_token"]), await key.proof("POST", TOKEN_URL)
+        )
+        assert replay.json()["error"] == "invalid_grant"
+        assert await auth.adapter.find_many("oauthRefreshToken", []) == []

@@ -1438,6 +1438,16 @@ async def handle_refresh_token_grant(ctx: Ctx, opts: Any, body: dict[str, Any]):
                 replay = {**replay, "expires_in": max(0, replay["expires_at"] - _now_s())}
                 return AuthResponse(body=replay, headers=list(NO_STORE_HEADERS))
             raise OAuthError(400, "invalid_grant", "invalid refresh token")
+        # A proofless replay of a DPoP-bound token must not tear down the family (TS
+        # fd72b12a4). Resource policy is left out so a resource changed since issuance cannot
+        # block reuse detection.
+        await _resolve_dpop_token_binding(
+            ctx,
+            opts,
+            client=client,
+            grant_issuance={"dpopBoundAccessTokensRequired": False},
+            refresh_token=refresh_token,
+        )
         await invalidate_refresh_family(ctx, client_id, refresh_token["userId"])
         raise OAuthError(400, "invalid_grant", "invalid refresh token")
 
