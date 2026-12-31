@@ -356,13 +356,10 @@ async def fetch_discovery_document(
     return data
 
 
-def _strip_trailing_slash(value: str) -> str:
-    return value[:-1] if value.endswith("/") else value
-
-
 def validate_discovery_document(doc: dict[str, Any], configured_issuer: str) -> None:
-    """Require all REQUIRED_DISCOVERY_FIELDS + an exact issuer match (trailing slash
-    normalized) (discovery.ts ``validateDiscoveryDocument``)."""
+    """Require all REQUIRED_DISCOVERY_FIELDS + an exact issuer match, trailing slash
+    included (discovery.ts ``validateDiscoveryDocument``, 61f64f46a): the id token
+    ``iss`` check compares exactly, so a looser match here fails every sign-in later."""
     missing = [f for f in REQUIRED_DISCOVERY_FIELDS if not doc.get(f)]
     if missing:
         raise DiscoveryError(
@@ -370,7 +367,7 @@ def validate_discovery_document(doc: dict[str, Any], configured_issuer: str) -> 
             f"Discovery document is missing required fields: {', '.join(missing)}",
             {"missingFields": missing},
         )
-    if _strip_trailing_slash(doc["issuer"]) != _strip_trailing_slash(configured_issuer):
+    if doc["issuer"] != configured_issuer:
         raise DiscoveryError(
             "issuer_mismatch",
             f'Discovered issuer "{doc["issuer"]}" does not match configured issuer '

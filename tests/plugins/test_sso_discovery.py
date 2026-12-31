@@ -141,8 +141,14 @@ def test_validate_document_issuer_mismatch() -> None:
     assert exc.value.code == "issuer_mismatch"
 
 
-def test_validate_document_issuer_trailing_slash_normalized() -> None:
-    validate_discovery_document(full_doc(issuer=f"{IDP}/"), IDP)
+def test_validate_document_issuer_must_match_exactly() -> None:
+    # TS 61f64f46a: a trailing slash difference is a mismatch too; the id token iss
+    # check would refuse every sign-in later
+    for discovered, configured in ((f"{IDP}/", IDP), (IDP, f"{IDP}/")):
+        with pytest.raises(DiscoveryError) as exc:
+            validate_discovery_document(full_doc(issuer=discovered), configured)
+        assert exc.value.code == "issuer_mismatch"
+    validate_discovery_document(full_doc(issuer=f"{IDP}/"), f"{IDP}/")
 
 
 # --- select_token_endpoint_auth_method -----------------------------------------------
