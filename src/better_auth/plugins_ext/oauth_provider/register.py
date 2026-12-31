@@ -28,13 +28,18 @@ from ..sso.host import is_public_routable_host
 from .resource_crud import assert_resource_privileges
 from .resources import get_resource, resource_uri_issue
 from .utils import (
+    INSECURE_REDIRECT_URI_MESSAGE,
     OAuthError,
     apply_client_secret_prefix,
     generate_client_id,
     generate_client_secret,
     get_supported_grant_types,
+    is_insecure_redirect_uri_allowed,
+    is_loopback_host,
     is_loopback_ip,
+    is_redirect_uri_transport_allowed,
     parse_client_metadata,
+    redirect_uri_syntax_issue,
     resolve_ctx_secret_config,
     safe_url_issue,
     store_client_secret,
@@ -117,7 +122,7 @@ def _registration_issue(body: dict[str, Any]) -> tuple[str, str] | None:
             # z.never(): the issue is invalid_type with expected "never".
             issue = field, f"{field} must be a never"
         elif field in ("redirect_uris", "post_logout_redirect_uris"):
-            issue = string_list(field, safe_url_issue)
+            issue = string_list(field, redirect_uri_syntax_issue)  # TS a3f50d064
             if issue is None and not value:
                 issue = field, f"{field}: Too small: expected array to have >=1 items"
         elif field in ("contacts", "grant_types"):
@@ -547,7 +552,7 @@ def _is_loopback_hostname(host: str) -> bool:
     return False
 
 
-def _validate_redirect_uri(uri: str, application_type: str) -> None:
+def _validate_redirect_uri(uri: str, application_type: str, opts: Any = None) -> None:
     """TS ``validateClientRedirectUri`` (register.ts:170): web clients need https on a
     non-loopback host; native clients may use non-loopback https, http on the exact loopback
     hosts, or an authority-free reverse-domain private-use scheme (RFC 8252 §7)."""
@@ -569,6 +574,9 @@ def _validate_redirect_uri(uri: str, application_type: str) -> None:
     is_loopback = scheme in ("http", "https") and _is_loopback_hostname(host)
 
     if application_type == "web":
+        # TS register.ts:271 (a3f50d064): allow_insecure_redirect_uri admits an http URI.
+        if scheme == "http" and is_insecure_redirect_uri_allowed(opts, uri):
+            return
         if scheme != "https" or is_loopback:
             raise _invalid_redirect_uri(
                 f"web clients require https redirect URIs on non-loopback hosts: {uri}"
@@ -581,12 +589,15 @@ def _validate_redirect_uri(uri: str, application_type: str) -> None:
             )
         return
     if scheme == "http":
-        if _raw_http_hostname(uri) not in _ALLOWED_NATIVE_HTTP_HOSTS:
-            raise _invalid_redirect_uri(
-                "native clients may use http only on the exact loopback hosts localhost, "
-                f"127.0.0.1, or [::1]: {uri}"
-            )
-        return
+        if _raw_http_hostname(uri) in _ALLOWED_NATIVE_HTTP_HOSTS:
+            return
+        # Loopback hosts keep the exact-host rule; the callback covers other hosts.
+        if not is_loopback_host(parsed.netloc) and is_insecure_redirect_uri_allowed(opts, uri):
+            return
+        raise _invalid_redirect_uri(
+            "native clients may use http only on the exact loopback hosts localhost, "
+            f"127.0.0.1, or [::1]: {uri}"
+        )
     rest = uri[len(parsed.scheme) + 1 :]
     reverse_domain = (
         not parsed.netloc
@@ -650,7 +661,20 @@ async def check_oauth_client(
             "Redirect URIs are required for authorization_code and implicit grant types"
         )
     for uri in redirect_uris:
-        _validate_redirect_uri(uri, application_type)
+        _validate_redirect_uri(uri, application_type, opts)
+    # TS register.ts:489 (a3f50d064, 79d61b0fb).
+    for uri in client.get("post_logout_redirect_uris") or []:
+        try:
+            parts = urlsplit(uri)
+            bad = not parts.scheme or bool(parts.username or parts.password)
+        except ValueError:
+            bad = True
+        if bad:
+            raise _invalid_redirect_uri(
+                f"post-logout redirect URI must be an absolute URI without credentials: {uri}"
+            )
+        if not is_redirect_uri_transport_allowed(opts, uri):
+            raise _invalid_redirect_uri(f"{INSECURE_REDIRECT_URI_MESSAGE}: {uri}")
 
     supported = set(get_supported_grant_types(opts))
     for grant_type in grant_types:

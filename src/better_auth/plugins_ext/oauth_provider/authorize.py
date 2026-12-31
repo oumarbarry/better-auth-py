@@ -39,6 +39,7 @@ from .resources import resolve_resource_policy, to_resource_list
 from .signed_query import Pairs
 from .token import _resource_issue
 from .utils import (
+    INSECURE_REDIRECT_URI_MESSAGE,
     OAuthError,
     client_allows_grant,
     find_consent,
@@ -47,9 +48,11 @@ from .utils import (
     handle_redirect,
     is_loopback_ip,
     is_pkce_required,
+    is_redirect_uri_transport_allowed,
+    is_unambiguous_uri,
     normalize_timestamp_value,
     parse_prompt,
-    safe_url_issue,
+    redirect_uri_syntax_issue,
     search_params_to_query,
     sign_oauth_query,
     store_token,
@@ -295,7 +298,7 @@ def parse_authorization_query(query: dict[str, Any]) -> dict[str, Any]:
         _string_field(query, field)
     redirect_uri = _string_field(query, "redirect_uri")
     if redirect_uri is not None:
-        issue = safe_url_issue(redirect_uri)
+        issue = redirect_uri_syntax_issue(redirect_uri)  # TS a3f50d064
         if issue:
             raise _QueryIssue("invalid_request", f"redirect_uri: {issue}")
     for field in ("scope", "state"):
@@ -372,45 +375,25 @@ async def resolve_trusted_redirect_uri(
         return None
     if not client or client.get("disabled"):
         return None
+    is_web = client.get("applicationType") == "web"
+    if not is_redirect_uri_transport_allowed(opts, redirect_uri, is_web):
+        return None
     return redirect_uri if await _redirect_uri_allowed(opts, client, redirect_uri) else None
-
-
-_PRINTABLE_ASCII = re.compile(r"^[\x21-\x7e]+$")
-
-
-def _is_unambiguous_custom_redirect_uri(uri: str) -> bool:
-    """TS ``isSafeCustomRedirectUri`` (authorize.ts:339): SafeUrl and no userinfo.
-
-    Stricter than TS on purpose. A TS callback parses the URI with WHATWG ``new URL``, as the
-    browser will; a Python callback likely uses ``urlsplit``, which reads a different host for
-    ``https://evil.com\\.x.example.com``, ``https:/evil.com`` or strings with whitespace,
-    control or non-ASCII characters. Such URIs never reach the callback: printable ASCII only,
-    no backslash, no ``@``, and http(s) needs ``scheme://`` and a host."""
-    if not _PRINTABLE_ASCII.match(uri) or "\\" in uri:
-        return False
-    try:
-        parts = urlsplit(uri)
-        hostname = parts.hostname
-        parts.port  # noqa: B018 - raises ValueError on a non-numeric port
-    except ValueError:
-        return False
-    if "@" in parts.netloc or safe_url_issue(uri) is not None:
-        return False
-    if parts.scheme.lower() in ("http", "https"):
-        return uri.lower().startswith(f"{parts.scheme.lower()}://") and bool(hostname)
-    return True
 
 
 async def _redirect_uri_allowed(opts: Any, client: dict[str, Any], redirect_uri: str) -> bool:
     """TS authorize.ts:590: the built-in match, or ``validate_redirect_uri`` when configured.
-    The callback never sees a URI that fails SafeUrl or carries userinfo, and a throwing
-    callback rejects (fail closed)."""
+    Callers apply the transport policy first. The callback never sees a URI a browser could
+    read differently (TS ``isSafeCustomRedirectUri`` plus :func:`is_unambiguous_uri`), and
+    a throwing callback rejects (fail closed)."""
     registered = client.get("redirectUris") or []
-    default_result = _match_redirect_uri(registered, redirect_uri)
+    default_result = _match_redirect_uri(
+        registered, redirect_uri, is_web_client=client.get("applicationType") == "web"
+    )
     validate = getattr(opts, "validate_redirect_uri", None)
     if not validate:
         return default_result
-    if not _is_unambiguous_custom_redirect_uri(redirect_uri):
+    if not is_unambiguous_uri(redirect_uri):
         return False
     try:
         return bool(await _maybe_await(validate(redirect_uri, list(registered), default_result)))
@@ -567,6 +550,13 @@ async def authorize_endpoint(
         )
 
     # 5. redirect_uri match — exact string OR RFC 8252 §7.3 loopback-IP (port-agnostic).
+    # TS authorize.ts:607 (a3f50d064): the HTTPS policy runs before the match.
+    if query.get("redirect_uri") and not is_redirect_uri_transport_allowed(
+        opts, query["redirect_uri"], client.get("applicationType") == "web"
+    ):
+        return handle_redirect(
+            ctx, get_error_url(ctx, "invalid_request", INSECURE_REDIRECT_URI_MESSAGE)
+        )
     if not query.get("redirect_uri") or not await _redirect_uri_allowed(
         opts, client, query["redirect_uri"]
     ):
@@ -810,10 +800,13 @@ def _strip_loopback_redirect_port(uri: str) -> str | None:
     return uri[: start + port_start] + uri[end:]
 
 
-def _match_redirect_uri(registered_uris: list[str], requested: str | None) -> bool:
+def _match_redirect_uri(
+    registered_uris: list[str], requested: str | None, *, is_web_client: bool = False
+) -> bool:
     """TS ``findRegisteredRedirectUri`` (authorize.ts:306): an exact match, or an http loopback
     redirect that differs from a registered one only by its port (RFC 8252 §7.3, RFC 9700
-    §4.1.3). A requested URI with a fragment or userinfo never matches."""
+    §4.1.3). Web clients, on loopback only through ``allow_insecure_redirect_uri``, must match
+    exactly (a3f50d064). A requested URI with a fragment or userinfo never matches."""
     if not requested:
         return False
     try:
@@ -823,7 +816,7 @@ def _match_redirect_uri(registered_uris: list[str], requested: str | None) -> bo
         return False
     if not parsed.scheme or "#" in requested or has_userinfo:
         return False
-    without_port = _strip_loopback_redirect_port(requested)
+    without_port = None if is_web_client else _strip_loopback_redirect_port(requested)
     for registered in registered_uris:
         if registered == requested:
             return True

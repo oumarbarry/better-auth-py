@@ -165,13 +165,18 @@ async def test_unsupported_grant_type_carries_no_store_headers():
 async def test_unsafe_redirect_uri_rejected_by_schema():
     auth = provider_auth()
     async with client_for(auth) as c:
-        res = await token(c, grant_type="authorization_code", code="x", redirect_uri="http://a.io")
+        res = await token(
+            c, grant_type="authorization_code", code="x", redirect_uri="javascript:alert(1)"
+        )
+        # a3f50d064: the token schema checks syntax only; http is no longer refused here.
+        http = await token(c, grant_type="authorization_code", code="x", redirect_uri="http://a.io")
     assert res.json() == {
         "error": "invalid_request",
         "error_description": (
-            "redirect_uri: Redirect URI must use HTTPS (HTTP allowed only for loopback hosts)"
+            "redirect_uri: URL cannot use javascript:, data:, or vbscript: scheme"
         ),
     }
+    assert "redirect_uri" not in http.json()["error_description"]
 
 
 # --- client authentication (utils/index.ts:545-965) ----------------------------------

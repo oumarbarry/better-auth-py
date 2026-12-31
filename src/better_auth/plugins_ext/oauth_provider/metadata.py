@@ -17,7 +17,6 @@ from .utils import (
     PRIVATE_KEY_JWT_SIGNING_ALGORITHMS,
     get_jwt_plugin,
     get_supported_grant_types,
-    is_loopback_host,
 )
 
 if TYPE_CHECKING:
@@ -28,15 +27,13 @@ METADATA_CACHE_CONTROL = "public, max-age=15, stale-while-revalidate=15, stale-i
 
 
 def validate_issuer_url(issuer: str) -> str:
-    """HTTP->HTTPS for non-loopback, strip query/fragment/trailing slash, preserve path — TS
-    ``validateIssuerUrl``. Returns the input unchanged if it is not a parseable absolute URL."""
+    """Strip query/fragment/trailing slash, preserve path, TS ``validateIssuerUrl``. The scheme
+    is kept as configured: the issuer must match the ``iss`` of issued tokens (RFC 9207 §2.4,
+    a3f50d064). Returns the input unchanged if it is not a parseable absolute URL."""
     parts = urlsplit(issuer)
     if not parts.scheme or not parts.netloc:
         return issuer
-    scheme = parts.scheme
-    if scheme != "https" and not is_loopback_host(parts.netloc):
-        scheme = "https"
-    rebuilt = urlunsplit((scheme, parts.netloc, parts.path, "", ""))
+    rebuilt = urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
     return rebuilt.rstrip("/")
 
 

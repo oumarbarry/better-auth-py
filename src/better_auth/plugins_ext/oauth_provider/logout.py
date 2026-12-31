@@ -40,14 +40,16 @@ from ..sso.host import classify_host, is_public_routable_host
 from .authorize import get_issuer
 from .client_crud import get_client
 from .utils import (
+    INSECURE_REDIRECT_URI_MESSAGE,
     OAuthError,
     _decrypt_stored_client_secret,
     _load_verify_keys,
     get_jwt_plugin,
     handle_redirect,
+    is_redirect_uri_transport_allowed,
+    redirect_uri_syntax_issue,
     resolve_ctx_secret_config,
     resolve_subject_identifier,
-    safe_url_issue,
 )
 
 if TYPE_CHECKING:
@@ -591,6 +593,9 @@ async def _confirmed_redirect(
         return None, True
     if not state.get("clientId") or not state.get("postLogoutRedirectUri"):
         return None, False
+    # The policy may have changed since the confirmation state was issued (TS logout.ts:779).
+    if not is_redirect_uri_transport_allowed(opts, state["postLogoutRedirectUri"]):
+        return None, True
     client = await _get_logout_client(ctx, opts, state["clientId"])
     if not client or client.get("disabled") or not client.get("enableEndSession"):
         return None, True
@@ -635,6 +640,9 @@ def _client_gate(ctx: Ctx, client: dict[str, Any]) -> AuthResponse | None:
 
 async def _rp_initiated_logout(ctx: Ctx, opts: Any, request: dict[str, str], cookies: Cookies):
     """TS ``rpInitiatedLogoutEndpoint`` (logout.ts:887-1021)."""
+    uri = request.get("post_logout_redirect_uri")
+    if uri and not is_redirect_uri_transport_allowed(opts, uri):  # TS logout.ts:900
+        return _protocol_error(ctx, 400, "invalid_request", INSECURE_REDIRECT_URI_MESSAGE)
     current = await _current_browser_session(ctx)
 
     if "id_token_hint" not in request:
@@ -735,7 +743,7 @@ def _validate_logout_fields(source: dict[str, Any]) -> dict[str, str]:
             raise OAuthError(400, "invalid_request", f"{name} must be a string")
         fields[name] = source[name]
     uri = fields.get("post_logout_redirect_uri")
-    if uri is not None and (issue := safe_url_issue(uri)):
+    if uri is not None and (issue := redirect_uri_syntax_issue(uri)):  # TS a3f50d064
         raise OAuthError(400, "invalid_request", f"post_logout_redirect_uri: {issue}")
     return fields
 

@@ -429,21 +429,90 @@ def is_loopback_host(netloc: str) -> bool:
     return host == "127.0.0.1" or host.startswith("127.")
 
 
-def safe_url_issue(value: str) -> str | None:
-    """The first ``SafeUrlSchema`` issue message for ``value`` (core utils/redirect-uri.ts:39),
-    or ``None`` when it passes: an absolute URL, no ``javascript:``/``data:``/``vbscript:``, no
-    fragment, and HTTPS except for loopback hosts. Custom app schemes (``myapp://cb``) pass."""
+#: TS core redirect-uri.ts INSECURE_REDIRECT_URI_MESSAGE (a3f50d064).
+INSECURE_REDIRECT_URI_MESSAGE = "Redirect URI must use HTTPS (HTTP allowed only for loopback hosts)"
+
+
+def redirect_uri_syntax_issue(value: str) -> str | None:
+    """The first ``RedirectUriSyntaxSchema`` issue (core redirect-uri.ts, a3f50d064): an
+    absolute URL, no ``javascript:``/``data:``/``vbscript:``, no fragment. No HTTPS rule;
+    callers apply :func:`is_redirect_uri_transport_allowed`. Custom schemes pass."""
     parts = urlsplit(value.strip())
     if not parts.scheme:
         return "Invalid URL"  # z.url() rejects relative URLs
-    scheme = parts.scheme.lower() + ":"
-    if scheme in DANGEROUS_URL_SCHEMES:
+    if parts.scheme.lower() + ":" in DANGEROUS_URL_SCHEMES:
         return "URL cannot use javascript:, data:, or vbscript: scheme"
     if "#" in value:
         return "Redirect URI must not contain a fragment component"
-    if scheme == "http:" and not is_loopback_host(parts.netloc):
-        return "Redirect URI must use HTTPS (HTTP allowed only for loopback hosts)"
     return None
+
+
+def safe_url_issue(value: str) -> str | None:
+    """The first ``SafeUrlSchema`` issue message for ``value`` (core utils/redirect-uri.ts:39),
+    or ``None`` when it passes: :func:`redirect_uri_syntax_issue`, then HTTPS except for
+    loopback hosts. Custom app schemes (``myapp://cb``) pass."""
+    if issue := redirect_uri_syntax_issue(value):
+        return issue
+    parts = urlsplit(value.strip())
+    if parts.scheme.lower() == "http" and not is_loopback_host(parts.netloc):
+        return INSECURE_REDIRECT_URI_MESSAGE
+    return None
+
+
+_PRINTABLE_ASCII = re.compile(r"^[\x21-\x7e]+$")
+
+
+def is_unambiguous_uri(uri: str) -> bool:
+    """Whether Python's ``urlsplit`` and a browser read the same URI. Guards every callback
+    that judges a URI (``validate_redirect_uri``, ``allow_insecure_redirect_uri``).
+
+    Stricter than TS on purpose. A TS callback parses with WHATWG ``new URL``, as the browser
+    will; a Python callback likely uses ``urlsplit``, which reads a different host for
+    ``https://evil.com\\.x.example.com``, ``https:/evil.com`` or strings with whitespace,
+    control or non-ASCII characters. Such URIs never reach a callback: printable ASCII only,
+    no backslash, no ``@`` in the authority, and http(s) needs ``scheme://`` and a host."""
+    if not _PRINTABLE_ASCII.match(uri) or "\\" in uri:
+        return False
+    try:
+        parts = urlsplit(uri)
+        hostname = parts.hostname
+        parts.port  # noqa: B018 - raises ValueError on a non-numeric port
+    except ValueError:
+        return False
+    if "@" in parts.netloc or redirect_uri_syntax_issue(uri) is not None:
+        return False
+    if parts.scheme.lower() in ("http", "https"):
+        return uri.lower().startswith(f"{parts.scheme.lower()}://") and bool(hostname)
+    return True
+
+
+def is_insecure_redirect_uri_allowed(opts: Any, uri: str) -> bool:
+    """TS ``isInsecureRedirectUriAllowed`` (utils/index.ts, a3f50d064): runs
+    ``allow_insecure_redirect_uri`` with the parsed ``urlsplit`` result, failing closed. URIs
+    with credentials, or that a browser could read differently, are never accepted."""
+    allow = getattr(opts, "allow_insecure_redirect_uri", None)
+    if allow is None or not is_unambiguous_uri(uri):
+        return False
+    try:
+        return allow(urlsplit(uri)) is True
+    except Exception:
+        return False
+
+
+def is_redirect_uri_transport_allowed(opts: Any, uri: str, is_web_client: bool = False) -> bool:
+    """TS ``isRedirectUriTransportAllowed``: ``http:`` only on loopback hosts for clients that
+    are not ``web``, or when ``allow_insecure_redirect_uri`` accepts it."""
+    try:
+        parts = urlsplit(uri)
+    except ValueError:
+        return False
+    if not parts.scheme:
+        return False
+    if parts.scheme.lower() != "http":
+        return True
+    if not is_web_client and is_loopback_host(parts.netloc):
+        return True
+    return is_insecure_redirect_uri_allowed(opts, uri)
 
 
 def is_safe_url(value: str) -> bool:

@@ -68,11 +68,11 @@ from .utils import (
     is_session_bound_refresh_token,
     normalize_timestamp_value,
     parse_client_metadata,
+    redirect_uri_syntax_issue,
     resolve_ctx_secret_config,
     resolve_refresh_token_session,
     resolve_subject_identifier,
     resolved_issuer,
-    safe_url_issue,
     store_token,
     throw_invalid_client,
     verify_client_secret,
@@ -1529,7 +1529,7 @@ def validate_token_body(body: dict[str, Any]) -> None:
     if redirect_uri is not None:
         if not isinstance(redirect_uri, str):
             raise OAuthError(400, "invalid_request", _type_issue("redirect_uri", redirect_uri))
-        issue = safe_url_issue(redirect_uri)
+        issue = redirect_uri_syntax_issue(redirect_uri)  # TS a3f50d064
         if issue:
             raise OAuthError(400, "invalid_request", f"redirect_uri: {issue}")
     # ``resource: ResourceUriSchema | ResourceUriSchema[]`` (oauth.ts:919). A malformed or

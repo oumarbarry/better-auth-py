@@ -108,6 +108,7 @@ All options are keyword arguments of `OAuthProviderPlugin`.
 | `signup`, `select_account`, `post_login` | `dict \| None` | `None` | Extra screens in the authorize flow. `post_login["shouldRedirect"]` also receives `isContinuation`: `True` when the user comes back through `/oauth2/continue` with `postLogin`. The client sends that request, so check the session before returning `False`. |
 | `cached_trusted_clients` | `set[str] \| None` | `None` | Client ids cached in memory. They cannot be changed through the client endpoints. |
 | `request_uri_resolver` | `callable \| None` | `None` | Resolves a `request_uri` authorization parameter. |
+| `allow_insecure_redirect_uri` | `callable \| None` | `None` | `(url) -> bool` that admits an `http:` redirect or post-logout redirect URI the default rules refuse, for a deployment served over plain HTTP on a private network, or a web client on `localhost` in development. `url` is the `urllib.parse.urlsplit` result. Applies to registration, client updates, `/oauth2/authorize` and `/oauth2/end-session`. Raising refuses, and URIs with credentials or that browsers could read differently are always refused. A web client on loopback must use the registered port. Plain HTTP exposes codes to anyone on the network path: accept only hosts you control. |
 | `validate_redirect_uri` | `callable \| None` | `None` | `(redirect_uri, registered_uris, default_result) -> bool` (may be async) that decides whether `/oauth2/authorize` accepts a redirect URI, for example preview deployments with changing hosts. `default_result` is the built-in match. Returning `False` or raising rejects. URIs that browsers and Python could read differently (credentials, backslashes, spaces, control or non-ASCII characters, `https:` without `//` and a host) are refused before it runs. Accept only hosts you control. |
 
 ### Protected resources
@@ -179,6 +180,9 @@ Redirect URI rules:
   such as `cursor://anysphere.cursor-mcp/oauth/callback`. Pairwise clients
   cannot use that last form.
 - A redirect URI never carries credentials or a fragment.
+- `post_logout_redirect_uris` follow the same HTTPS rule (HTTP on loopback
+  hosts), and a refused one answers `invalid_redirect_uri`.
+- `allow_insecure_redirect_uri` can admit other `http:` URIs.
 
 Clients stored by 1.0 keep working until they are updated.
 
@@ -204,6 +208,9 @@ Clients stored by 1.0 keep working until they are updated.
 - Reusing an authorization code revokes the tokens already issued for it.
 
 ## Authorize endpoint
+
+The issuer is `base_url` plus `base_path` as configured, `http:` included:
+it must match the `iss` of issued tokens.
 
 `/oauth2/authorize` takes the request as a GET query or a form POST. It
 supports the OIDC `claims` parameter and enforces `max_age`. An invalid

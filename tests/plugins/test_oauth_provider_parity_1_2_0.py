@@ -706,3 +706,109 @@ async def test_unknown_client_is_invalid_client_before_the_grant_lookup(form):
         )
     assert res.status_code == 400, res.text  # client_secret_post: no challenge
     assert res.json() == {"error": "invalid_client", "error_description": "client not found"}
+
+
+# --- a3f50d064 / 79d61b0fb http on private networks ---------------------------------------
+
+LAN = "http://192.168.1.50:8000/cb"
+INSECURE = "Redirect URI must use HTTPS (HTTP allowed only for loopback hosts)"
+
+
+def _lan_only(seen=None):
+    def allow(url):
+        if seen is not None:
+            seen.append(url)
+        return url.hostname == "192.168.1.50"
+
+    return allow
+
+
+async def test_http_issuer_on_a_private_network_is_kept_as_configured():
+    from better_auth.plugins_ext.jwt import JWTPlugin
+    from better_auth.plugins_ext.oauth_provider import OAuthProviderPlugin
+    from conftest import make_auth
+
+    auth = make_auth(
+        base_url="http://auth.internal:3000", plugins=[JWTPlugin(), OAuthProviderPlugin()]
+    )
+    async with make_test_client(auth) as client:
+        doc = (await client.get("/api/auth/.well-known/oauth-authorization-server")).json()
+    assert doc["issuer"] == "http://auth.internal:3000/api/auth"
+
+
+async def test_allow_insecure_redirect_uri_admits_http_on_a_private_network():
+    seen = []
+    auth = clients_auth(allow_insecure_redirect_uri=_lan_only(seen))
+    async with make_test_client(auth) as client:
+        await sign_up(client)
+        res = await register(client, redirect_uris=[LAN], post_logout_redirect_uris=[LAN])
+        assert res.status_code == 201, res.text
+        assert seen and seen[0].hostname == "192.168.1.50"
+        native = await register(
+            client, redirect_uris=["http://192.168.1.50/app"], application_type="native"
+        )
+        assert native.status_code == 201, native.text
+        # Loopback keeps the exact-host rule.
+        loop = await register(client, redirect_uris=["http://127.1/cb"], application_type="native")
+        assert loop.json()["error"] == "invalid_redirect_uri"
+        other = await register(client, redirect_uris=["http://10.0.0.9/cb"])
+        assert other.json()["error"] == "invalid_redirect_uri"
+
+
+async def test_post_logout_redirect_uri_errors_are_invalid_redirect_uri():
+    auth = clients_auth()
+    async with make_test_client(auth) as client:
+        await sign_up(client)
+        res = await register(client, redirect_uris=[RP], post_logout_redirect_uris=[LAN])
+        assert res.status_code == 400
+        assert res.json() == {
+            "error": "invalid_redirect_uri",
+            "error_description": f"{INSECURE}: {LAN}",
+        }
+        cred = "https://u:p@rp.example.com/out"
+        res = await register(client, redirect_uris=[RP], post_logout_redirect_uris=[cred])
+        assert res.json() == {
+            "error": "invalid_redirect_uri",
+            "error_description": (
+                f"post-logout redirect URI must be an absolute URI without credentials: {cred}"
+            ),
+        }
+
+
+async def test_authorize_applies_the_transport_policy_and_exact_web_loopback_match():
+    auth = provider_auth(
+        allow_insecure_redirect_uri=lambda url: url.hostname in ("192.168.1.50", "localhost")
+    )
+    await seed_client(
+        auth,
+        scopes=["openid"],
+        applicationType="web",
+        redirectUris=[LAN, "http://localhost:3000/cb"],
+    )
+    async with make_client(auth) as client:
+        assert loc_of(await client.get(authorize_url(redirect_uri=LAN, scope="openid"))).startswith(
+            LOGIN
+        )
+        # A web client on loopback must match the registered port.
+        loc = loc_of(
+            await client.get(authorize_url(redirect_uri="http://localhost:4000/cb", scope="openid"))
+        )
+        assert "/error" in loc and "invalid_redirect" in loc
+    auth = provider_auth()
+    await seed_client(auth, scopes=["openid"], applicationType="web", redirectUris=[LAN])
+    async with make_client(auth) as client:
+        loc = loc_of(await client.get(authorize_url(redirect_uri=LAN, scope="openid")))
+        assert "/error" in loc and "error=invalid_request" in loc
+
+
+async def test_end_session_refuses_an_insecure_post_logout_redirect_uri():
+    from urllib.parse import urlencode
+
+    auth = provider_auth()
+    async with make_client(auth) as client:
+        res = await client.get(
+            "/api/auth/oauth2/end-session?"
+            + urlencode({"client_id": "client-1", "post_logout_redirect_uri": LAN})
+        )
+    assert res.status_code == 400
+    assert res.json() == {"error": "invalid_request", "error_description": INSECURE}

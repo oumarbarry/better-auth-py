@@ -187,6 +187,7 @@ class OAuthProviderPlugin(Plugin):
         enforce_per_client_resources: bool | None = None,
         identifier_validator: Any = None,
         validate_redirect_uri: Any = None,
+        allow_insecure_redirect_uri: Any = None,
         dpop: dict[str, Any] | None = None,
         allow_public_client_prelogin: bool = False,
         disable_jwt_plugin: bool = False,
@@ -342,6 +343,9 @@ class OAuthProviderPlugin(Plugin):
         # (redirect_uri, registered_uris, default_result) -> bool, sync or async; replaces the
         # built-in redirect_uri match at authorize (TS types/index.ts validateRedirectUri).
         self.validate_redirect_uri = validate_redirect_uri
+        # (urlsplit result) -> bool for http redirect URIs the default policy refuses (TS types
+        # allowInsecureRedirectUri, a3f50d064).
+        self.allow_insecure_redirect_uri = allow_insecure_redirect_uri
         # DPoP proof settings {proofMaxAgeSeconds, signingAlgorithms} (TS types/index.ts:1370).
         self.dpop = dpop or {}
         self.allow_public_client_prelogin = allow_public_client_prelogin
