@@ -438,3 +438,52 @@ async def test_get_account_fields_none_stores_nothing_and_an_error_redirects():
         r = await start_and_callback(client)
     assert "error=unable_to_get_user_info" in r.headers["location"]
     assert await _github_account(auth) is None
+
+
+# --- the authorization endpoint keeps its own query (TS 69e14d89b, ddcb9a25e) ----------
+
+
+def _authorize(endpoint: str, **kwargs) -> str:
+    from better_auth.oauth.machinery import build_authorization_url
+
+    return build_authorization_url(
+        authorization_endpoint=endpoint,
+        client_id="client-123",
+        state="state-xyz",
+        redirect_uri="https://app/cb",
+        **kwargs,
+    )
+
+
+def _query(url: str) -> str:
+    return url.split("?", 1)[1]
+
+
+def test_authorization_endpoint_query_text_is_kept_and_params_replace_same_names():
+    from urllib.parse import parse_qs
+
+    url = _authorize("https://idp.example/authorize?tenant=acme%20inc&value=~")
+    assert _query(url).startswith("tenant=acme%20inc&value=~&response_type=code&")
+    assert parse_qs(_query(url))["client_id"] == ["client-123"]
+
+    url = _authorize("https://idp.example/authorize?prompt=login&tenant=acme%20inc", prompt="c")
+    assert _query(url).startswith("tenant=acme%20inc&response_type=")
+    assert parse_qs(_query(url))["prompt"] == ["c"]
+
+
+def test_authorization_endpoint_query_keeps_empty_segments_and_odd_names():
+    from urllib.parse import parse_qs
+
+    url = _authorize("https://idp.example/authorize?tenant=acme&&value=~&&prompt=login", prompt="c")
+    assert _query(url).startswith("tenant=acme&&value=~&&response_type=")
+    assert parse_qs(_query(url))["prompt"] == ["c"]
+    assert _query(_authorize("https://idp.example/authorize?prompt=login&", prompt="c")).startswith(
+        "&response_type="
+    )
+    url = _authorize("https://idp.example/authorize?tenant=acme&?", additional_params={"?": "new"})
+    assert _query(url).startswith("tenant=acme&response_type=")
+    assert parse_qs(_query(url))["?"] == ["new"]
+    url = _authorize("https://idp.example/authorize??state=stale")
+    assert _query(url).startswith("?state=stale&response_type=")
+    assert parse_qs(_query(url))["state"] == ["state-xyz"]
+    assert _authorize("https://idp.example/authorize#frag").endswith("#frag")

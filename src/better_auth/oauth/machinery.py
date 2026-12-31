@@ -18,7 +18,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
-from urllib.parse import quote_plus, urlencode
+from urllib.parse import quote_plus, unquote_plus, urlencode
 
 import httpx
 import jwt
@@ -158,7 +158,22 @@ def build_authorization_url(
             params[key] = value
     # URLSearchParams serialization (``*`` literal, ``~`` escaped)
     query = urlencode(params, quote_via=lambda value, *_: _form_url_encode(str(value)))
-    return f"{authorization_endpoint}?{query}"
+    return _with_query_params(authorization_endpoint, query, params)
+
+
+def _with_query_params(endpoint: str, query: str, params: dict[str, str]) -> str:
+    """TS create-authorization-url.ts ``withQueryParams`` (69e14d89b, ddcb9a25e): add
+    ``query`` to the endpoint's own query and drop the pairs ``params`` replaces. The
+    rest keeps its text, empty segments included, as a provider may sign it."""
+    base, hash_mark, fragment = endpoint.partition("#")
+    base, _, existing = base.partition("?")
+    kept = [
+        pair
+        for pair in (existing.split("&") if existing else [])
+        if pair == "" or unquote_plus(pair.partition("=")[0]) not in params
+    ]
+    search = "&".join([*kept, query] if query else kept)
+    return f"{base}{'?' + search if search else ''}{hash_mark}{fragment}"
 
 
 def _form_url_encode(value: str) -> str:
