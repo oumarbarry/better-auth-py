@@ -353,7 +353,9 @@ async def _resolve_introspection_sub(
     if not payload.get("active") or not payload.get("sub"):
         return payload
     issuer_id = payload.get("client_id") or payload.get("azp")
-    if not issuer_id:
+    # A client_credentials token names its client as the subject, and a client has no
+    # pairwise identifier: only a user subject is re-derived (TS 260b86979).
+    if not issuer_id or payload["sub"] == issuer_id:
         return payload
     issuing = client if issuer_id == client["clientId"] else await get_client(ctx, opts, issuer_id)
     if not issuing:

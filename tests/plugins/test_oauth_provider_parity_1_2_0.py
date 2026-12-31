@@ -1415,3 +1415,28 @@ async def test_a_hung_jwks_fetch_is_cancelled_at_the_deadline(monkeypatch, jwks_
     await asyncio.sleep(0.01)
     assert cancelled
     assert ca._jwks_fetches == {}
+
+
+# --- 260b86979 a client_credentials token keeps the client id as sub ----------------------
+
+
+async def test_introspected_client_credentials_sub_is_the_client_id():
+    from test_oauth_provider_token import PAIRWISE, RESOURCE, SECRET, introspect, seed, unverified
+    from test_oauth_provider_token import make_client as token_client
+    from test_oauth_provider_token import provider_auth as token_auth
+
+    auth = token_auth(pairwise_secret=PAIRWISE, valid_audiences=[RESOURCE])
+    await seed(
+        auth, subjectType="pairwise", clientCredentialsScopes=["read:posts"], scopes=["read:posts"]
+    )
+    creds = {"client_id": "client-1", "client_secret": SECRET}
+    async with token_client(auth) as c:
+        res = await c.post(
+            "/api/auth/oauth2/token",
+            data={"grant_type": "client_credentials", "resource": RESOURCE, **creds},
+        )
+        assert unverified(res.json()["access_token"])["sub"] == "client-1"
+        assert res.status_code == 200, res.text
+        body = (await introspect(c, token=res.json()["access_token"], **creds)).json()
+    assert body["active"] is True
+    assert body["sub"] == "client-1"
