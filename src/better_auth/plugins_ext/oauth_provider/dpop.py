@@ -449,8 +449,18 @@ def get_dpop_proof_jwt(ctx: Ctx) -> str | None:
 
 
 def get_endpoint_url(ctx: Ctx, path: str) -> str:
-    """The request URL, else ``baseURL + path`` (TS oauth-provider dpop.ts:9)."""
-    return ctx.request.url or f"{ctx.auth.base_url}{ctx.auth.base_path}{path}"
+    """The endpoint's public URL, the DPoP ``htu`` clients sign (TS dpop.ts:16, 54a09948e and
+    cdd491b9d): origin and base path of ``baseURL`` (not the request URL, whose host a proxy
+    can rewrite) plus the request's own path below the base path. ``path`` is the fallback
+    without an HTTP request or when the request path is outside the base path."""
+    base = f"{ctx.auth.base_url}{ctx.auth.base_path}".rstrip("/")
+    if not ctx.request.url or not base:
+        return f"{base}{path}"
+    base_path = urlsplit(base).path.rstrip("/")
+    request_path = urlsplit(ctx.request.url).path
+    if request_path.startswith(f"{base_path}/"):
+        return f"{base}{request_path[len(base_path) :]}"
+    return f"{base}{path}"
 
 
 # --- resource-challenge.ts DPoP challenge --------------------------------------------

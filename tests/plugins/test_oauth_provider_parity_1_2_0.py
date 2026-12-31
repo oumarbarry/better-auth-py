@@ -308,3 +308,34 @@ async def test_resource_identifiers_reject_empty_fragments_and_script_schemes(id
         "error": "invalid_target",
         "error_description": f"resource identifier {identifier} is invalid: {reason}",
     }
+
+
+# --- 54a09948e / cdd491b9d DPoP htu from the public base URL ----------------------------
+
+
+async def test_dpop_htu_is_checked_against_the_public_url_behind_a_proxy():
+    from httpx import ASGITransport, AsyncClient
+    from test_oauth_provider_dpop_tokens import TOKEN_URL, Key, code_form, post_token
+    from test_oauth_provider_token import provider_auth as token_auth
+    from test_oauth_provider_token import seed
+
+    from conftest import make_app
+
+    auth = token_auth()
+    await seed(auth)
+    key = Key()
+    # The proxy forwards to an internal host; clients sign the public URL.
+    internal = "http://internal:8080"
+    async with AsyncClient(
+        transport=ASGITransport(app=make_app(auth)),
+        base_url=internal,
+        headers={"origin": "http://localhost:3000"},
+    ) as c:
+        await sign_up(c)
+        form = await code_form(c)
+        res = await post_token(
+            c, form, await key.proof("POST", f"{internal}/api/auth/oauth2/token")
+        )
+        assert res.status_code == 400 and res.json()["error"] == "invalid_dpop_proof"
+        res = await post_token(c, form, await key.proof("POST", TOKEN_URL))
+        assert res.status_code == 200, res.text

@@ -542,7 +542,13 @@ def test_proof_header_and_endpoint_url():
         ),
     )
     assert get_dpop_proof_jwt(real) == "proof"
-    assert get_endpoint_url(real, "/oauth2/token") == "https://issuer.example/api/auth/oauth2/token"
+    # 54a09948e / cdd491b9d: the public base URL, plus the request path below the base path.
+    public = "http://localhost:3000/api/auth/oauth2/token"
+    assert get_endpoint_url(real, "/oauth2/token") == public
+    real.request.url = "https://issuer.example/api/auth/oauth2/token/"
+    assert get_endpoint_url(real, "/oauth2/token") == f"{public}/"
+    real.request.url = "https://issuer.example/rewritten/token"
+    assert get_endpoint_url(real, "/oauth2/token") == public
 
 
 # --- resource-challenge.ts DPoP challenge -------------------------------------------
