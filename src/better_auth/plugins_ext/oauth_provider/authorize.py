@@ -375,6 +375,32 @@ async def resolve_trusted_redirect_uri(
     return redirect_uri if await _redirect_uri_allowed(opts, client, redirect_uri) else None
 
 
+_PRINTABLE_ASCII = re.compile(r"^[\x21-\x7e]+$")
+
+
+def _is_unambiguous_custom_redirect_uri(uri: str) -> bool:
+    """TS ``isSafeCustomRedirectUri`` (authorize.ts:339): SafeUrl and no userinfo.
+
+    Stricter than TS on purpose. A TS callback parses the URI with WHATWG ``new URL``, as the
+    browser will; a Python callback likely uses ``urlsplit``, which reads a different host for
+    ``https://evil.com\\.x.example.com``, ``https:/evil.com`` or strings with whitespace,
+    control or non-ASCII characters. Such URIs never reach the callback: printable ASCII only,
+    no backslash, no ``@``, and http(s) needs ``scheme://`` and a host."""
+    if not _PRINTABLE_ASCII.match(uri) or "\\" in uri:
+        return False
+    try:
+        parts = urlsplit(uri)
+        hostname = parts.hostname
+        parts.port  # noqa: B018 - raises ValueError on a non-numeric port
+    except ValueError:
+        return False
+    if "@" in parts.netloc or safe_url_issue(uri) is not None:
+        return False
+    if parts.scheme.lower() in ("http", "https"):
+        return uri.lower().startswith(f"{parts.scheme.lower()}://") and bool(hostname)
+    return True
+
+
 async def _redirect_uri_allowed(opts: Any, client: dict[str, Any], redirect_uri: str) -> bool:
     """TS authorize.ts:590: the built-in match, or ``validate_redirect_uri`` when configured.
     The callback never sees a URI that fails SafeUrl or carries userinfo, and a throwing
@@ -384,11 +410,9 @@ async def _redirect_uri_allowed(opts: Any, client: dict[str, Any], redirect_uri:
     validate = getattr(opts, "validate_redirect_uri", None)
     if not validate:
         return default_result
-    # TS isSafeCustomRedirectUri (authorize.ts:339).
+    if not _is_unambiguous_custom_redirect_uri(redirect_uri):
+        return False
     try:
-        parts = urlsplit(redirect_uri)
-        if safe_url_issue(redirect_uri) is not None or parts.username or parts.password:
-            return False
         return bool(await _maybe_await(validate(redirect_uri, list(registered), default_result)))
     except Exception:
         return False

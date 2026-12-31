@@ -5,6 +5,7 @@ Each test names the upstream commit it follows.
 
 from __future__ import annotations
 
+import pytest
 from test_oauth_provider_authorize import (
     LOGIN,
     authorize_url,
@@ -68,3 +69,42 @@ async def test_validate_redirect_uri_fails_closed_and_keeps_userinfo_out():
         assert "/error" in loc and "invalid_redirect" in loc
     # The userinfo URI never reaches the callback.
     assert all("@" not in uri for uri, _, _ in calls)
+
+
+@pytest.mark.parametrize(
+    "uri",
+    [
+        "https://evil.com\\.preview.example.com/cb",
+        "https:/u:p@evil.com/",
+        "https:/evil.com/",
+        "https:evil.com/cb",
+        "https:///evil.com/cb",
+        " https://pr-1.preview.example.com/cb",
+        "https://pr-1.preview.example.com/cb ",
+        "https://evil.com\t.preview.example.com/cb",
+        "https://evil.com\n.preview.example.com/cb",
+        "https://evil.com\x00.preview.example.com/cb",
+        "https://evil.com\u3002preview.example.com/cb",
+        "https://evil.com@pr-1.preview.example.com/cb",
+    ],
+)
+async def test_validate_redirect_uri_never_sees_ambiguous_uris(uri):
+    """Security review of 683ac1ddc: Python's urlsplit and browsers can disagree on the host of
+    these strings, so a urlsplit-based callback would approve a URI the browser sends to
+    evil.com. They are refused before the callback runs."""
+    calls = []
+
+    def validate(candidate, registered, default_result):
+        calls.append(candidate)
+        return True
+
+    auth = provider_auth(validate_redirect_uri=validate)
+    await seed_client(auth, scopes=["openid"])
+    async with make_client(auth) as client:
+        loc = loc_of(await client.get(authorize_url(redirect_uri=uri, scope="openid")))
+        assert "/error" in loc and "invalid_redirect" in loc
+        # The early error path refuses them too.
+        bad = authorize_url(redirect_uri=uri, scope="openid", code_challenge_method="plain")
+        loc = loc_of(await client.get(bad))
+        assert not loc.startswith("https://evil.com") and "/error" in loc
+    assert calls == []
