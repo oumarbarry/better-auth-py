@@ -487,3 +487,64 @@ def test_authorization_endpoint_query_keeps_empty_segments_and_odd_names():
     assert _query(url).startswith("?state=stale&response_type=")
     assert parse_qs(_query(url))["state"] == ["state-xyz"]
     assert _authorize("https://idp.example/authorize#frag").endswith("#frag")
+
+
+# --- token endpoint headers: one value per name, client auth wins (fb48efe10, c3a94c546)
+
+
+def _token_http(seen: list):
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.headers.get_list("authorization"))
+        seen.append(request.headers.get("x-tenant"))
+        return httpx.Response(200, json={"access_token": "t"})
+
+    return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+
+async def test_caller_headers_in_any_casing_are_replaced_by_client_auth():
+    from better_auth.oauth.machinery import exchange_code, refresh_access_token
+
+    seen: list = []
+    caller = {"Authorization": "Bearer caller", "X-Tenant": "acme"}
+    await exchange_code(
+        _token_http(seen),
+        token_endpoint="https://idp/token",
+        code="c",
+        redirect_uri="https://app/cb",
+        client_id="cid",
+        client_secret="cs",
+        authentication="basic",
+        headers=caller,
+    )
+    await refresh_access_token(
+        _token_http(seen),
+        token_endpoint="https://idp/token",
+        refresh_token="r",
+        client_id="cid",
+        client_secret="cs",
+        authentication="basic",
+        headers=caller,
+    )
+    basic = seen[0]
+    assert len(basic) == 1 and basic[0].startswith("Basic "), seen
+    assert seen == [basic, "acme", basic, "acme"]
+
+
+async def test_a_custom_token_auth_hook_replaces_caller_headers_in_any_casing():
+    from better_auth.oauth.machinery import TokenEndpointAuth, exchange_code
+
+    def customize(request):
+        request["headers"]["Authorization"] = "Custom hook"
+
+    seen: list = []
+    await exchange_code(
+        _token_http(seen),
+        token_endpoint="https://idp/token",
+        code="c",
+        redirect_uri="https://app/cb",
+        client_id="cid",
+        client_secret="",
+        headers={"authorization": "Bearer caller"},
+        token_endpoint_auth=TokenEndpointAuth("custom", customize_request=customize),
+    )
+    assert seen[0] == ["Custom hook"]
