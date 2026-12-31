@@ -66,3 +66,6 @@ the TS "client" path (rejecting server-only props and `userId`); the
   `NotImplementedError` at construction.
 - Quota/rate-limit updates use a guarded compare-and-swap against the DB row,
   so exactly one concurrent verify wins a `remaining` decrement.
+- The quota and the rate limit are claimed in one write. Since 1.2, a verify
+  refused with `RATE_LIMITED` no longer uses up `remaining`, and one refused with
+  `USAGE_EXCEEDED` no longer takes a rate-limit slot.

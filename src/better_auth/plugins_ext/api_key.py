@@ -251,6 +251,71 @@ def _evaluate_rate_limit(api_key: dict[str, Any], opts: _Config) -> _Decision:
     return _Decision("increment", now=now, max=max_requests, window_start=window_start)
 
 
+_Claim = tuple[list[Where], dict[str, int], dict[str, Any]]
+
+
+def _claim_remaining(api_key: dict[str, Any]) -> _Claim:
+    """TS ``claimRemaining``: the guarded write spending one unit of ``remaining``,
+    refilling first when due. Raises when the quota is exhausted."""
+    remaining = api_key.get("remaining")
+    if remaining is None:
+        return [Where("remaining", None)], {}, {}
+    refill_interval = api_key.get("refillInterval")
+    refill_amount = api_key.get("refillAmount")
+    last_refill = api_key.get("lastRefillAt")
+    now = utcnow()
+    refill_before = now - timedelta(milliseconds=refill_interval or 0)
+    if refill_amount and refill_interval and (last_refill or api_key["createdAt"]) < refill_before:
+        guard = (
+            Where("lastRefillAt", refill_before, "lt")
+            if last_refill
+            else Where("lastRefillAt", None)
+        )
+        return (
+            [guard, Where("refillAmount", refill_amount), Where("refillInterval", refill_interval)],
+            {},
+            {"remaining": refill_amount - 1, "lastRefillAt": now},
+        )
+    if remaining <= 0:
+        raise APIError(429, "USAGE_EXCEEDED", API_KEY_ERROR_CODES["USAGE_EXCEEDED"])
+    return [Where("remaining", 0, "gt")], {"remaining": -1}, {}
+
+
+def _claim_rate_limit(api_key: dict[str, Any], opts: _Config) -> _Claim:
+    """TS ``claimRateLimit``: the guarded write taking one rate-limit slot, guarded on
+    the window and on the limits it was evaluated against. Raises when the window is
+    full."""
+    decision = _evaluate_rate_limit(api_key, opts)
+    if decision.type == "deny":
+        raise _RateLimitedError(decision.message or "", decision.try_again_in)
+    policy = [
+        Where(field, api_key.get(field))
+        for field in ("rateLimitEnabled", "rateLimitMax", "rateLimitTimeWindow")
+    ]
+    if decision.type == "skip":
+        if decision.last_request is None:
+            return policy, {}, {}
+        return policy, {}, {"lastRequest": decision.last_request}
+    if decision.type == "increment":
+        return (
+            [
+                Where("lastRequest", decision.window_start, "gte"),
+                Where("requestCount", decision.max, "lt"),
+                *policy,
+            ],
+            {"requestCount": 1},
+            {"lastRequest": decision.now},
+        )
+    # start / reset open a fresh window, guarded so a concurrent increment in the same
+    # window is never overwritten
+    window_guard = (
+        Where("lastRequest", decision.window_start, "lt")
+        if decision.type == "reset"
+        else Where("lastRequest", None)
+    )
+    return [window_guard, *policy], {}, {"requestCount": 1, "lastRequest": decision.now}
+
+
 # --- module-level expired-sweep throttle (routes/index.ts:98) ------------------------
 
 _last_checked: datetime | None = None
@@ -698,97 +763,24 @@ class ApiKeyPlugin(Plugin):
     async def _claim_usage_db(
         self, ctx: Ctx, api_key: dict[str, Any], opts: _Config
     ) -> dict[str, Any]:
-        row = api_key
-        if api_key.get("remaining") is not None:
-            row = await self._consume_remaining(ctx, api_key)
-        row = await self._consume_rate_limit(ctx, row, opts)
-
-        final = await ctx.adapter.update(
-            "apikey", [Where("id", row["id"])], {"updatedAt": utcnow()}
-        )
-        if final is None:
-            # row deleted concurrently (revoked mid-verify): do not re-cache a gone key.
-            raise APIError(401, "INVALID_API_KEY", API_KEY_ERROR_CODES["INVALID_API_KEY"])
-        return final
-
-    async def _consume_remaining(self, ctx: Ctx, api_key: dict[str, Any]) -> dict[str, Any]:
-        now = utcnow()
-        refill_interval = api_key.get("refillInterval")
-        refill_amount = api_key.get("refillAmount")
-        if refill_interval and refill_amount:
-            last: datetime = api_key.get("lastRefillAt") or api_key["createdAt"]
-            if (now - last).total_seconds() * 1000 > refill_interval:
-                refilled = await ctx.adapter.increment_one(
-                    "apikey",
-                    [
-                        Where("id", api_key["id"]),
-                        Where("lastRefillAt", api_key.get("lastRefillAt")),
-                    ],
-                    set={"remaining": refill_amount - 1, "lastRefillAt": now},
-                )
-                if refilled is not None:
-                    return refilled
-                # lost the refill CAS: fall through to guarded decrement.
-
-        decremented = await ctx.adapter.increment_one(
-            "apikey",
-            [Where("id", api_key["id"]), Where("remaining", 0, "gt")],
-            increment={"remaining": -1},
-        )
-        if decremented is None:
-            raise APIError(429, "USAGE_EXCEEDED", API_KEY_ERROR_CODES["USAGE_EXCEEDED"])
-        return decremented
-
-    async def _consume_rate_limit(
-        self, ctx: Ctx, api_key: dict[str, Any], opts: _Config
-    ) -> dict[str, Any]:
-        decision = _evaluate_rate_limit(api_key, opts)
-
-        if decision.type == "deny":
-            raise _RateLimitedError(decision.message or "", decision.try_again_in)
-
-        if decision.type == "skip":
-            if decision.last_request is None:
-                return api_key
-            updated = await ctx.adapter.update(
-                "apikey", [Where("id", api_key["id"])], {"lastRequest": decision.last_request}
-            )
-            return updated or api_key
-
-        if decision.type == "increment":
-            incremented = await ctx.adapter.increment_one(
-                "apikey",
-                [
-                    Where("id", api_key["id"]),
-                    Where("lastRequest", decision.window_start, "gt"),
-                    Where("requestCount", decision.max, "lt"),
-                ],
-                increment={"requestCount": 1},
-                set={"lastRequest": decision.now},
-            )
-            if incremented is not None:
-                return incremented
-            fresh = await ctx.adapter.find_one("apikey", [Where("id", api_key["id"])])
-            if fresh is None:
+        """TS ``claimUsageInDatabase`` (8a1386d98): quota and a rate-limit slot in ONE
+        guarded write, so a request either limit refuses writes nothing. A write that a
+        concurrent change broke is re-evaluated against the current row."""
+        while True:
+            row = await ctx.adapter.find_one("apikey", [Where("id", api_key["id"])])
+            if row is None:
+                # deleted concurrently (revoked mid-verify): do not re-cache a gone key
                 raise APIError(401, "INVALID_API_KEY", API_KEY_ERROR_CODES["INVALID_API_KEY"])
-            return await self._consume_rate_limit(ctx, fresh, opts)
-
-        # start / reset: guarded conditional set of requestCount=1.
-        if decision.type == "reset":
-            window_guard = Where("lastRequest", decision.window_start, "lte")
-        else:
-            window_guard = Where("lastRequest", None, "eq")
-        started = await ctx.adapter.increment_one(
-            "apikey",
-            [Where("id", api_key["id"]), window_guard],
-            set={"requestCount": 1, "lastRequest": decision.now},
-        )
-        if started is not None:
-            return started
-        fresh = await ctx.adapter.find_one("apikey", [Where("id", api_key["id"])])
-        if fresh is None:
-            raise APIError(401, "INVALID_API_KEY", API_KEY_ERROR_CODES["INVALID_API_KEY"])
-        return await self._consume_rate_limit(ctx, fresh, opts)
+            quota_where, quota_inc, quota_set = _claim_remaining(row)
+            rate_where, rate_inc, rate_set = _claim_rate_limit(row, opts)
+            claimed = await ctx.adapter.increment_one(
+                "apikey",
+                [Where("id", row["id"]), *quota_where, *rate_where],
+                increment={**quota_inc, **rate_inc},
+                set={**quota_set, **rate_set, "updatedAt": utcnow()},
+            )
+            if claimed is not None:
+                return claimed
 
     # --- get / update / delete / list ----------------------------------------------
 

@@ -11,8 +11,10 @@ from datetime import timedelta
 from typing import Any
 
 import pytest
+from sqlalchemy.ext.asyncio import create_async_engine
 
 from better_auth import IPAddressOptions, Where
+from better_auth.adapters.sqlalchemy import SQLAlchemyAdapter
 from better_auth.crypto import default_key_hasher
 from better_auth.plugins_ext.admin import AdminPlugin
 from better_auth.plugins_ext.api_key import API_KEY_ERROR_CODES, ApiKeyPlugin
@@ -308,6 +310,51 @@ async def test_verify_rate_limited_returns_wrapped_error():
     # verify-api-key.ts:579 spreads `...error.body` (details: {tryAgainIn}) into the
     # wrapped error object — nested under "details", not a top-level "tryAgainIn".
     assert second["error"]["details"]["tryAgainIn"] >= 1
+
+
+@pytest.mark.parametrize("sql", [False, True])
+async def test_rate_limited_verify_keeps_the_remaining_quota(sql, tmp_path):
+    # TS 8a1386d98: a request the rate limit refuses writes nothing, so retries after
+    # RATE_LIMITED can no longer spend (or delete) the key's quota.
+    if sql:  # the guards compare nullable columns, which SQL must read as IS NULL
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path}/t.db")
+        adapter = SQLAlchemyAdapter(engine)
+        auth = ak_auth(adapter=adapter)
+        await adapter.create_tables()
+    else:
+        auth = ak_auth()
+    raw = await _create_server_key(
+        auth, userId="u1", remaining=2, rateLimitMax=1, rateLimitTimeWindow=100000
+    )
+    ctx = server_ctx(auth)
+    assert (await _plugin(auth).verify_api_key(ctx, key=raw))["valid"] is True
+    for _ in range(3):
+        denied = await _plugin(auth).verify_api_key(ctx, key=raw)
+        assert denied["error"]["code"] == "RATE_LIMITED"
+    row = (await auth.adapter.find_many("apikey"))[0]
+    assert row["remaining"] == 1
+    assert row["requestCount"] == 1
+    if sql:
+        await engine.dispose()
+
+
+async def test_exhausted_quota_does_not_take_a_rate_limit_slot():
+    auth = ak_auth()
+    raw = await _create_server_key(
+        auth,
+        userId="u1",
+        remaining=1,
+        refillAmount=1,
+        refillInterval=10**9,
+        rateLimitMax=5,
+        rateLimitTimeWindow=100000,
+    )
+    ctx = server_ctx(auth)
+    assert (await _plugin(auth).verify_api_key(ctx, key=raw))["valid"] is True
+    denied = await _plugin(auth).verify_api_key(ctx, key=raw)
+    assert denied["error"]["code"] == "USAGE_EXCEEDED"
+    row = (await auth.adapter.find_many("apikey"))[0]
+    assert row["requestCount"] == 1
 
 
 # ---------------------------------------------------------------------------
