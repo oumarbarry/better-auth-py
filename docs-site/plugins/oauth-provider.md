@@ -62,6 +62,7 @@ All options are keyword arguments of `OAuthProviderPlugin`.
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
 | `scopes` | `list[str] \| None` | `["openid", "profile", "email", "offline_access"]` | Supported scopes advertised in discovery. |
+| `require_openid` | `bool` | `False` | Every `/oauth2/authorize` request must include the `openid` scope. A request without it, even one with no `scope` at all, goes back to the `redirect_uri` with `invalid_scope`. Device authorization is not affected. Needs `openid` in `scopes`. |
 | `code_expires_in` | `int` | `600` | Authorization-code lifetime (seconds). |
 | `access_token_expires_in` | `int` | `3600` | Access-token lifetime. |
 | `m2m_access_token_expires_in` | `int` | `3600` | Client-credentials token lifetime. |

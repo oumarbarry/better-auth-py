@@ -189,6 +189,7 @@ class OAuthProviderPlugin(Plugin):
         identifier_validator: Any = None,
         validate_redirect_uri: Any = None,
         allow_insecure_redirect_uri: Any = None,
+        require_openid: bool = False,
         dpop: dict[str, Any] | None = None,
         allow_public_client_prelogin: bool = False,
         disable_jwt_plugin: bool = False,
@@ -237,6 +238,8 @@ class OAuthProviderPlugin(Plugin):
             for sc in client_registration_allowed_scopes:
                 if sc not in scope_set:
                     raise ValueError(f"clientRegistrationAllowedScope {sc} not found in scopes")
+        if require_openid and "openid" not in scope_set:  # TS oauth.ts:177 (3a7e13c5e)
+            raise ValueError("requireOpenId requires openid in scopes")
         for sc in (advertised_metadata or {}).get("scopes_supported") or []:
             if sc not in scope_set:
                 raise ValueError(f"advertisedMetadata.scopes_supported {sc} not found in scopes")
@@ -367,6 +370,8 @@ class OAuthProviderPlugin(Plugin):
         # (urlsplit result) -> bool for http redirect URIs the default policy refuses (TS types
         # allowInsecureRedirectUri, a3f50d064).
         self.allow_insecure_redirect_uri = allow_insecure_redirect_uri
+        #: Every /oauth2/authorize request must ask for openid (TS requireOpenId).
+        self.require_openid = require_openid
         # DPoP proof settings {proofMaxAgeSeconds, signingAlgorithms} (TS types/index.ts:1370).
         self.dpop = dpop or {}
         self.allow_public_client_prelogin = allow_public_client_prelogin

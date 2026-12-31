@@ -1440,3 +1440,66 @@ async def test_introspected_client_credentials_sub_is_the_client_id():
         body = (await introspect(c, token=res.json()["access_token"], **creds)).json()
     assert body["active"] is True
     assert body["sub"] == "client-1"
+
+
+# --- 3a7e13c5e require_openid -------------------------------------------------------------
+
+
+@pytest.mark.parametrize("scope", ["profile", None])
+async def test_require_openid_refuses_an_authorize_request_without_openid(scope):
+    from urllib.parse import parse_qs, urlsplit
+
+    auth = provider_auth(require_openid=True)
+    await seed_client(auth)
+    async with make_client(auth) as client:
+        await sign_up(client)
+        loc = loc_of(await client.get(authorize_url(scope=scope, state="s1")))
+        assert loc.startswith("https://app.example.com/cb?")
+        query = parse_qs(urlsplit(loc).query)
+        assert query["error"] == ["invalid_scope"]
+        assert query["error_description"] == ["the openid scope is required"]
+        assert query["state"] == ["s1"]
+        ok = loc_of(await client.get(authorize_url(scope="openid profile")))
+        assert "error=" not in ok
+
+
+def test_require_openid_needs_openid_in_scopes():
+    from better_auth.plugins_ext.oauth_provider import OAuthProviderPlugin
+
+    with pytest.raises(ValueError, match=r"^requireOpenId requires openid in scopes$"):
+        OAuthProviderPlugin(require_openid=True, scopes=["profile"])
+
+
+# --- c39714b75 missing redirect_uri --------------------------------------------------------
+
+
+async def test_a_missing_redirect_uri_says_so():
+    auth = provider_auth()
+    await seed_client(auth)
+    async with make_client(auth) as client:
+        await sign_up(client)
+        loc = loc_of(await client.get(authorize_url(redirect_uri=None, scope="openid")))
+        assert "error=invalid_redirect" in loc
+        assert "error_description=redirect_uri+is+required" in loc
+        loc = loc_of(
+            await client.get(authorize_url(redirect_uri="https://x.example/cb", scope="openid"))
+        )
+        assert "error_description=invalid+redirect+uri" in loc
+
+
+# --- 054ac0ed9 confirmed logouts may redirect ----------------------------------------------
+
+
+async def test_logout_confirmation_page_csp_has_no_form_action():
+    from test_oauth_provider_logout import END_SESSION, HTML
+    from test_oauth_provider_logout import make_client as logout_client
+    from test_oauth_provider_logout import provider_auth as logout_auth
+
+    auth = logout_auth()
+    async with logout_client(auth) as c:
+        await sign_up(c)
+        res = await c.get(END_SESSION, headers=HTML)
+    assert "Confirm logout" in res.text
+    assert res.headers["content-security-policy"] == (
+        "default-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+    )

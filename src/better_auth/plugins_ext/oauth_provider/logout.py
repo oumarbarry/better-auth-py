@@ -324,7 +324,12 @@ def _is_browser_navigation(ctx: Ctx) -> bool:
     return mode == "navigate" or "text/html" in accept or "application/xhtml+xml" in accept
 
 
-def _logout_page(title: str, body: str, status: int = 200) -> AuthResponse:
+#: TS LOGOUT_CONFIRMATION_PAGE_CSP (054ac0ed9): browsers apply form-action to every redirect
+#: after the confirmation POST, so it would block the post-logout redirect to the client.
+_CONFIRMATION_PAGE_CSP = "default-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+
+
+def _logout_page(title: str, body: str, status: int = 200, csp: str | None = None) -> AuthResponse:
     html = (
         f'<!doctype html><html><head><meta charset="utf-8"><title>{_escape_html(title)}'
         f"</title></head><body>{body}</body></html>"
@@ -333,7 +338,10 @@ def _logout_page(title: str, body: str, status: int = 200) -> AuthResponse:
         status=status,
         body=html,
         media_type="text/html; charset=utf-8",
-        headers=list(_PAGE_HEADERS),
+        headers=[
+            ("content-security-policy", csp) if csp and k == "content-security-policy" else (k, v)
+            for k, v in _PAGE_HEADERS
+        ],
     )
 
 
@@ -350,6 +358,7 @@ def _confirmation_page(ctx: Ctx) -> AuthResponse:
         "<main><h1>Confirm logout</h1><p>Do you want to log out of this account?</p>"
         f'<form method="post" data-oidc-logout-confirmation action="{action}"><button '
         'type="submit" name="action" value="confirm">Confirm logout</button></form></main>',
+        csp=_CONFIRMATION_PAGE_CSP,
     )
 
 

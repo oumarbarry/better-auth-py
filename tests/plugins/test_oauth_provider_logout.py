@@ -208,7 +208,8 @@ async def test_requires_confirmation_before_deleting_the_session_without_a_hint(
         assert res.status_code == 200
         assert res.text == confirmation_page()
         assert res.headers["content-type"] == "text/html; charset=utf-8"
-        assert res.headers["content-security-policy"] == CSP
+        # 054ac0ed9: no form-action, so the post-logout redirect is not blocked.
+        assert res.headers["content-security-policy"] == CSP.replace(" form-action 'self';", "")
         assert res.headers["x-content-type-options"] == "nosniff"
         assert_no_store(res)
         [cookie] = [s for s in set_cookies(res) if s.startswith(CONFIRM_COOKIE)]

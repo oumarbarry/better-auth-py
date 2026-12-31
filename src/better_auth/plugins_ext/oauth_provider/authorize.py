@@ -560,7 +560,11 @@ async def authorize_endpoint(
     if not query.get("redirect_uri") or not await _redirect_uri_allowed(
         opts, client, query["redirect_uri"]
     ):
-        return handle_redirect(ctx, get_error_url(ctx, "invalid_redirect", "invalid redirect uri"))
+        # TS authorize.ts:664 (c39714b75).
+        description = (
+            "invalid redirect uri" if query.get("redirect_uri") else ("redirect_uri is required")
+        )
+        return handle_redirect(ctx, get_error_url(ctx, "invalid_redirect", description))
 
     def rp_error(error: str, description: str) -> AuthResponse:
         return handle_redirect(
@@ -580,6 +584,9 @@ async def authorize_endpoint(
             return rp_error(
                 "invalid_scope", f"The following scopes are invalid: {', '.join(invalid)}"
             )
+    # TS authorize.ts:680 (3a7e13c5e): checked before a missing scope falls back to defaults.
+    if getattr(opts, "require_openid", False) and "openid" not in (requested_scopes or []):
+        return rp_error("invalid_scope", "the openid scope is required")
     if requested_scopes is None:
         requested_scopes = client.get("scopes") or opts.scopes or []
         query["scope"] = " ".join(requested_scopes)
