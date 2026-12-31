@@ -46,6 +46,10 @@ def test_default_resolver_siwe_passkey_magic_link():
     assert _default_resolve_method("/magic-link/verify", {}) == "magic-link"
 
 
+def test_default_resolver_one_tap_is_google():
+    assert _default_resolve_method("/one-tap/callback", {}) == "google"  # TS eebd47a0e
+
+
 def test_default_resolver_unrecognized_path_is_none():
     assert _default_resolve_method("/sign-out", {}) is None
     assert _default_resolve_method("", {}) is None

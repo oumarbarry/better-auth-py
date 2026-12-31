@@ -37,6 +37,8 @@ def _default_resolve_method(path: str, params: dict[str, str]) -> str | None:
             or params.get("provider")
             or path.rstrip("/").rsplit("/", 1)[-1]
         )
+    if path == "/one-tap/callback":  # eebd47a0e
+        return "google"
     if path in ("/sign-in/email", "/sign-up/email"):
         return "email"
     if "siwe" in path:

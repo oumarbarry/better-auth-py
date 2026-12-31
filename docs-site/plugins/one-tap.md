@@ -42,6 +42,11 @@ auth = BetterAuth(
 - Also honors the registered [Google provider](/providers/)'s
   `disable_sign_up` and its `hd` hosted-domain restriction
   (`authorize_params["hd"]` still works).
+- The registered Google provider's `profile_mapper` (or a custom
+  `fetch_user`) maps the token for One Tap too, as in the redirect sign-in, and
+  its `override_user_info_on_sign_in` updates returning users. Without a
+  Google provider, the token's `name`, `email`, `email_verified` and `picture`
+  are used.
 - When `user.validate_user_info` is set, it runs for One Tap sign-ins with
   `source["method"]` set to `"oauth"` and `source["oauth"]["providerId"]` set
   to `"google"`.

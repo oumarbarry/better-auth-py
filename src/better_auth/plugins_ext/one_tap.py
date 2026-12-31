@@ -28,8 +28,11 @@ from __future__ import annotations
 
 from typing import Any
 
+import httpx
+
 from ..adapters.base import Where
 from ..oauth.flow import OAuthLinkError, handle_oauth_user_info
+from ..oauth.machinery import OAuthFetchError
 from ..oauth.models import OAuthTokens, OAuthUserInfo
 from ..oauth.providers import Google
 from ..oauth.verify import verify_id_token
@@ -125,8 +128,28 @@ class OneTapPlugin(Plugin):
         if not _hd_allowed(configured_hd, claims.get("hd")):
             raise APIError(400, "BAD_REQUEST", "invalid id token")
 
-        # TS v1.7.6 one-tap/index.ts:156-165 (ad35eadd1)
-        raw_email = claims.get("email")
+        # Map the verified token the way the redirect flow does, so the Google provider's
+        # profile_mapper or custom fetch_user applies to One Tap too (eaecb7229).
+        if google_provider is not None:
+            try:
+                mapped = await google_provider.fetch_user(
+                    OAuthTokens(id_token=id_token), ctx.auth.http
+                )
+            except (OAuthFetchError, ValueError, httpx.HTTPError):
+                raise APIError(400, "BAD_REQUEST", "invalid id token") from None
+        else:
+            name, picture = claims.get("name"), claims.get("picture")
+            mapped = OAuthUserInfo(
+                id=claims["sub"],
+                email=claims.get("email"),
+                name=name if isinstance(name, str) else "",
+                image=picture if isinstance(picture, str) else None,
+                email_verified=_to_bool(claims.get("email_verified")),
+                raw=claims,
+            )
+
+        # TS one-tap/index.ts:177-186 (ad35eadd1)
+        raw_email = mapped.email
         if not isinstance(raw_email, str) or not raw_email:
             raise APIError(400, "BAD_REQUEST", "Email not available in token")
         sub = claims.get("sub")
@@ -137,15 +160,14 @@ class OneTapPlugin(Plugin):
         # Resolve identity through the shared OAuth path so One Tap matches the redirect
         # and signIn.social flows: the account that owns the Google `sub` wins, never
         # whichever local user happens to share the token's email.
-        name = claims.get("name")
-        picture = claims.get("picture")
         info = OAuthUserInfo(
             id=sub,
             email=email,
-            name=name if isinstance(name, str) else "",
-            image=picture if isinstance(picture, str) else None,
-            email_verified=_to_bool(claims.get("email_verified")),
-            raw=claims,
+            name=mapped.name if isinstance(mapped.name, str) else "",
+            image=mapped.image if isinstance(mapped.image, str) else None,
+            email_verified=_to_bool(mapped.email_verified),
+            raw=mapped.raw,
+            extra=mapped.extra,
         )
         tokens = OAuthTokens(id_token=id_token, scope="openid,profile,email")
         # TS index.ts:182 `disableSignUp: options?.disableSignup || googleProvider?.disableSignUp`
@@ -161,7 +183,13 @@ class OneTapPlugin(Plugin):
                 info,
                 tokens,
                 disable_sign_up=disable_sign_up,
-                source={"method": "oauth", "oauth": {"providerId": "google", "profile": claims}},
+                override_user_info=(
+                    google_provider.override_user_info_on_sign_in if google_provider else None
+                ),
+                source={
+                    "method": "oauth",
+                    "oauth": {"providerId": "google", "profile": mapped.raw},
+                },
                 callback_url=callback_url,
             )
         except OAuthLinkError as err:
