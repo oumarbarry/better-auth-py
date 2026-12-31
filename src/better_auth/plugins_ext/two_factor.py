@@ -26,6 +26,7 @@ the HTTP router (a POST to their path 404s), mirroring TS ``createAuthEndpoint.s
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import hmac
 import inspect
@@ -409,6 +410,16 @@ class TwoFactorPlugin(Plugin):
         if not await _password_valid(self.auth, user_id, password):
             raise APIError(400, "INVALID_PASSWORD", "Invalid password")
 
+    def _decrypt_totp_secret(self, stored: str) -> str | bytes:
+        """TS ``decryptTOTPSecret`` (totp/index.ts:66): a secret imported from another provider
+        is stored as ``base32:<secret>`` and used as its decoded bytes; generated secrets
+        never contain ``:``."""
+        secret = symmetric_decrypt(self.auth.secret_config, stored)
+        if not secret.startswith("base32:"):
+            return secret
+        encoded = secret[len("base32:") :].upper()
+        return base64.b32decode(encoded + "=" * (-len(encoded) % 8))
+
     async def _session(self, ctx: Ctx) -> dict[str, Any]:
         result, _cookies = await get_session(self.auth, ctx.request)
         if result is None or not result.get("session"):
@@ -665,7 +676,7 @@ class TwoFactorPlugin(Plugin):
         tf = await self.auth.adapter.find_one(self.table, [Where("userId", user["id"])])
         if not tf:
             raise _err(400, "TOTP_NOT_ENABLED")
-        secret = symmetric_decrypt(self.auth.secret_config, tf["secret"])
+        secret = self._decrypt_totp_secret(tf["secret"])
         await self._require_password(
             user["id"], ctx.body().get("password"), self._totp_allow_passwordless
         )
@@ -767,7 +778,7 @@ class TwoFactorPlugin(Plugin):
             else None
         )
         try:
-            decrypted = symmetric_decrypt(self.auth.secret_config, tf["secret"])
+            decrypted = self._decrypt_totp_secret(tf["secret"])
             steps = totp_steps(
                 body["code"], secret=decrypted, digits=self._totp_digits, period=self._totp_period
             )
@@ -883,12 +894,9 @@ class TwoFactorPlugin(Plugin):
                 return resp
             return await challenge.valid(ctx, trust_device=bool(body.get("trustDevice")))
         # Wrong code within budget: re-arm the row with the incremented counter + same expiry.
-        await self.auth.internal.create_verification_value(
-            {
-                "value": f"{stored_otp}:{attempts + 1}",
-                "identifier": otp_identifier,
-                "expiresAt": consumed["expiresAt"],
-            }
+        # yields to a code resent while this guess was checked (61bfa16c5)
+        await self.auth.internal.restore_verification_value(
+            otp_identifier, f"{stored_otp}:{attempts + 1}", consumed
         )
         if tf:
             await self._record_failure(tf)
@@ -957,7 +965,8 @@ class TwoFactorPlugin(Plugin):
         return resp
 
     async def _route_generate_backup_codes(self, ctx: Ctx) -> AuthResponse:
-        result = await self._session(ctx)
+        # a cached session can predate enrollment: read the stored user (d079059d5)
+        result = await ctx.require_authoritative_session(allow_outside_store=True)
         user = result["user"]
         if not user.get("twoFactorEnabled"):
             raise _err(400, "TWO_FACTOR_NOT_ENABLED")

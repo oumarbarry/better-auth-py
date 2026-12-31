@@ -434,14 +434,15 @@ def decode_email_verification_token(secret: str | Sequence[str], token: str) -> 
 # --- TOTP / HOTP (@better-auth/utils createOTP; RFC 4226 / 6238) ---------------------------
 
 
-def generate_hotp(secret: str, counter: int, digits: int = 6, hash: str = "SHA-1") -> str:
+def generate_hotp(secret: str | bytes, counter: int, digits: int = 6, hash: str = "SHA-1") -> str:
     """RFC-4226 HOTP, byte-parity with ``@better-auth/utils`` ``createOTP().hotp``. The HMAC key is
     the UTF-8 bytes of the ``secret`` STRING (no base32 decode); ``counter`` is 8-byte big-endian;
     default hash SHA-1. ``digits`` is 1-8 (default 6)."""
     if digits < 1 or digits > 8:
         raise ValueError("Digits must be between 1 and 8")
     algo = hash.replace("-", "").lower()
-    mac = hmac.new(secret.encode(), counter.to_bytes(8, "big"), algo).digest()
+    key = secret.encode() if isinstance(secret, str) else secret  # bytes: an imported key
+    mac = hmac.new(key, counter.to_bytes(8, "big"), algo).digest()
     offset = mac[-1] & 0x0F
     truncated = (
         (mac[offset] & 0x7F) << 24
@@ -453,7 +454,7 @@ def generate_hotp(secret: str, counter: int, digits: int = 6, hash: str = "SHA-1
 
 
 def generate_totp(
-    secret: str, *, digits: int = 6, period: int = 30, now: float | None = None
+    secret: str | bytes, *, digits: int = 6, period: int = 30, now: float | None = None
 ) -> str:
     """RFC-6238 TOTP. ``now`` is UNIX seconds (injectable); counter = ``floor(now/period)``,
     matching TS ``createOTP().totp`` (``floor(Date.now()/(period*1000))``)."""
@@ -464,7 +465,7 @@ def generate_totp(
 def verify_totp(
     otp: str,
     *,
-    secret: str,
+    secret: str | bytes,
     digits: int = 6,
     period: int = 30,
     window: int = 1,
@@ -480,7 +481,7 @@ def verify_totp(
 def totp_steps(
     otp: str,
     *,
-    secret: str,
+    secret: str | bytes,
     digits: int = 6,
     period: int = 30,
     window: int = 1,
@@ -511,12 +512,15 @@ def _constant_time_equal(a: str, b: str) -> bool:
     return difference == 0
 
 
-def otpauth_url(secret: str, issuer: str, account: str, digits: int = 6, period: int = 30) -> str:
+def otpauth_url(
+    secret: str | bytes, issuer: str, account: str, digits: int = 6, period: int = 30
+) -> str:
     """``otpauth://totp/…`` provisioning URI, byte-parity with TS ``createOTP().url``. The secret is
     exposed as base32 (RFC 4648, no padding) of its UTF-8 bytes; query params are ordered secret,
     issuer, digits, period (TS ``URLSearchParams``)."""
     label = f"{quote(issuer, safe='')}:{quote(account, safe='')}"
-    b32 = base64.b32encode(secret.encode()).rstrip(b"=").decode()
+    key = secret.encode() if isinstance(secret, str) else secret
+    b32 = base64.b32encode(key).rstrip(b"=").decode()
     params = urlencode(
         [("secret", b32), ("issuer", issuer), ("digits", str(digits)), ("period", str(period))]
     )

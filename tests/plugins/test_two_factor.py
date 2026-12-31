@@ -19,6 +19,8 @@ import json
 import time
 from typing import Any
 
+import pytest
+
 from better_auth import SessionOptions, Where
 from better_auth.config import CookieCache
 from better_auth.crypto import generate_totp, symmetric_decrypt, symmetric_encrypt
@@ -1141,3 +1143,68 @@ async def test_vetoed_trust_rotation_clears_the_cookie() -> None:
     signin = await trusted.post("/sign-in/email", {"email": "user@example.com", "password": PW})
     assert signin.status == 200 and signin.body.get("twoFactorRedirect") is None
     assert set_cookies(signin)["better-auth.trust_device"][0] == ""
+
+
+# --- backup codes read the stored user (TS d079059d5) ---------------------------------
+
+
+async def test_backup_codes_from_a_session_cached_before_enrollment() -> None:
+    auth, _box, _plugin = build(session=SessionOptions(cookie_cache=CookieCache(enabled=True)))
+    s = Session(auth)
+    uid = await sign_up(s)
+    stale = Session(auth)  # a second device, its cache says twoFactorEnabled is false
+    await stale.post("/sign-in/email", {"email": "user@example.com", "password": PW})
+    await s.post("/two-factor/enable", {"password": PW})
+    await s.post("/two-factor/verify-totp", {"code": await totp_for(auth, uid)})
+    res = await stale.post("/two-factor/generate-backup-codes", {"password": PW})
+    assert res.status == 200, res.body
+    await auth.adapter.delete_many("session", [Where("userId", uid)])
+    res = await stale.post("/two-factor/generate-backup-codes", {"password": PW})
+    assert res.status == 401  # revoked, even while the cookie cache still holds it
+
+
+# --- imported Base32 TOTP secrets (TS d2cb7f56c) --------------------------------------
+
+
+@pytest.mark.parametrize("imported", ["JBSWY3DPEHPK3PXP", "jbswy3dpehpk3pxp"])
+async def test_imported_base32_totp_secret(imported: str) -> None:
+    import base64
+
+    auth, _box, _plugin = build()
+    s = Session(auth)
+    uid = await sign_up(s)
+    await s.post("/two-factor/enable", {"password": PW})
+    tf = await require_row(auth, uid)
+    stored = symmetric_encrypt(SECRET, f"base32:{imported}")
+    await auth.adapter.update("twoFactor", [Where("id", tf["id"])], {"secret": stored})
+    key = base64.b32decode("JBSWY3DPEHPK3PXP")
+    res = await s.post("/two-factor/verify-totp", {"code": generate_totp(key)})
+    assert res.status == 200, res.body
+    uri = await s.post("/two-factor/get-totp-uri", {"password": PW})
+    assert "secret=JBSWY3DPEHPK3PXP&" in uri.body["totpURI"]
+
+
+# --- a resent OTP survives a wrong guess (TS 61bfa16c5) -------------------------------
+
+
+async def test_wrong_guess_does_not_shadow_a_code_resent_meanwhile() -> None:
+    auth, box, _plugin = build()
+    await enroll(auth)
+    fresh = Session(auth)
+    await fresh.post("/sign-in/email", {"email": "user@example.com", "password": PW})
+    await fresh.post("/two-factor/send-otp", {})
+    internal = auth.internal
+    real = internal.consume_verification_value
+
+    async def consume_then_resend(identifier: str, *a: Any, **kw: Any) -> Any:
+        consumed = await real(identifier, *a, **kw)
+        if identifier.startswith("2fa-otp-") and consumed:
+            internal.consume_verification_value = real
+            await fresh.post("/two-factor/send-otp", {})  # resend while the guess is checked
+        return consumed
+
+    internal.consume_verification_value = consume_then_resend
+    wrong = "000000" if box["otp"] != "000000" else "111111"
+    assert (await fresh.post("/two-factor/verify-otp", {"code": wrong})).status == 401
+    res = await fresh.post("/two-factor/verify-otp", {"code": box["otp"]})
+    assert res.status == 200, res.body

@@ -86,6 +86,10 @@ implements `increment`. With another id strategy, or a storage without
 - Cross-runtime storage parity: `secret` and `backupCodes` are
   XChaCha20-Poly1305 encrypted exactly like TS; a row written by the TS library
   verifies here and vice versa.
+- To import a TOTP secret from another provider (they are Base32), store it
+  encrypted as `base32:<secret>`, for example
+  `symmetric_encrypt(secret, "base32:JBSWY3DPEHPK3PXP")`. Codes and the TOTP
+  URI then use the decoded key, as in better-auth.
 - `/two-factor/enable` takes `password` and an optional `method`: `"totp"`
   (the default) or `"otp"`. With `"totp"` the response is
 
