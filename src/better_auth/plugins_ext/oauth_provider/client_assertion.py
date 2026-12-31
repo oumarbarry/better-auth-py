@@ -248,13 +248,17 @@ async def _load_jwks(
         for stale_key, fetch in list(_jwks_fetches.items()):
             if not fetch.is_live(now):
                 del _jwks_fetches[stale_key]
+                if fetch.task.get_loop() is asyncio.get_running_loop():
+                    fetch.task.cancel()
         current = _jwks_fetches.get(key)
         if current and joinable(current):
             return current, True
         started_at, sequence = time.time(), _take_sequence()
 
         async def run() -> dict[str, Any] | None:
-            jwks = await _fetch_jwks_from_uri(jwks_uri)
+            # The deadline sits on the fetch itself: httpx's timeout is per operation, so a
+            # server dripping bytes could otherwise keep a detached task and socket alive.
+            jwks = await asyncio.wait_for(_fetch_jwks_from_uri(jwks_uri), _JWKS_FETCH_TIMEOUT_S)
             # A newer fetch may have stored its set while this one ran: answer with that.
             return None if jwks is None else _cache_set(key, jwks, started_at, sequence)
 

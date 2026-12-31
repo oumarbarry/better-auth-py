@@ -1392,3 +1392,26 @@ async def test_id_token_hint_accepts_the_configured_trailing_slash_issuer(iss_su
         res = await c.get(END_SESSION, params={"id_token_hint": hint}, headers=HTML)
         assert res.status_code == 200
     assert (not await session_exists(auth, payload["sid"])) is ok
+
+
+async def test_a_hung_jwks_fetch_is_cancelled_at_the_deadline(monkeypatch, jwks_module):
+    """Review: a timed-out waiter must not leave the shared fetch (and its socket) running."""
+    import asyncio
+
+    ca = jwks_module
+    monkeypatch.setattr(ca, "_JWKS_FETCH_TIMEOUT_S", 0.05)
+    cancelled = []
+
+    async def hang(_uri):
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            cancelled.append(True)
+            raise
+
+    monkeypatch.setattr(ca, "_fetch_jwks_from_uri", hang)
+    with pytest.raises(asyncio.TimeoutError):  # builtin TimeoutError only from 3.11
+        await ca._load_jwks("k", JWKS_URI)
+    await asyncio.sleep(0.01)
+    assert cancelled
+    assert ca._jwks_fetches == {}
