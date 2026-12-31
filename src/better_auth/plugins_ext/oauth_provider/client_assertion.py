@@ -279,6 +279,7 @@ def _verify_with_jwks(
                 audience=options["audience"],
                 issuer=options["issuer"],
                 subject=options["subject"],
+                leeway=options["leeway"],
                 # jose leaves a future iat alone; consume_client_assertion bounds it instead.
                 options={"verify_iat": False},
             )
@@ -288,6 +289,17 @@ def _verify_with_jwks(
 
 
 # --- assertion hygiene + jti replay (client-assertion.ts:346) -------------------------
+
+#: TS MAX_ASSERTION_CLOCK_TOLERANCE_SECONDS (f2428340b): RFC 7519 §4.1.4 leeway cap.
+_MAX_ASSERTION_CLOCK_TOLERANCE_S = 60
+
+
+def _clock_tolerance(opts: Any) -> float:
+    """TS ``getAssertionClockTolerance``: negative, non-finite or non-number is 0."""
+    value = getattr(opts, "assertion_clock_tolerance", 0)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not value >= 0:
+        return 0
+    return min(value, _MAX_ASSERTION_CLOCK_TOLERANCE_S) if math.isfinite(value) else 0
 
 
 async def consume_client_assertion(
@@ -302,18 +314,23 @@ async def consume_client_assertion(
         raise _invalid_client("client assertion aud does not match the endpoint")
 
     max_lifetime = getattr(opts, "assertion_max_lifetime", None) or 300
+    tolerance = _clock_tolerance(opts)
     now = math.floor(time.time())
     exp = payload.get("exp")
     if not isinstance(exp, (int, float)) or isinstance(exp, bool):
         raise _invalid_client("client assertion must include exp claim")
-    if exp <= now:
+    if exp <= now - tolerance:
         raise _invalid_client("client assertion has expired")
-    if exp - now > max_lifetime:
+    if exp - now > max_lifetime + tolerance:
         raise _invalid_client(
             f"client assertion exp is too far in the future (max {max_lifetime}s)"
         )
     iat = payload.get("iat")
-    if isinstance(iat, (int, float)) and not isinstance(iat, bool) and now - iat > max_lifetime:
+    if (
+        isinstance(iat, (int, float))
+        and not isinstance(iat, bool)
+        and now - iat > max_lifetime + tolerance
+    ):
         raise _invalid_client(f"client assertion iat is too far in the past (max {max_lifetime}s)")
     jti = payload.get("jti")
     if not isinstance(jti, str) or not jti:
@@ -323,7 +340,8 @@ async def consume_client_assertion(
     try:
         await ctx.adapter.create(
             "oauthClientAssertion",
-            {"id": jti_id, "expiresAt": datetime.fromtimestamp(exp, tz=timezone.utc)},
+            # The tombstone outlives exp by the tolerance (TS f2428340b).
+            {"id": jti_id, "expiresAt": datetime.fromtimestamp(exp + tolerance, tz=timezone.utc)},
             force_allow_id=True,
         )
     except Exception:
@@ -398,7 +416,12 @@ async def verify_client_assertion(
         if endpoint_audience_only
         else list(dict.fromkeys([endpoint_audience, get_issuer(ctx, opts)]))
     )
-    options = {"issuer": client_id, "subject": client_id, "audience": accepted}
+    options = {
+        "issuer": client_id,
+        "subject": client_id,
+        "audience": accepted,
+        "leeway": _clock_tolerance(opts),  # jose clockTolerance on exp and nbf
+    }
     # TS d04ea262d: the 401 carries a Basic challenge.
     failed = OAuthError(
         401,

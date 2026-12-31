@@ -1065,3 +1065,73 @@ async def test_dpop_proofs_are_recorded_in_secondary_storage():
     assert replay.status_code == 401
     assert replay.json()["error"] == "invalid_dpop_proof"
     assert len([k for k in storage._store if k.startswith("dpop-proof:")]) == 2
+
+
+# --- f2428340b assertion_clock_tolerance ---------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("tolerance", "skew", "ok"),
+    [
+        (None, -10, False),  # expired 5 s ago, no tolerance
+        (30, -10, True),
+        (30, -40, False),
+        (600, -50, True),  # capped at 60
+        (600, -70, False),
+        (-5, -10, False),  # negative is 0
+    ],
+)
+async def test_assertion_clock_tolerance(tolerance, skew, ok):
+    import time
+
+    from test_oauth_provider_core import (
+        ASSERTION_TYPE,
+        PKMemoryAdapter,
+        _assertion,
+        _pk_setup,
+        client_for,
+        token,
+    )
+
+    options = {} if tolerance is None else {"assertion_clock_tolerance": tolerance}
+    auth, key = await _pk_setup(adapter=PKMemoryAdapter(), **options)
+    now = int(time.time())
+    # A client clock |skew| s behind: iat and exp both look old here.
+    assertion = _assertion(key, iat=now + skew, exp=now + skew + 5, nbf=now + skew)
+    async with client_for(auth) as c:
+        res = await token(
+            c,
+            grant_type="client_credentials",
+            client_assertion_type=ASSERTION_TYPE,
+            client_assertion=assertion,
+        )
+    assert (res.status_code == 200) is ok, res.text
+    if ok:
+        row = (await auth.adapter.find_many("oauthClientAssertion", []))[0]
+        expected = now + skew + 5 + min(max(tolerance, 0), 60)
+        assert abs(row["expiresAt"].timestamp() - expected) <= 1
+
+
+async def test_assertion_clock_tolerance_admits_a_client_clock_running_ahead():
+    import time
+
+    from test_oauth_provider_core import (
+        ASSERTION_TYPE,
+        PKMemoryAdapter,
+        _assertion,
+        _pk_setup,
+        client_for,
+        token,
+    )
+
+    auth, key = await _pk_setup(adapter=PKMemoryAdapter(), assertion_clock_tolerance=20)
+    now = int(time.time())
+    assertion = _assertion(key, iat=now + 15, nbf=now + 15, exp=now + 300 + 15)
+    async with client_for(auth) as c:
+        res = await token(
+            c,
+            grant_type="client_credentials",
+            client_assertion_type=ASSERTION_TYPE,
+            client_assertion=assertion,
+        )
+    assert res.status_code == 200, res.text

@@ -143,6 +143,7 @@ class OAuthProviderPlugin(Plugin):
         refresh_token_expires_in: int = 2592000,
         refresh_token_reuse_interval: int = 0,
         assertion_max_lifetime: int = 300,
+        assertion_clock_tolerance: float = 0,
         allow_client_key_rotation: bool = False,
         bind_client_auth_method: bool = True,
         scope_expirations: dict[str, int] | None = None,
@@ -299,6 +300,8 @@ class OAuthProviderPlugin(Plugin):
         self.refresh_token_reuse_interval = refresh_token_reuse_interval
         # Max seconds between now and a private_key_jwt assertion's exp / iat (TS types:697).
         self.assertion_max_lifetime = assertion_max_lifetime
+        # Seconds of private_key_jwt clock skew, capped at 60 (TS f2428340b).
+        self.assertion_clock_tolerance = assertion_clock_tolerance
         # POST /oauth2/client/rotate-keys for private_key_jwt clients (TS types:754, fe550a9c5).
         self.allow_client_key_rotation = allow_client_key_rotation
         # Port-only: False lets client_secret_basic and client_secret_post stand in for each
