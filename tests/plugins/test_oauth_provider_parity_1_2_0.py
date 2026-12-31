@@ -577,3 +577,59 @@ async def test_unknown_client_is_reported_as_not_found():
     async with make_client(auth) as client:
         loc = loc_of(await client.get(authorize_url(client_id="nobody", scope="openid")))
         assert "invalid_client" in loc and "client+not+found" in loc
+
+
+# --- 44f14bbf8 a narrowed device poll keeps every approved resource refreshable ------------
+
+
+async def test_narrowed_device_poll_keeps_approved_resources_refreshable():
+    from test_oauth_provider_device import (
+        DEVICE_CODE_GRANT_TYPE,
+        FORM,
+        OTHER_RESOURCE,
+        RESOURCE,
+        admin_create,
+        device_auth,
+        poll,
+    )
+
+    auth = device_auth()
+    async with make_test_client(auth) as client:
+        await sign_up(client)
+        created = await admin_create(
+            auth,
+            client,
+            {
+                "token_endpoint_auth_method": "none",
+                "grant_types": [DEVICE_CODE_GRANT_TYPE, "refresh_token"],
+                "scope": "openid offline_access",
+                "application_type": "native",
+            },
+        )
+        client_id = created["client_id"]
+        res = await client.post(
+            "/api/auth/device/code",
+            content=(
+                f"client_id={client_id}&scope=openid+offline_access"
+                f"&resource={RESOURCE}&resource={OTHER_RESOURCE}"
+            ),
+            headers=FORM,
+        )
+        code = res.json()
+        await client.get("/api/auth/device", params={"user_code": code["user_code"]})
+        await client.post("/api/auth/device/approve", json={"userCode": code["user_code"]})
+        tokens = await poll(
+            client, device_code=code["device_code"], client_id=client_id, resource=RESOURCE
+        )
+        assert tokens.status_code == 200, tokens.text
+        refreshed = await client.post(
+            "/api/auth/oauth2/token",
+            data={
+                "grant_type": "refresh_token",
+                "client_id": client_id,
+                "refresh_token": tokens.json()["refresh_token"],
+                "resource": OTHER_RESOURCE,
+            },
+            headers=FORM,
+        )
+        assert refreshed.status_code == 200, refreshed.text

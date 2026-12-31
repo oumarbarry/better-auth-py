@@ -217,6 +217,9 @@ async def exchange_device_code(ctx: Ctx, opts: Any, body: dict[str, Any]) -> Any
         grant_type=DEVICE_CODE_GRANT_TYPE,
         user=result["user"],
         resources=resources,
+        # TS device-code.ts:191 (44f14bbf8): refresh tokens keep every approved resource,
+        # not only the narrowed poll.
+        original_resources=(result.get("claimed") or {}).get("resources") or None,
         confirmation=confirmation,
     )
 
