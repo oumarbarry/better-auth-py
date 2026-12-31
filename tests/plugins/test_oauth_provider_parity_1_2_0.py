@@ -1561,3 +1561,75 @@ async def test_signed_query_expires_in(options, window):
         loc = loc_of(await client.get(authorize_url(scope="openid")))
     exp = int(parse_qs(urlsplit(loc).query)["exp"][0])
     assert before + window <= exp <= before + window + 1
+
+
+# --- 1e05684af unique violations detected by error type, not message words -----------------
+
+
+class _DriverError(Exception):
+    def __init__(self, message, **attrs):
+        super().__init__(message)
+        for name, value in attrs.items():
+            setattr(self, name, value)
+
+
+class _OrmError(Exception):
+    """An ORM wrapper (SQLAlchemy IntegrityError style): driver error in ``orig``."""
+
+    def __init__(self, message, orig):
+        super().__init__(message)
+        self.orig = orig
+
+
+def _raise_on_create(a, model, error):
+    original = a.auth.adapter.create
+
+    async def create(m, data, *args, **kwargs):
+        if m == model:
+            raise error
+        return await original(m, data, *args, **kwargs)
+
+    a.auth.adapter.create = create
+
+
+def _wrapped(error):
+    wrapper = RuntimeError("(insert failed) [parameters: ...]")
+    wrapper.__cause__ = error
+    return wrapper
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        _wrapped(_DriverError("boom", pgcode="23505")),
+        _OrmError("insert failed", _DriverError("x", sqlstate="23505")),
+        _DriverError("UNIQUE constraint failed: oauthResource.identifier"),
+        _DriverError("dup", errno=1062),
+    ],
+)
+async def test_resource_create_detects_wrapped_unique_violations(error):
+    from test_oauth_provider_resources_admin import admin, assert_oauth_error
+
+    a = await admin()
+    await a.seed_client("c1")
+    await a.auth.adapter.create("oauthResource", {"identifier": "https://api.example.com/l"})
+    _raise_on_create(a, "oauthResource", error)
+    response = await a.create({"identifier": "https://api.example.com/w"})
+    assert_oauth_error(
+        response, 400, "invalid_request", "resource https://api.example.com/w already exists"
+    )
+    _raise_on_create(a, "oauthClientResource", error)
+    assert await a.link("https://api.example.com/l", "c1") == {
+        "linked": True,
+        "alreadyLinked": True,
+    }
+
+
+async def test_a_non_unique_error_echoing_duplicate_is_not_a_duplicate():
+    from test_oauth_provider_resources_admin import admin
+
+    a = await admin()
+    # A not-null failure whose message echoes user input containing "duplicate".
+    _raise_on_create(a, "oauthResource", _DriverError("null in duplicate-name", pgcode="23502"))
+    with pytest.raises(_DriverError):
+        await a.create({"identifier": "https://api.example.com/duplicate"})
