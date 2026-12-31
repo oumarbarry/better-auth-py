@@ -1038,6 +1038,7 @@ async def test_revoke_user_session_reports_a_vetoed_delete():
         await _become_admin(auth, client)
         target = await _seed_user(auth, email="bob@x.com")
         s = await auth.internal.create_session(target["id"])
+        assert s is not None
         r = await client.post(
             "/api/auth/admin/revoke-user-session", json={"sessionToken": s["token"]}
         )
@@ -1050,6 +1051,7 @@ async def test_remove_user_fails_and_keeps_sessions_when_vetoed():
         await _become_admin(auth, client)
         target = await _seed_user(auth, email="bob@x.com")
         s = await auth.internal.create_session(target["id"])
+        assert s is not None
         r = await client.post("/api/auth/admin/remove-user", json={"userId": target["id"]})
         assert (r.status_code, r.json()["code"]) == (400, "FAILED_TO_DELETE_USER")
         assert await auth.adapter.find_one("user", [Where("id", target["id"])]) is not None

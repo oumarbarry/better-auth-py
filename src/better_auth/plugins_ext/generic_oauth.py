@@ -35,7 +35,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any, ClassVar
-from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlsplit, urlunsplit
 
 import httpx
 import jwt
@@ -407,6 +407,7 @@ class _GenericProvider(ProviderConfig):
             authentication=c.authentication,
             token_endpoint_auth=c.token_endpoint_auth,
             extra_params=params or None,
+            headers=c.authorization_headers,  # c3a94c546
         )
         return _apply_default_expiry(tokens, c.access_token_expires_in)
 
@@ -429,6 +430,7 @@ class _GenericProvider(ProviderConfig):
                 issuers=[self._id_token_issuer] if self._id_token_issuer else [],
                 nonce=tokens.expected_id_token_nonce,
                 algorithms=self._id_token_algorithms,
+                jwks_headers=self._jwks_headers(),
             )
             if claims is None:
                 logger.error(
@@ -512,7 +514,17 @@ class _GenericProvider(ProviderConfig):
             issuers=[self._id_token_issuer] if self._id_token_issuer else [],
             nonce=nonce,
             algorithms=self._id_token_algorithms,
+            jwks_headers=self._jwks_headers(),
         )
+
+    def _jwks_headers(self) -> dict[str, str] | None:
+        """discovery_headers go to a jwks_uri on the discovery origin only (91052614c); the
+        JWKS fetch follows no redirect, so they stay there."""
+        c = self.config
+        if not (c.discovery_headers and c.discovery_url and self._jwks_uri):
+            return None
+        same = urlsplit(self._jwks_uri)[:2] == urlsplit(c.discovery_url)[:2]
+        return c.discovery_headers if same else None
 
     async def id_token_user_info(
         self, tokens: OAuthTokens, http: httpx.AsyncClient
@@ -734,7 +746,7 @@ class _PresetUserInfo:
 
     def __init__(
         self,
-        url: str | Callable[[OAuthTokens], str],
+        url: str | Callable[[OAuthTokens], str | None],
         headers: Callable[[OAuthTokens], dict[str, str]],
         parse: Callable[[Any], dict[str, Any] | None],
         resolve: Callable[..., Any] | None = None,
@@ -748,6 +760,8 @@ class _PresetUserInfo:
     async def get_json(self, tokens: OAuthTokens, http: httpx.AsyncClient) -> Any:
         url: Any = self.url
         target = url(tokens) if callable(url) else url
+        if target is None:
+            return None
         try:
             response = await oauth_fetch(http, "GET", target, headers=self.headers(tokens))
             return response.json() if response.status_code == 200 else None
@@ -859,7 +873,12 @@ def hubspot(**options: Any) -> GenericOAuthConfig:
         token_url="https://api.hubapi.com/oauth/v1/token",
         authentication="post",
         get_user_info=_PresetUserInfo(
-            lambda t: f"https://api.hubapi.com/oauth/v1/access-tokens/{t.access_token}",
+            # one path segment (1391673e2); no token: no request (``None`` url)
+            lambda t: (
+                f"https://api.hubapi.com/oauth/v1/access-tokens/{quote(t.access_token, safe='')}"
+                if t.access_token
+                else None
+            ),
             lambda _t: {"content-type": "application/json"},
             parse,
         ),

@@ -31,18 +31,32 @@ class _JWKSCache:
         self._cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
         self._last_miss: dict[str, float] = {}
 
-    async def keys(self, http: httpx.AsyncClient, uri: str, *, force: bool = False) -> list[dict]:
+    async def keys(
+        self,
+        http: httpx.AsyncClient,
+        uri: str,
+        *,
+        force: bool = False,
+        headers: dict[str, str] | None = None,
+    ) -> list[dict]:
         now = time.monotonic()
         cached = self._cache.get(uri)
         if not force and cached is not None and now - cached[0] < _JWKS_TTL:
             return cached[1]
-        response = await oauth_fetch(http, "GET", uri, headers={"accept": "application/json"})
+        request_headers = {**(headers or {}), "accept": "application/json"}
+        response = await oauth_fetch(http, "GET", uri, headers=request_headers)
         keys = response.json().get("keys", [])
         self._cache[uri] = (now, keys)
         return keys
 
-    async def find(self, http: httpx.AsyncClient, uri: str, kid: str | None) -> list[dict]:
-        keys = await self.keys(http, uri)
+    async def find(
+        self,
+        http: httpx.AsyncClient,
+        uri: str,
+        kid: str | None,
+        headers: dict[str, str] | None = None,
+    ) -> list[dict]:
+        keys = await self.keys(http, uri, headers=headers)
         match = _match_kid(keys, kid)
         if match:
             return match
@@ -51,7 +65,7 @@ class _JWKSCache:
         if now - self._last_miss.get(uri, 0.0) < _NO_KID_COOLDOWN:
             return []
         self._last_miss[uri] = now
-        keys = await self.keys(http, uri, force=True)
+        keys = await self.keys(http, uri, force=True, headers=headers)
         return _match_kid(keys, kid)
 
 
@@ -87,6 +101,7 @@ async def verify_id_token(
     algorithms: list[str] | None = None,
     nonce_comparison: str = "exact",
     verify_claims: Callable[[dict[str, Any]], bool] | None = None,
+    jwks_headers: dict[str, str] | None = None,
 ) -> dict[str, Any] | None:
     """The shared id-token verifier (TS v1.7.6 verify-id-token.ts ``verifyProviderIdToken``):
     signature via JWKS, issuer (skipped when ``issuers`` is empty), audience, optional
@@ -103,7 +118,7 @@ async def verify_id_token(
         alg = header.get("alg")
         if not alg or (algorithms is not None and alg not in algorithms):
             return None
-        candidates = await _cache.find(http, jwks_uri, header.get("kid"))
+        candidates = await _cache.find(http, jwks_uri, header.get("kid"), jwks_headers)
     except (jwt.PyJWTError, httpx.HTTPError, ValueError):
         return None
     claims: dict[str, Any] | None = None
