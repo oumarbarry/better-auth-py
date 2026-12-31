@@ -1967,7 +1967,7 @@ class OrganizationPlugin(Plugin):
             or invitation["status"] != "pending"
             or invitation["expiresAt"] < utcnow()
         ):
-            raise APIError(400, "BAD_REQUEST", "Invitation not found!")
+            raise _err(400, "INVITATION_NOT_FOUND")  # crud-invites.ts:1207 (89e74b81e)
         if invitation["email"].lower() != user["email"].lower():
             raise _err(403, "YOU_ARE_NOT_THE_RECIPIENT_OF_THE_INVITATION")
         if self._require_verified_email_for_invitation(ctx) and not user.get("emailVerified"):

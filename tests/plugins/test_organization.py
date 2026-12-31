@@ -1484,7 +1484,7 @@ async def test_get_invitation_expired_not_found():
         await sign_up(invitee_c, email="bob@example.com", name="Bob")
         res = await invitee_c.get("/api/auth/organization/get-invitation", params={"id": inv["id"]})
         assert res.status_code == 400
-        assert res.json()["message"] == "Invitation not found!"
+        assert res.json() == {"code": "INVITATION_NOT_FOUND", "message": "Invitation not found"}
 
 
 async def test_get_invitation_inviter_no_longer_member():
