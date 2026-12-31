@@ -106,6 +106,7 @@ All options are keyword arguments of `OAuthProviderPlugin`.
 | `signup`, `select_account`, `post_login` | `dict \| None` | `None` | Extra screens in the authorize flow. |
 | `cached_trusted_clients` | `set[str] \| None` | `None` | Client ids cached in memory. They cannot be changed through the client endpoints. |
 | `request_uri_resolver` | `callable \| None` | `None` | Resolves a `request_uri` authorization parameter. |
+| `validate_redirect_uri` | `callable \| None` | `None` | `(redirect_uri, registered_uris, default_result) -> bool` (may be async) that decides whether `/oauth2/authorize` accepts a redirect URI, for example preview deployments with changing hosts. `default_result` is the built-in match. Returning `False` or raising rejects. URIs with credentials never reach it. Accept only hosts you control. |
 
 ### Protected resources
 

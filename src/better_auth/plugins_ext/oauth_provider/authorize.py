@@ -372,11 +372,26 @@ async def resolve_trusted_redirect_uri(
         return None
     if not client or client.get("disabled"):
         return None
-    return (
-        redirect_uri
-        if _match_redirect_uri(client.get("redirectUris") or [], redirect_uri)
-        else None
-    )
+    return redirect_uri if await _redirect_uri_allowed(opts, client, redirect_uri) else None
+
+
+async def _redirect_uri_allowed(opts: Any, client: dict[str, Any], redirect_uri: str) -> bool:
+    """TS authorize.ts:590: the built-in match, or ``validate_redirect_uri`` when configured.
+    The callback never sees a URI that fails SafeUrl or carries userinfo, and a throwing
+    callback rejects (fail closed)."""
+    registered = client.get("redirectUris") or []
+    default_result = _match_redirect_uri(registered, redirect_uri)
+    validate = getattr(opts, "validate_redirect_uri", None)
+    if not validate:
+        return default_result
+    # TS isSafeCustomRedirectUri (authorize.ts:339).
+    try:
+        parts = urlsplit(redirect_uri)
+        if safe_url_issue(redirect_uri) is not None or parts.username or parts.password:
+            return False
+        return bool(await _maybe_await(validate(redirect_uri, list(registered), default_result)))
+    except Exception:
+        return False
 
 
 async def redirect_on_error(
@@ -528,8 +543,9 @@ async def authorize_endpoint(
         )
 
     # 5. redirect_uri match — exact string OR RFC 8252 §7.3 loopback-IP (port-agnostic).
-    matched = _match_redirect_uri(client.get("redirectUris") or [], query.get("redirect_uri"))
-    if not matched or not query.get("redirect_uri"):
+    if not query.get("redirect_uri") or not await _redirect_uri_allowed(
+        opts, client, query["redirect_uri"]
+    ):
         return handle_redirect(ctx, get_error_url(ctx, "invalid_redirect", "invalid redirect uri"))
 
     def rp_error(error: str, description: str) -> AuthResponse:

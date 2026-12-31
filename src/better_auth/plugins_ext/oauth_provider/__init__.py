@@ -183,6 +183,7 @@ class OAuthProviderPlugin(Plugin):
         cached_resources: set[str] | None = None,
         enforce_per_client_resources: bool | None = None,
         identifier_validator: Any = None,
+        validate_redirect_uri: Any = None,
         dpop: dict[str, Any] | None = None,
         allow_public_client_prelogin: bool = False,
         disable_jwt_plugin: bool = False,
@@ -328,6 +329,9 @@ class OAuthProviderPlugin(Plugin):
         self.cached_resources = cached_resources
         self.enforce_per_client_resources = enforce_per_client_resources
         self.identifier_validator = identifier_validator
+        # (redirect_uri, registered_uris, default_result) -> bool, sync or async; replaces the
+        # built-in redirect_uri match at authorize (TS types/index.ts validateRedirectUri).
+        self.validate_redirect_uri = validate_redirect_uri
         # DPoP proof settings {proofMaxAgeSeconds, signingAlgorithms} (TS types/index.ts:1370).
         self.dpop = dpop or {}
         self.allow_public_client_prelogin = allow_public_client_prelogin
