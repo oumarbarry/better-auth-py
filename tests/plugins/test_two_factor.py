@@ -1088,3 +1088,56 @@ async def test_concurrent_totp_claims_without_increment_succeed_once() -> None:
         *(s.post("/two-factor/verify-totp", {"code": code}) for s in sessions)
     )
     assert sorted(r.status for r in results) == [200, 401, 401, 401]
+
+
+# --- vetoed verification rows (TS bde96d18d) ------------------------------------------
+
+
+def _veto(auth: Any) -> None:
+    auth.internal.hooks.append({"verification": {"create": {"before": lambda *_: False}}})
+
+
+async def test_vetoed_sign_in_challenge_fails() -> None:
+    auth, _box, _plugin = build()
+    await enroll(auth)
+    _veto(auth)
+    res = await Session(auth).post("/sign-in/email", {"email": "user@example.com", "password": PW})
+    assert (res.status, res.body["code"]) == (500, "FAILED_TO_CREATE_VERIFICATION")
+
+
+async def test_vetoed_otp_is_not_sent() -> None:
+    auth, box, _plugin = build()
+    await enroll(auth)
+    fresh = Session(auth)
+    await fresh.post("/sign-in/email", {"email": "user@example.com", "password": PW})
+    _veto(auth)
+    res = await fresh.post("/two-factor/send-otp", {})
+    assert (res.status, res.body["code"]) == (500, "FAILED_TO_CREATE_VERIFICATION")
+    assert box["calls"] == []
+
+
+async def test_vetoed_trust_record_leaves_the_device_untrusted() -> None:
+    auth, box, _plugin = build()
+    await enroll(auth)
+    fresh = Session(auth)
+    await fresh.post("/sign-in/email", {"email": "user@example.com", "password": PW})
+    await fresh.post("/two-factor/send-otp", {})
+    _veto(auth)
+    verify = await fresh.post("/two-factor/verify-otp", {"code": box["otp"], "trustDevice": True})
+    assert verify.status == 200
+    assert "better-auth.trust_device" not in set_cookies(verify)
+
+
+async def test_vetoed_trust_rotation_clears_the_cookie() -> None:
+    auth, box, _plugin = build()
+    await enroll(auth)
+    fresh = Session(auth)
+    await fresh.post("/sign-in/email", {"email": "user@example.com", "password": PW})
+    await fresh.post("/two-factor/send-otp", {})
+    verify = await fresh.post("/two-factor/verify-otp", {"code": box["otp"], "trustDevice": True})
+    trusted = Session(auth)
+    trusted.cookies["better-auth.trust_device"] = set_cookies(verify)["better-auth.trust_device"][0]
+    _veto(auth)
+    signin = await trusted.post("/sign-in/email", {"email": "user@example.com", "password": PW})
+    assert signin.status == 200 and signin.body.get("twoFactorRedirect") is None
+    assert set_cookies(signin)["better-auth.trust_device"][0] == ""

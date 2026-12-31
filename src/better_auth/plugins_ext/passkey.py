@@ -85,6 +85,7 @@ from ..plugins import Plugin
 from ..schema import Field, Reference, Schema
 from ..session import build_cookie, cookie_name, create_session
 from ..types import APIError, AuthResponse, BetterAuthError, Ctx
+from ._verification import verification_failed
 
 logger = logging.getLogger("better_auth")
 
@@ -341,13 +342,15 @@ class PasskeyPlugin(Plugin):
             build_cookie(ctx.auth, signed, MAX_AGE_IN_SECONDS, base=self.challenge_cookie)
         )
         now = datetime.now(timezone.utc)  # per-request expiry (passkey.test.ts:1303)
-        await ctx.internal.create_verification_value(
+        stored = await ctx.internal.create_verification_value(
             {
                 "identifier": token,  # RAW token, not hashed (routes.ts:336)
                 "value": json.dumps(value, separators=(",", ":")),
                 "expiresAt": now + timedelta(seconds=MAX_AGE_IN_SECONDS),
             }
         )
+        if stored is None:  # a hook vetoed the challenge (bde96d18d)
+            raise verification_failed()
 
     async def _consume_challenge(self, ctx: Ctx, ceremony: str) -> dict[str, Any]:
         """Unsign cookie → atomic consume → ceremony-type gate. Returns the stored value dict."""

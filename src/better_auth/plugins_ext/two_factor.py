@@ -56,6 +56,7 @@ from ..plugins import HookSet, Plugin, PluginHook, RateLimitRule
 from ..schema import Field, Reference, Schema
 from ..session import build_cookie, clear_cookie, cookie_name, create_session, get_session, utcnow
 from ..types import APIError, AuthResponse, BetterAuthError, Ctx
+from ._verification import verification_failed
 
 if TYPE_CHECKING:
     from ..auth import BetterAuth
@@ -273,8 +274,9 @@ class _Challenge:
         for cookie in cookies:
             resp.set_cookie(cookie)
         resp.set_cookie(clear_cookie(auth, TWO_FACTOR_COOKIE_NAME))
-        if trust_device:
-            resp.set_cookie(await self.plugin._make_trust_cookie(self.user["id"]))
+        trust = await self.plugin._make_trust_cookie(self.user["id"]) if trust_device else None
+        if trust is not None:  # a vetoed trust record leaves the device untrusted
+            resp.set_cookie(trust)
             resp.set_cookie(clear_cookie(auth, "dont_remember"))
         return resp
 
@@ -821,13 +823,14 @@ class TwoFactorPlugin(Plugin):
         challenge = await self._verify_two_factor(ctx)
         code = generate_random_string(self._otp_digits, "0123456789")
         stored = await self._store_otp(code)
-        await self.auth.internal.create_verification_value(
+        if not await self.auth.internal.create_verification_value(
             {
                 "value": f"{stored}:0",
                 "identifier": f"2fa-otp-{challenge.key}",
                 "expiresAt": utcnow() + timedelta(seconds=self._otp_period_seconds),
             }
-        )
+        ):
+            raise verification_failed()  # bde96d18d
         await _maybe_await(self._otp_send({"user": challenge.user, "otp": code}, ctx))
         return AuthResponse(body={"status": True})
 
@@ -991,18 +994,20 @@ class TwoFactorPlugin(Plugin):
 
     # --- trust device / sign-in gate --------------------------------------------------
 
-    async def _make_trust_cookie(self, user_id: str) -> str:
+    async def _make_trust_cookie(self, user_id: str) -> str | None:
+        """None when a ``verification.create.before`` hook vetoed the record (bde96d18d)."""
         auth = self.auth
         max_age = self.trust_device_max_age
         trust_id = f"trust-device-{generate_random_string(32)}"
         token = sign_hmac_b64url(auth.secret, f"{user_id}!{trust_id}")
-        await auth.internal.create_verification_value(
+        if not await auth.internal.create_verification_value(
             {
                 "value": user_id,
                 "identifier": trust_id,
                 "expiresAt": utcnow() + timedelta(seconds=max_age),
             }
-        )
+        ):
+            return None
         return build_cookie(
             auth,
             sign_value(auth.secret, f"{token}!{trust_id}"),
@@ -1092,7 +1097,8 @@ class TwoFactorPlugin(Plugin):
         if not required:  # trusted device: rotate its record and let the sign-in proceed
             trust_id = trust_cookie.partition("!")[2]
             await auth.internal.delete_verification_by_identifier(trust_id)
-            ctx.response.set_cookie(await self._make_trust_cookie(user["id"]))
+            trust = await self._make_trust_cookie(user["id"])
+            ctx.response.set_cookie(trust or clear_cookie(auth, TRUST_DEVICE_COOKIE_NAME))
             return None
         if trust_cookie:
             ctx.response.set_cookie(clear_cookie(auth, TRUST_DEVICE_COOKIE_NAME))
@@ -1105,12 +1111,17 @@ class TwoFactorPlugin(Plugin):
         max_age = self.two_factor_cookie_max_age
         identifier = f"2fa-{generate_random_string(20)}"
         expires_at = utcnow() + timedelta(seconds=max_age)
-        await auth.internal.create_verification_value(
+        if not await auth.internal.create_verification_value(
             {"value": user["id"], "identifier": identifier, "expiresAt": expires_at}
-        )
-        await auth.internal.create_verification_value(
+        ):
+            raise verification_failed()  # bde96d18d: no challenge that can never verify
+        tf = await auth.adapter.find_one(self.table, [Where("userId", user["id"])])
+        counter = await auth.internal.create_verification_value(
             {"value": "0", "identifier": f"2fa-attempts-{identifier}", "expiresAt": expires_at}
         )
+        if not counter and tf:  # index.ts:615
+            await auth.internal.delete_verification_by_identifier(identifier)
+            raise verification_failed()
 
         self._scrub_session_cookies(ctx.response)
         ctx.response.set_cookie(
@@ -1118,10 +1129,8 @@ class TwoFactorPlugin(Plugin):
         )
 
         methods: list[str] = []
-        if not self._totp_disable:
-            tf = await auth.adapter.find_one(self.table, [Where("userId", user["id"])])
-            if tf and tf.get("verified") is not False:
-                methods.append("totp")
+        if not self._totp_disable and tf and tf.get("verified") is not False:
+            methods.append("totp")
         if self._otp_send:
             methods.append("otp")
 

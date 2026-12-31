@@ -32,6 +32,7 @@ from ..origin import validate_form_csrf
 from ..plugins import HookSet, Plugin, PluginHook, RateLimitRule
 from ..session import cookie_name, create_session, get_session, refresh_session_cookie, utcnow
 from ..types import APIError, AuthResponse, Ctx
+from ._verification import verification_failed
 
 if TYPE_CHECKING:
     from ..auth import BetterAuth
@@ -210,22 +211,23 @@ class EmailOTPPlugin(Plugin):
     def _expires_at(self) -> Any:
         return utcnow() + timedelta(seconds=self.expires_in)
 
-    async def _create_value(self, identifier: str, stored: str) -> None:
-        await self.auth.internal.create_verification_value(
+    async def _create_value(self, identifier: str, stored: str) -> bool:
+        """False when a ``verification.create.before`` hook vetoed the row (bde96d18d)."""
+        row = await self.auth.internal.create_verification_value(
             {"value": f"{stored}:0", "identifier": identifier, "expiresAt": self._expires_at()}
         )
+        return row is not None
 
-    async def _resolve_otp(self, email: str, otp_type: str, ctx: Ctx | None) -> str:
+    async def _resolve_otp(self, email: str, otp_type: str, ctx: Ctx | None) -> str | None:
         """TS ``resolveOTP`` — reuse an existing recoverable OTP (resendStrategy "reuse")
-        or generate, store, and return a fresh one."""
+        or generate, store, and return a fresh one; None when a hook vetoed storing it."""
         identifier = _to_identifier(otp_type, email)
         if self.resend_strategy == "reuse":
             reused = await self._try_reuse_otp(identifier)
             if reused is not None:
                 return reused
         otp = await self._generate(email, otp_type, ctx)
-        await self._create_value(identifier, await self._store(otp))
-        return otp
+        return otp if await self._create_value(identifier, await self._store(otp)) else None
 
     async def _try_reuse_otp(self, identifier: str) -> str | None:
         existing = await self.auth.internal.find_verification_value(identifier)
@@ -243,10 +245,11 @@ class EmailOTPPlugin(Plugin):
             # rewriting the record could revive a code a sign-in just consumed. The resent
             # code keeps its first expiry.
             return plain
-        await self.auth.internal.update_verification_by_identifier(
+        extended = await self.auth.internal.update_verification_by_identifier(
             identifier, {"expiresAt": self._expires_at()}
         )
-        return plain
+        # the code may have been consumed since the read, or the extension vetoed (fcd3cbf4a)
+        return plain if extended else None
 
     async def _atomic_verify(
         self, identifier: str, provided: str, *, restore: bool = False
@@ -303,6 +306,10 @@ class EmailOTPPlugin(Plugin):
             # no enumeration: drop the row and report success without sending
             await self.auth.internal.delete_verification_by_identifier(identifier)
             return
+        if otp is None:  # vetoed: not sent; a reply that hides the account stays the same
+            if not should_send:
+                return
+            raise verification_failed()
         # deliver to the address on the account, not the request string
         await self._send(user["email"] if user else email, otp, otp_type, ctx)
 
@@ -315,7 +322,8 @@ class EmailOTPPlugin(Plugin):
         """TS server-only ``createVerificationOTP`` — create a row and return the OTP."""
         email = email.lower()
         otp = await self._generate(email, otp_type, None)
-        await self._create_value(_to_identifier(otp_type, email), await self._store(otp))
+        if not await self._create_value(_to_identifier(otp_type, email), await self._store(otp)):
+            raise verification_failed()
         return otp
 
     async def get_verification_otp(self, email: str, otp_type: str) -> str | None:
@@ -353,7 +361,10 @@ class EmailOTPPlugin(Plugin):
             return
         otp = await self._generate(email, "email-verification", ctx)
         stored = await self._store(otp)
-        await self._create_value(_to_identifier("email-verification", email), stored)
+        if not await self._create_value(_to_identifier("email-verification", email), stored):
+            # like a failed verification email in core sign-up: logged, sign-up stands
+            logger.error("Email OTP: a verification hook vetoed the sign-up verification code")
+            return
         await self._send(email, otp, "email-verification", ctx)
 
     # --- HTTP routes ------------------------------------------------------------------
@@ -524,6 +535,8 @@ class EmailOTPPlugin(Plugin):
         if user is None:
             await self.auth.internal.delete_verification_by_identifier(identifier)
             return AuthResponse(body={"success": True})
+        if otp is None:  # vetoed: not sent, and the reply does not reveal the account
+            return AuthResponse(body={"success": True})
         await self._send(user["email"], otp, "forget-password", ctx)
         return AuthResponse(body={"success": True})
 
@@ -587,9 +600,9 @@ class EmailOTPPlugin(Plugin):
 
         otp = await self._generate(new_email, "change-email", ctx)
         identifier = _to_identifier("change-email", f"{session['user']['id']}:{new_email}")
-        await self._create_value(identifier, await self._store(otp))
+        stored = await self._create_value(identifier, await self._store(otp))
 
-        if await self._find_user(new_email) is not None:
+        if not stored or await self._find_user(new_email) is not None:
             # no enumeration when the new email is taken
             await self.auth.internal.delete_verification_by_identifier(identifier)
             return AuthResponse(body={"success": True})

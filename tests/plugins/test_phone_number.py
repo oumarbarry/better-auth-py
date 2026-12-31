@@ -875,3 +875,32 @@ async def test_validate_user_info_rejects_phone_sign_up():
     assert res.json() == {"code": "phone_blocked", "message": "phone_blocked"}
     assert calls == [{"method": "phone-number", "action": "create-user"}]
     assert await auth.adapter.count("user") == 0
+
+
+# --- a vetoed code is never sent (TS bde96d18d) ---------------------------------------
+
+
+def _veto(auth: Any) -> None:
+    auth.internal.hooks.append({"verification": {"create": {"before": lambda *_: False}}})
+
+
+async def test_vetoed_send_otp_fails_without_sending():
+    otp: dict[str, Any] = {}
+    auth = make_auth(plugins=[phone_plugin(otp)])
+    _veto(auth)
+    async with make_client(auth) as client:
+        r = await send_otp(client, "+15550001111")
+        assert (r.status_code, r.json()["code"]) == (500, "FAILED_TO_CREATE_VERIFICATION")
+        assert otp == {}
+
+
+async def test_vetoed_reset_code_keeps_the_hidden_reply():
+    otp: dict[str, Any] = {}
+    reset: dict[str, Any] = {}
+    auth = make_auth(plugins=[phone_plugin(otp, send_password_reset_otp=_recorder(reset))])
+    async with make_client(auth) as client:
+        await register(client, otp, "+15550001111")
+        _veto(auth)
+        r = await request_reset(client, "+15550001111")
+        assert (r.status_code, r.json()) == (200, {"status": True})
+        assert reset == {}

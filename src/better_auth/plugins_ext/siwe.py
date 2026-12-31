@@ -33,6 +33,7 @@ from ..plugins import Plugin, Route
 from ..schema import Field, Reference, Schema
 from ..session import create_session, utcnow
 from ..types import APIError, AuthResponse, Ctx
+from ._verification import verification_failed
 
 # --- ERC-4361 message parser (parse-message.ts, verbatim) ------------------------
 
@@ -284,13 +285,15 @@ class SiwePlugin(Plugin):
                 f"8-{_NONCE_MAX_LENGTH} alphanumeric characters.",
             )
         # Issued before the wallet is known (TS v1.7.6 index.ts:79-83); expires in 15 min.
-        await ctx.internal.create_verification_value(
+        stored = await ctx.internal.create_verification_value(
             {
                 "identifier": f"{_NONCE_PREFIX}{nonce}",
                 "value": nonce,
                 "expiresAt": utcnow() + timedelta(minutes=15),
             }
         )
+        if stored is None:  # a hook vetoed the nonce (bde96d18d)
+            raise verification_failed()
         return {"nonce": nonce}
 
     # --- /siwe/verify ------------------------------------------------------------
