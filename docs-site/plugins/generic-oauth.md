@@ -78,7 +78,7 @@ required. The endpoints come from `discovery_url`, or from
 | Field | Default | Description |
 | --- | --- | --- |
 | `discovery_url` | `None` | OIDC discovery document. Fills the endpoints, the issuer and, when it lists `jwks_uri`, ID token verification. Explicit endpoint fields win. |
-| `discovery_headers` | `None` | Headers sent with the discovery request. |
+| `discovery_headers` | `None` | Headers sent with the discovery request, and with the JWKS request when `jwks_uri` is on the same origin. |
 | `authorization_url` | `None` | Authorization endpoint. |
 | `token_url` | `None` | Token endpoint. |
 | `user_info_url` | `None` | UserInfo endpoint. |
@@ -107,7 +107,7 @@ required. The endpoints come from `discovery_url`, or from
 | --- | --- | --- |
 | `authentication` | `"post"` | Client credentials in the body (`"post"`) or an HTTP Basic header (`"basic"`). |
 | `token_endpoint_auth` | `None` | `TokenEndpointAuth(method=...)` from `better_auth.oauth.machinery`. Methods: `"client_secret_basic"`, `"client_secret_post"`, `"private_key_jwt"` (with `get_client_assertion`), `"none"`, `"custom"` (with `customize_request`). Overrides `authentication`. |
-| `authorization_headers` | `None` | Extra headers on the token request. |
+| `authorization_headers` | `None` | Extra headers on the token requests: code exchange and refresh. |
 | `token_url_params` | `None` | Extra body parameters on the code exchange (a dict). |
 | `refresh_token_params` | `None` | Extra body parameters on refresh: a dict, or a callable that receives the request context (may be async). |
 | `access_token_expires_in` | `None` | Seconds to assume when the provider omits `expires_in`. |
