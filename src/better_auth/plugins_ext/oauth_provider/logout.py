@@ -37,8 +37,8 @@ from ...origin import is_trusted_origin
 from ...session import build_cookie, cookie_name, delete_session_cookies, utcnow
 from ...types import AuthResponse, Ctx
 from ..sso.host import classify_host, is_public_routable_host
-from .authorize import get_issuer
 from .client_crud import get_client
+from .metadata import accepted_issuers
 from .utils import (
     INSECURE_REDIRECT_URI_MESSAGE,
     OAuthError,
@@ -527,7 +527,8 @@ async def _verify_logout_hint(
             payload = pyjwt.decode(hint, key, algorithms=[alg], options=_SIGNATURE_ONLY)
     except Exception:
         return None
-    if payload.get("iss") != get_issuer(ctx, opts):
+    iss = payload.get("iss")
+    if not isinstance(iss, str) or iss not in accepted_issuers(ctx.auth, opts):
         return None
     if client["clientId"] not in _audiences(payload.get("aud")):
         return None

@@ -1354,3 +1354,41 @@ def test_signed_query_sig_matches_after_one_decode_or_in_base64url(form):
     assert tampered != query
     assert verify_oauth_query_params(tampered, "s3cret")
     assert not verify_oauth_query_params(tampered.replace("c", "d", 1), "s3cret")
+
+
+# --- 0c6305e21 id_token_hint with a trailing-slash issuer ----------------------------------
+
+
+@pytest.mark.parametrize(("iss_suffix", "ok"), [("", True), ("/", True), ("/x", False)])
+async def test_id_token_hint_accepts_the_configured_trailing_slash_issuer(iss_suffix, ok):
+    from test_oauth_provider_logout import (
+        BASE,
+        END_SESSION,
+        HTML,
+        claims,
+        issue,
+        seed,
+        session_exists,
+    )
+    from test_oauth_provider_logout import CONSENT as L_CONSENT
+    from test_oauth_provider_logout import LOGIN as L_LOGIN
+    from test_oauth_provider_logout import ORIGIN as L_ORIGIN
+    from test_oauth_provider_logout import make_client as logout_client
+
+    from better_auth.plugins_ext.jwt import JWTPlugin
+    from better_auth.plugins_ext.oauth_provider import OAuthProviderPlugin
+    from conftest import make_auth
+
+    jwt_plugin = JWTPlugin(issuer=f"{BASE}/")
+    auth = make_auth(
+        base_url=L_ORIGIN,
+        plugins=[jwt_plugin, OAuthProviderPlugin(login_page=L_LOGIN, consent_page=L_CONSENT)],
+    )
+    await seed(auth)
+    async with logout_client(auth) as c:
+        await sign_up(c)
+        payload = claims((await issue(c))["id_token"])
+        hint = await jwt_plugin.sign_jwt(payload={**payload, "iss": f"{BASE}{iss_suffix}"})
+        res = await c.get(END_SESSION, params={"id_token_hint": hint}, headers=HTML)
+        assert res.status_code == 200
+    assert (not await session_exists(auth, payload["sid"])) is ok

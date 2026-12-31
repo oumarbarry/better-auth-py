@@ -62,10 +62,22 @@ def _apply_metadata_extensions(
                 )
 
 
-def _issuer(auth: BetterAuth, opts: Any) -> str:
+def _configured_issuer(auth: BetterAuth, opts: Any) -> str:
+    """TS ``getConfiguredIssuer``: the jwt plugin issuer, else the base URL, as configured."""
     jwt_plugin = None if getattr(opts, "disable_jwt_plugin", False) else get_jwt_plugin(auth)
-    raw = (getattr(jwt_plugin, "issuer", None) if jwt_plugin else None) or _base_url(auth)
-    return validate_issuer_url(raw)
+    return (getattr(jwt_plugin, "issuer", None) if jwt_plugin else None) or _base_url(auth)
+
+
+def _issuer(auth: BetterAuth, opts: Any) -> str:
+    return validate_issuer_url(_configured_issuer(auth, opts))
+
+
+def accepted_issuers(auth: BetterAuth, opts: Any) -> list[str]:
+    """TS ``getAcceptedIssuers`` (0c6305e21): the published issuer and, when it differs, the
+    configured value this server's own tokens carry (a trailing slash, for example)."""
+    configured = _configured_issuer(auth, opts)
+    issuer = validate_issuer_url(configured)
+    return [issuer] if configured == issuer else [issuer, configured]
 
 
 def build_auth_server_metadata(auth: BetterAuth, opts: Any) -> dict[str, Any]:
