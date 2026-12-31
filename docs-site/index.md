@@ -17,7 +17,7 @@ hero:
       link: https://github.com/oumarbarry/better-auth-py
 
 features:
-  - title: Full parity with Better Auth v1.7.6
+  - title: Full parity with Better Auth v1.7.32
     details: Identical paths, success and error bodies, error-code strings, camelCase columns, scrypt hash format and cookie signing scheme. A password created by the TypeScript library verifies in Python, and the reverse.
     link: /migrate/from-node
     linkText: What parity means

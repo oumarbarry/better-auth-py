@@ -7,6 +7,154 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+## [1.2.0] - 2027-01-01
+
+Follows better-auth **v1.7.32** (was v1.7.6). Upgrade from 1.1.3. The `jwks`
+table gains two columns; nothing else changes in the schema.
+
+### Before you upgrade
+
+- JWT: the `jwks` table gains two optional columns, `alg` and `crv`. With
+  SQLAlchemy the schema check fails until they exist:
+
+  ```sql
+  ALTER TABLE "jwks" ADD COLUMN "alg" TEXT;
+  ALTER TABLE "jwks" ADD COLUMN "crv" TEXT;
+  ```
+
+  On MySQL, quote the names with backticks:
+
+  ```sql
+  ALTER TABLE `jwks` ADD COLUMN `alg` TEXT;
+  ALTER TABLE `jwks` ADD COLUMN `crv` TEXT;
+  ```
+
+- Two-factor: enabling it is refused with `403 EMAIL_NOT_VERIFIED` while the
+  user's email is not verified (enable, and verify-totp or verify-otp when
+  they enable it). `TwoFactorPlugin(allow_unverified_email=True)` turns the
+  refusal off. Anonymous users cannot enable two-factor without it.
+- Two-factor: when someone proves an unverified email, two-factor set up on
+  the account before that proof is now removed too, like passkeys and the
+  other access added by whoever created the account. In 1.1.2 it was kept.
+- Password reset: every `/request-password-reset` reply carries `message`, as
+  in better-auth. Without `send_reset_password` the error code is
+  `RESET_PASSWORD_DISABLED` (was `RESET_PASSWORD_NOT_ENABLED`).
+- Database hooks: when a `verification` `create` before hook returns `False`,
+  the code, link or token is no longer sent. Most routes answer `500
+  FAILED_TO_CREATE_VERIFICATION`; routes that hide whether an account exists
+  keep their usual reply. An `update` after hook runs only when a row
+  matched.
+- Adapters: a `where` list that mixes AND and OR now means every AND, and at
+  least one OR, as in better-auth.
+- Sessions: `/revoke-session` answers `{"status": false}` when a hook keeps
+  the session. Revoking the current session, or calling `/revoke-sessions`,
+  expires the session cookies.
+- Sign-up: a `send_verification_email` that raises no longer fails sign-up;
+  the error is logged.
+- Verification: expired verification rows are deleted, at most once a minute.
+  `VerificationOptions(disable_cleanup=True)` keeps them.
+- Cookie cache: the compact cache keeps non-ASCII characters as they are, so
+  a cache signed by a TypeScript server verifies in Python and the reverse.
+  Users with a non-ASCII name get one cache miss after the upgrade.
+- SSO: registration refuses a discovered issuer that differs from the
+  configured one, trailing slash included (`issuer_mismatch`).
+- Admin: `remove-user` answers `400 FAILED_TO_DELETE_USER` when a hook keeps
+  the user, `update-user` refuses `id` (`400 USER_ID_CANNOT_BE_UPDATED`), and
+  `revoke-user-session` answers `success: false` when the session still
+  exists.
+- Username: sign-in and admin updates validate the username like sign-up
+  (`422` when invalid).
+- Device authorization: `/device/token` answers `invalid_client` instead of
+  `invalid_grant` when `validate_client` refuses the client.
+- Organization: `get-invitation` answers `INVITATION_NOT_FOUND`.
+- Custom session: an error while reading the session is raised instead of
+  answering `null`.
+- OAuth provider:
+  - a wrong PKCE `code_verifier` answers `400 invalid_grant` (was `401
+    invalid_request`), and an unknown client answers `invalid_client`
+    ("client not found") before the code or refresh token is looked up;
+  - an `http` issuer is no longer rewritten to `https`;
+  - `post_logout_redirect_uris` over `http`, or with credentials, are refused
+    with `invalid_redirect_uri`; an authorization request over `http` outside
+    loopback goes to the error page; a web client on loopback must use the
+    exact port. `allow_insecure_redirect_uri=True` allows `http` on private
+    networks;
+  - every `401` carries `WWW-Authenticate`, and the Basic challenge is
+    `Basic realm="oauth"`;
+  - dynamic client registration drops grant types it does not support
+    instead of refusing the client;
+  - the DPoP `htu` is compared with the public URL;
+  - introspection of a `client_credentials` token gives the client id as
+    `sub`;
+  - a `client_id` outside printable ASCII is unknown;
+  - updating a trusted client answers `400` instead of `500`.
+
+### Security
+
+- OAuth provider: a `redirect_uri` that Python and browsers read differently
+  (backslash, whitespace, control characters, credentials before the host)
+  is refused before any custom check. Such an address could pass the check
+  and send the code to another site. better-auth is not affected: it reads
+  URLs the way browsers do.
+- JWT: each key signs and verifies with its own algorithm, so changing the
+  configured algorithm no longer breaks existing keys. A token that requires
+  an algorithm is always signed with a key of that algorithm, and key
+  rotation keeps working when an older key never expires. New RSA keys are
+  3072 bits.
+- OAuth provider: fetching a client's `jwks_uri` is shared between requests
+  and stopped after 5 seconds, so a slow address cannot pile up requests.
+- API key: a verify refused by the rate limit no longer spends `remaining`.
+- Two-factor: generating backup codes refuses a revoked session still in the
+  cookie cache.
+
+### Added
+
+- `get_account_fields` on social providers stores your own values on the
+  provider account.
+- Kakao: ID token sign-in, PKCE and `loginHint`.
+- Passkey: `registration={"supported_algorithm_ids": [...]}` chooses the
+  algorithms offered for new passkeys. ES384 is not available: the Python
+  WebAuthn library cannot verify it.
+- Two-factor: TOTP secrets imported in Base32 (`base32:`) are accepted.
+- OAuth provider: `validate_redirect_uri`, `allow_insecure_redirect_uri`,
+  `client_registration_default_application_type`, `assertion_clock_tolerance`,
+  `require_openid`, `signed_query_expires_in`,
+  `advertised_metadata.token_endpoint_auth_methods_supported`, and
+  `allow_client_key_rotation` with `POST /oauth2/client/rotate-keys`.
+- `better_auth.adapters.errors.is_unique_violation(error)` tells a
+  duplicate-key error apart from other database errors by its driver code.
+
+### Fixed
+
+- OAuth: an authorization endpoint that already has a query string no longer
+  gives a broken URL. Token requests send one `Authorization` header, and
+  client authentication replaces a caller's header in any casing. A failed
+  token refresh keeps its cause.
+- Generic OAuth: `discovery_headers` are also sent for the JWKS on the same
+  origin, `authorization_headers` are sent on refresh, and HubSpot encodes
+  the token in the URL.
+- SSO: a UserInfo network error redirects with `invalid_provider` instead of
+  a `500`. An email claim sent as a list (Azure AD B2C `emails`) uses its
+  first address. Signing in through SSO OIDC resumes a pending OAuth
+  provider authorization.
+- Two-factor: an OTP resent after a wrong attempt keeps its counter.
+- One Tap: the Google provider's `profile_mapper` and
+  `override_user_info_on_sign_in` apply, and the last login method is
+  recorded as `google`.
+- Custom session: cookies of an expired or revoked session are cleared.
+- Device authorization: two lookups at the same time both show the client
+  and scope. A database error other than a duplicate code is no longer
+  retried as a collision.
+- OAuth provider: DPoP works with secondary storage only (was a `500`). A
+  `sig` decoded once is accepted. An `id_token_hint` whose issuer has a
+  trailing slash is accepted. A duplicate resource wrapped by an ORM error
+  answers as a duplicate, not a `500`. An authorization code kept by a hook
+  answers `server_error`. A narrowed device poll keeps its resources.
+  `post_login` receives `isContinuation`. A refresh token refused by its
+  format is treated as unknown.
+- After-commit hooks: one that raises no longer stops cached sessions in
+  secondary storage from being revoked.
+
 ## [1.1.3] - 2026-12-31
 
 A fix release for MySQL, plus security fixes. Upgrade from any earlier

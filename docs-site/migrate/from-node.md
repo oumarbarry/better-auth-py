@@ -61,7 +61,7 @@ The tables already exist with the right shape. `create_tables()` is a
 development convenience for a fresh database. Skip it here.
 
 ::: tip Match the TypeScript version
-Better Auth for Python follows better-auth **v1.7.6**. Run the Node app on
+Better Auth for Python follows better-auth **v1.7.32**. Run the Node app on
 1.7 first, with its schema migrated, before you point Python at the same
 database. The SQLAlchemy adapter checks the schema on first use and fails
 every auth request while a table or column is missing.

@@ -5,7 +5,7 @@ const PYPI = 'https://pypi.org/project/better-auth-server/'
 
 const DESCRIPTION =
   'Authentication for Python, ported from Better Auth. Full parity with the ' +
-  'TypeScript v1.7.6 wire and storage format: 36 social providers, 27 plugins, ' +
+  'TypeScript v1.7.32 wire and storage format: 36 social providers, 27 plugins, ' +
   'FastAPI, Litestar, Flask and Django integrations, a Python client, your database.'
 
 // Absolute URLs (og:url, sitemap) need a real hostname. Vercel exposes one; a
