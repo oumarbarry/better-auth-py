@@ -162,6 +162,9 @@ async def exchange_device_code(ctx: Ctx, opts: Any, body: dict[str, Any]) -> Any
     device_code = body.get("device_code")
     if not device_code:
         raise OAuthError(400, "invalid_request", "device_code is required")
+    # RFC 6749 §5.2 (TS device-code.ts:120, 8f3da46ae): an unknown or unauthenticated client
+    # is invalid_client, so resolve it before the device code lookup.
+    client = await _authenticate(ctx, opts, body, "/oauth2/token", None)
 
     async def authorize(record: dict[str, Any]) -> tuple[Where, Any]:
         if not record.get("oauthClientId"):
@@ -171,7 +174,6 @@ async def exchange_device_code(ctx: Ctx, opts: Any, body: dict[str, Any]) -> Any
         if body.get("client_id") and record["oauthClientId"] != body["client_id"]:
             raise OAuthError(400, "invalid_grant", "Client ID mismatch")
         scopes = _parse_scopes(record.get("scope"))
-        client = await _authenticate(ctx, opts, body, "/oauth2/token", None)
         if record["oauthClientId"] != client["clientId"]:
             raise OAuthError(400, "invalid_grant", "Client ID mismatch")
         if client.get("scopes"):

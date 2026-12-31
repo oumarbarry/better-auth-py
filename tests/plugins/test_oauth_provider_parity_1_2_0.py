@@ -682,3 +682,27 @@ async def test_dcr_drops_code_with_a_dropped_authorization_code_grant():
             client, redirect_uris=[RP], grant_types=["authorization_code", JWT_BEARER]
         )
         assert res.status_code == 201, res.text
+
+
+# --- 8f3da46ae unknown client at the token endpoint is invalid_client ----------------------
+
+
+@pytest.mark.parametrize(
+    "form",
+    [
+        {"grant_type": "authorization_code", "code": "nope", "redirect_uri": "https://x.test/cb"},
+        {"grant_type": "refresh_token", "refresh_token": "nope"},
+        {"grant_type": "urn:ietf:params:oauth:grant-type:device_code", "device_code": "nope"},
+    ],
+)
+async def test_unknown_client_is_invalid_client_before_the_grant_lookup(form):
+    from test_oauth_provider_device import device_auth
+
+    auth = device_auth()
+    async with make_test_client(auth) as client:
+        res = await client.post(
+            "/api/auth/oauth2/token",
+            data={**form, "client_id": "gone", "client_secret": "s"},
+        )
+    assert res.status_code == 400, res.text  # client_secret_post: no challenge
+    assert res.json() == {"error": "invalid_client", "error_description": "client not found"}

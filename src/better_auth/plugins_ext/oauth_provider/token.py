@@ -186,16 +186,21 @@ async def validate_client_credentials(
         ):
             raise throw_invalid_client("invalid client_secret", method=auth_method)
 
-    if scopes and client.get("scopes"):
-        valid = set(client["scopes"])
-        for sc in scopes:
-            if sc not in valid:
-                raise OAuthError(400, "invalid_scope", f"client does not allow scope {sc}")
+    validate_client_scopes(client, scopes)
     if grant_type and not client_allows_grant(client, grant_type):
         raise OAuthError(
             400, "unauthorized_client", f"client is not authorized to use grant type {grant_type}"
         )
     return client
+
+
+def validate_client_scopes(client: dict[str, Any], scopes: list[str] | None) -> None:
+    """TS ``validateClientScopes``: every scope must be one the client allows."""
+    if scopes and client.get("scopes"):
+        valid = set(client["scopes"])
+        for sc in scopes:
+            if sc not in valid:
+                raise OAuthError(400, "invalid_scope", f"client does not allow scope {sc}")
 
 
 async def authenticate_client(
@@ -1186,6 +1191,19 @@ async def handle_authorization_code_grant(ctx: Ctx, opts: Any, body: dict[str, A
             400, "invalid_request", "Either code_verifier or client_secret is required"
         )
 
+    # RFC 6749 §5.2 (TS 8f3da46ae): an unknown or unauthenticated client is invalid_client,
+    # so resolve it before the code lookup can answer invalid_grant.
+    client = await validate_client_credentials(
+        ctx,
+        opts,
+        client_id,
+        client_secret,
+        None,
+        "authorization_code",
+        pre_verified=pre_verified,
+        auth_method=creds["auth_method"],
+    )
+
     resources = to_resource_list(body.get("resource"))
     (
         value,
@@ -1199,17 +1217,7 @@ async def handle_authorization_code_grant(ctx: Ctx, opts: Any, body: dict[str, A
     scopes = scope_str.split(" ") if scope_str else None
     if not scopes:
         raise OAuthError(500, "invalid_scope", "verification scope unset")
-
-    client = await validate_client_credentials(
-        ctx,
-        opts,
-        client_id,
-        client_secret,
-        scopes,
-        "authorization_code",
-        pre_verified=pre_verified,
-        auth_method=creds["auth_method"],
-    )
+    validate_client_scopes(client, scopes)
 
     if is_pkce_required(client, scopes, query.get("nonce")):
         if not is_auth_code_with_pkce:
@@ -1388,6 +1396,18 @@ async def handle_refresh_token_grant(ctx: Ctx, opts: Any, body: dict[str, Any]):
             400, "invalid_request", "Missing a required refresh_token for refresh_token grant"
         )
 
+    # RFC 6749 §5.2 (TS 8f3da46ae): resolve the client before the token lookup.
+    client = await validate_client_credentials(
+        ctx,
+        opts,
+        client_id,
+        creds["client_secret"],
+        None,
+        "refresh_token",
+        pre_verified=creds["pre_verified"],
+        auth_method=creds["auth_method"],
+    )
+
     decoded = await decode_refresh_token(opts, refresh_token_value)
     refresh_token = await ctx.adapter.find_one(
         "oauthRefreshToken",
@@ -1414,16 +1434,7 @@ async def handle_refresh_token_grant(ctx: Ctx, opts: Any, body: dict[str, Any]):
             if sc not in valid:
                 raise OAuthError(400, "invalid_scope", f"unable to issue scope {sc}")
 
-    client = await validate_client_credentials(
-        ctx,
-        opts,
-        client_id,
-        creds["client_secret"],
-        requested_scopes or scopes,
-        "refresh_token",
-        pre_verified=creds["pre_verified"],
-        auth_method=creds["auth_method"],
-    )
+    validate_client_scopes(client, requested_scopes or scopes)
 
     # A session-bound refresh token is never rotated, so presenting one that was revoked at
     # sign-out is not replay and must not tear down the client's other grants (297ef887c).
