@@ -40,10 +40,12 @@ from .token import (
     validate_client_credentials,
 )
 from .utils import (
+    BASIC_CHALLENGE,
     JwsAccessTokenClaimInvalid,
     JwsAccessTokenExpired,
     JwsAccessTokenInvalid,
     OAuthError,
+    challenge_headers,
     get_jwt_plugin,
     parse_client_metadata,
     resolve_refresh_token_session,
@@ -334,12 +336,9 @@ def invalid_access_token_error() -> OAuthError:
         401,
         "invalid_token",
         _INVALID_ACCESS_TOKEN,
-        headers=[
-            (
-                "WWW-Authenticate",
-                f'Bearer error="invalid_token", error_description="{_INVALID_ACCESS_TOKEN}"',
-            )
-        ],
+        headers=challenge_headers(
+            f'Bearer error="invalid_token", error_description="{_INVALID_ACCESS_TOKEN}"'
+        ),
     )
 
 
@@ -388,7 +387,12 @@ async def _introspect(ctx: Ctx, opts: Any, body: dict[str, Any]) -> dict[str, An
 
     creds = await authenticate_client(ctx, opts, body, "/oauth2/introspect")
     if not creds["client_id"] or (not creds["client_secret"] and not creds["pre_verified"]):
-        raise OAuthError(401, "invalid_client", "missing required credentials")
+        raise OAuthError(  # TS d04ea262d, f62411e87
+            401,
+            "invalid_client",
+            "missing required credentials",
+            headers=challenge_headers(BASIC_CHALLENGE),
+        )
 
     if token and isinstance(token, str):
         token = strip_access_token_authorization_scheme(token)

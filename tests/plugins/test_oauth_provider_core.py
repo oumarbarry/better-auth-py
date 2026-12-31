@@ -217,7 +217,7 @@ async def test_basic_wrong_secret_challenges_with_basic():
         )
     assert res.status_code == 401
     assert res.json() == {"error": "invalid_client", "error_description": "invalid client_secret"}
-    assert res.headers["www-authenticate"] == "Basic"
+    assert res.headers["www-authenticate"] == 'Basic realm="oauth"'  # f62411e87
 
 
 async def test_basic_without_secret_challenges():
@@ -228,7 +228,7 @@ async def test_basic_without_secret_challenges():
         )
     assert res.status_code == 401
     assert res.json()["error_description"] == "invalid authorization header format"
-    assert res.headers["www-authenticate"] == "Basic"
+    assert res.headers["www-authenticate"] == 'Basic realm="oauth"'  # f62411e87
 
 
 async def test_unknown_basic_client_challenges():
@@ -239,7 +239,7 @@ async def test_unknown_basic_client_challenges():
         )
     assert res.status_code == 401
     assert res.json() == {"error": "invalid_client", "error_description": "client not found"}
-    assert res.headers["www-authenticate"] == "Basic"
+    assert res.headers["www-authenticate"] == 'Basic realm="oauth"'  # f62411e87
 
 
 async def test_post_wrong_secret_is_400_without_challenge():

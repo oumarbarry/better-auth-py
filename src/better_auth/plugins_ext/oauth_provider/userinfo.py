@@ -13,6 +13,7 @@ Responses are ``no-store`` (2196ea65e).
 from __future__ import annotations
 
 import inspect
+import re
 from typing import Any
 from urllib.parse import parse_qsl
 
@@ -23,7 +24,7 @@ from .claims import pick_claims, user_normal_claims
 from .client_crud import get_client
 from .introspect import require_active_access_token_with_claims
 from .token import NO_STORE_HEADERS, no_store
-from .utils import OAuthError, resolve_subject_identifier
+from .utils import OAuthError, challenge_headers, resolve_subject_identifier
 
 
 async def _await(value: Any) -> Any:
@@ -67,15 +68,55 @@ async def userinfo_endpoint(ctx: Ctx, opts: Any) -> AuthResponse:
     return AuthResponse(body=claims, headers=list(NO_STORE_HEADERS))
 
 
-async def _userinfo(ctx: Ctx, opts: Any) -> dict[str, Any]:
-    authorization = _access_token_authorization(ctx)
-    if not authorization or not authorization.token:
-        raise OAuthError(401, "invalid_request", "access token not found")
-    jwt, requested_claims = await require_active_access_token_with_claims(
-        ctx, opts, authorization.token
-    )
+_DESCRIPTION_EXCLUDED = re.compile(r"[^\x20-\x21\x23-\x5b\x5d-\x7e]+")
 
+
+def _dpop_unauthorized(opts: Any, error: str, description: str) -> OAuthError:
+    """TS ``dpopUnauthorized`` with ``buildDpopChallengeValue`` (resource-challenge.ts:91):
+    the description fits RFC 6750's character set (``"`` becomes ``'``, other excluded
+    characters a space) and is left out when nothing remains."""
+    algorithms = (getattr(opts, "dpop", None) or {}).get(
+        "signingAlgorithms"
+    ) or dpop.DPOP_SIGNING_ALGORITHMS
+    fitted = re.sub(r" {2,}", " ", _DESCRIPTION_EXCLUDED.sub(" ", description.replace('"', "'")))
+    params = [f'DPoP error="{dpop.quote_auth_param(error)}"']
+    if fitted.strip():
+        params.append(f'error_description="{fitted.strip()}"')
+    params.append(f'algs="{dpop.quote_auth_param(" ".join(algorithms))}"')
+    return OAuthError(401, error, description, headers=challenge_headers(", ".join(params)))
+
+
+async def _userinfo(ctx: Ctx, opts: Any) -> dict[str, Any]:
+    """Every 401 carries a challenge (TS userinfo.ts:158, 139302823): DPoP with the accepted
+    algorithms when the token is DPoP-bound or the request used the DPoP scheme, otherwise
+    Bearer; a request without a token is offered both."""
+    authorization = _access_token_authorization(ctx)
     dpop_opts = getattr(opts, "dpop", None) or {}
+    if not authorization or not authorization.token:
+        algorithms = dpop_opts.get("signingAlgorithms") or dpop.DPOP_SIGNING_ALGORITHMS
+        raise OAuthError(
+            401,
+            "invalid_request",
+            "access token not found",
+            headers=challenge_headers(f'Bearer, DPoP algs="{" ".join(algorithms)}"'),
+        )
+    try:
+        jwt, requested_claims = await require_active_access_token_with_claims(
+            ctx, opts, authorization.token
+        )
+    except OAuthError as error:
+        if error.status != 401:
+            raise
+        if authorization.scheme == "DPoP":
+            raise _dpop_unauthorized(opts, error.error, error.description) from None
+        challenge = next(
+            (v for k, v in error.headers or [] if k.lower() == "www-authenticate"),
+            'Bearer error="invalid_token"',
+        )
+        raise OAuthError(
+            401, error.error, error.description, headers=challenge_headers(challenge)
+        ) from None
+
     try:
         await dpop.enforce_dpop_binding(
             payload=jwt,
@@ -88,7 +129,7 @@ async def _userinfo(ctx: Ctx, opts: Any) -> dict[str, Any]:
             replay_store=dpop.create_dpop_replay_store(ctx.auth.internal),
         )
     except dpop.DpopBindingError as error:
-        raise OAuthError(401, error.code, str(error)) from None
+        raise _dpop_unauthorized(opts, error.code, str(error)) from None
 
     scope = jwt.get("scope")
     scopes = scope.split(" ") if isinstance(scope, str) else None

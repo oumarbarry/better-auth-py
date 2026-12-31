@@ -29,7 +29,13 @@ from ...types import Ctx
 from ..sso.host import is_public_routable_host
 from .authorize import get_issuer
 from .client_crud import get_client
-from .utils import CLIENT_ASSERTION_TYPE, PRIVATE_KEY_JWT_SIGNING_ALGORITHMS, OAuthError
+from .utils import (
+    BASIC_CHALLENGE,
+    CLIENT_ASSERTION_TYPE,
+    PRIVATE_KEY_JWT_SIGNING_ALGORITHMS,
+    OAuthError,
+    challenge_headers,
+)
 
 _JWKS_CACHE_TTL_S = 5 * 60
 _JWKS_CACHE_MAX_ENTRIES = 500
@@ -393,7 +399,13 @@ async def verify_client_assertion(
         else list(dict.fromkeys([endpoint_audience, get_issuer(ctx, opts)]))
     )
     options = {"issuer": client_id, "subject": client_id, "audience": accepted}
-    failed = _invalid_client("client assertion signature verification failed", 401)
+    # TS d04ea262d: the 401 carries a Basic challenge.
+    failed = OAuthError(
+        401,
+        "invalid_client",
+        "client assertion signature verification failed",
+        headers=challenge_headers(BASIC_CHALLENGE),
+    )
     try:
         payload = _verify_with_jwks(client_assertion, jwks, header, options)
     except _NoMatchingKey:

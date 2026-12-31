@@ -247,6 +247,19 @@ def _decode_basic_credentials(authorization: str) -> tuple[str, str]:
     return unquote_plus(client_id), unquote_plus(client_secret)
 
 
+#: TS ``BASIC_CHALLENGE`` (utils/index.ts:805, f62411e87): RFC 7617 §2 requires the realm.
+BASIC_CHALLENGE = 'Basic realm="oauth"'
+
+
+def challenge_headers(challenge: str) -> list[tuple[str, str]]:
+    """TS ``challengeHeaders`` (ad07edda1): ``WWW-Authenticate`` is not CORS-safelisted, so a
+    challenge is exposed to cross-origin (browser MCP) clients."""
+    return [
+        ("WWW-Authenticate", challenge),
+        ("Access-Control-Expose-Headers", "WWW-Authenticate"),
+    ]
+
+
 def basic_to_client_credentials(authorization: str) -> dict[str, str] | None:
     """Decode an HTTP Basic ``id:secret`` header — TS ``basicToClientCredentials``
     (utils/index.ts:621). ``None`` when the header is not Basic; a malformed pair is a 401
@@ -260,7 +273,7 @@ def basic_to_client_credentials(authorization: str) -> dict[str, str] | None:
             401,
             "invalid_client",
             "invalid authorization header format",
-            headers=[("WWW-Authenticate", "Basic")],
+            headers=challenge_headers(BASIC_CHALLENGE),
         ) from None
     return {"client_id": client_id, "client_secret": client_secret}
 
@@ -271,11 +284,10 @@ def throw_invalid_client(
     """TS ``throwInvalidClient`` (utils/index.ts:688): a 401 challenge when the caller tried
     HTTP authentication (Basic or another scheme), otherwise a plain 400. Returned so callers
     ``raise`` it (keeps type checkers aware the branch ends)."""
-    challenge = scheme or ("Basic" if method == "client_secret_basic" else None)
+    attempted_basic = (scheme or "").lower() == "basic" or method == "client_secret_basic"
+    challenge = BASIC_CHALLENGE if attempted_basic else scheme
     if challenge:
-        return OAuthError(
-            401, "invalid_client", description, headers=[("WWW-Authenticate", challenge)]
-        )
+        return OAuthError(401, "invalid_client", description, headers=challenge_headers(challenge))
     return OAuthError(400, "invalid_client", description)
 
 

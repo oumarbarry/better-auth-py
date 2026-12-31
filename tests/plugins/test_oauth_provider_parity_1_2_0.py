@@ -844,3 +844,100 @@ async def test_unprefixed_secret_is_a_standard_invalid_client():
         )
         assert res.status_code == 400
         assert "www-authenticate" not in res.headers
+
+
+# --- 139302823 / ad07edda1 / d04ea262d / f62411e87 401 challenges -------------------------
+
+BASIC = 'Basic realm="oauth"'
+
+
+def _assert_challenge(res, challenge):
+    assert res.status_code == 401, res.text
+    assert res.headers["www-authenticate"] == challenge
+    assert res.headers["access-control-expose-headers"] == "WWW-Authenticate"
+
+
+async def test_client_authentication_401s_carry_an_exposed_basic_realm_challenge():
+    from test_oauth_provider_core import (
+        ASSERTION_TYPE,
+        _assertion,
+        _pk_setup,
+        basic,
+        client_for,
+        token,
+    )
+    from test_oauth_provider_core import provider_auth as core_auth
+
+    auth = core_auth()
+    async with client_for(auth) as c:
+        res = await token(
+            c, {"authorization": basic("nobody", "x")}, grant_type="client_credentials"
+        )
+        _assert_challenge(res, BASIC)
+        res = await token(c, {"authorization": "Basic %%%"}, grant_type="client_credentials")
+        _assert_challenge(res, BASIC)
+        for path in ("/api/auth/oauth2/revoke", "/api/auth/oauth2/introspect"):
+            res = await c.post(path, data={"token": "x"})
+            _assert_challenge(res, BASIC)
+            assert res.json() == {
+                "error": "invalid_client",
+                "error_description": "missing required credentials",
+            }
+    auth, _ = await _pk_setup()
+    from test_oauth_provider_core import _ec_keypair
+
+    other, _ = _ec_keypair()
+    async with client_for(auth) as c:
+        res = await token(
+            c,
+            grant_type="client_credentials",
+            client_assertion_type=ASSERTION_TYPE,
+            client_assertion=_assertion(other),
+        )
+        _assert_challenge(res, BASIC)
+
+
+async def test_registration_and_invalid_token_challenges_are_exposed():
+    auth = clients_auth()
+    async with make_test_client(auth) as client:
+        res = await register(client, redirect_uris=[RP])
+        _assert_challenge(res, "Bearer")
+        res = await register(client, headers={"authorization": "Bearer t"}, redirect_uris=[RP])
+        assert res.headers["access-control-expose-headers"] == "WWW-Authenticate"
+
+
+async def test_every_userinfo_401_carries_a_challenge():
+    from test_oauth_provider_dpop_tokens import TOKEN_URL as DPOP_TOKEN_URL
+    from test_oauth_provider_dpop_tokens import USERINFO_URL, Key, code_form, post_token
+    from test_oauth_provider_token import make_client as token_client
+    from test_oauth_provider_token import provider_auth as token_auth
+    from test_oauth_provider_token import seed
+
+    algs = 'algs="EdDSA ES256 ES512 PS256 RS256"'
+    auth = token_auth()
+    await seed(auth)
+    async with token_client(auth) as c:
+        res = await c.get(USERINFO_URL)
+        _assert_challenge(res, f"Bearer, DPoP {algs}")
+        assert res.json()["error"] == "invalid_request"
+        res = await c.get(USERINFO_URL, headers={"authorization": "Bearer nope"})
+        assert res.status_code == 401
+        assert res.headers["www-authenticate"].startswith('Bearer error="invalid_token"')
+        assert res.headers["access-control-expose-headers"] == "WWW-Authenticate"
+        res = await c.get(USERINFO_URL, headers={"authorization": "DPoP nope"})
+        assert res.status_code == 401
+        assert res.headers["www-authenticate"].startswith('DPoP error="invalid_token"')
+        assert res.headers["www-authenticate"].endswith(algs)
+
+        await sign_up(c)
+        key = Key()
+        form = await code_form(c)
+        access = (await post_token(c, form, await key.proof("POST", DPOP_TOKEN_URL))).json()[
+            "access_token"
+        ]
+        res = await c.get(USERINFO_URL, headers={"authorization": f"Bearer {access}"})
+        assert res.status_code == 401
+        assert res.headers["www-authenticate"] == (
+            'DPoP error="invalid_token", error_description="DPoP-bound access token requires '
+            f'the DPoP authorization scheme", {algs}'
+        )

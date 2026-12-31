@@ -31,6 +31,7 @@ from .utils import (
     INSECURE_REDIRECT_URI_MESSAGE,
     OAuthError,
     apply_client_secret_prefix,
+    challenge_headers,
     generate_client_id,
     generate_client_secret,
     get_supported_grant_types,
@@ -805,7 +806,7 @@ def _bearer_error(status: int, error: str, description: str) -> OAuthError:
         status,
         error,
         description,
-        headers=[("WWW-Authenticate", f'Bearer error="{error}"'), *NO_STORE_HEADERS],
+        headers=[*challenge_headers(f'Bearer error="{error}"'), *NO_STORE_HEADERS],
     )
 
 
@@ -1057,7 +1058,7 @@ async def register_endpoint(ctx: Ctx, opts: Any) -> AuthResponse:
         return AuthResponse(
             status=401,
             body={"error_description": "Authentication required for client registration"},
-            headers=[("WWW-Authenticate", "Bearer"), *NO_STORE_HEADERS],
+            headers=[*challenge_headers("Bearer"), *NO_STORE_HEADERS],
         )
     # TS register.ts:343 (906c32f4b): RFC 7591 §3.2.1 lets the server replace requested
     # metadata, so register the supported grants instead of refusing the request (MCP

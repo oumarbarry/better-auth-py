@@ -27,10 +27,12 @@ from .token import (
     validate_client_credentials,
 )
 from .utils import (
+    BASIC_CHALLENGE,
     JwsAccessTokenClaimInvalid,
     JwsAccessTokenExpired,
     JwsAccessTokenInvalid,
     OAuthError,
+    challenge_headers,
     get_jwt_plugin,
     resolved_issuer,
     store_token,
@@ -161,7 +163,12 @@ async def revoke_endpoint(ctx: Ctx, opts: Any) -> None:
 
     creds = await authenticate_client(ctx, opts, body, "/oauth2/revoke")
     if not creds["client_id"]:
-        raise OAuthError(401, "invalid_client", "missing required credentials")
+        raise OAuthError(  # TS d04ea262d, f62411e87
+            401,
+            "invalid_client",
+            "missing required credentials",
+            headers=challenge_headers(BASIC_CHALLENGE),
+        )
 
     if isinstance(token, str):
         token = strip_access_token_authorization_scheme(token)
