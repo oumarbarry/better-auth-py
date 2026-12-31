@@ -221,6 +221,23 @@ async def test_connector_or(adapter):
     assert {r["name"] for r in rows} == {"A", "B"}
 
 
+async def test_mixed_and_or_applies_as_and_group_and_or_group(adapter):
+    # TS 5ba8bb2c3: every AND clause must match, and at least one OR clause. A
+    # left-to-right fold ((keep AND A) OR B) leaked B, whose image is "drop".
+    await _user(adapter, email="a@example.com", name="A", image="keep")
+    await _user(adapter, email="b@example.com", name="B", image="drop")
+    await _user(adapter, email="c@example.com", name="C", image="keep")
+    where = [
+        Where("image", "keep"),
+        Where("name", "A", connector="OR"),
+        Where("name", "B", connector="OR"),
+    ]
+    assert [r["name"] for r in await adapter.find_many("user", where)] == ["A"]
+    assert await adapter.count("user", where) == 1
+    # OR first, AND last: same meaning, whatever the order
+    assert [r["name"] for r in await adapter.find_many("user", where[1:] + where[:1])] == ["A"]
+
+
 async def test_mode_insensitive(adapter):
     await _user(adapter, email="Ada@Example.com", name="Ada")
     row = await adapter.find_one("user", [Where("email", "ada@example.com", mode="insensitive")])

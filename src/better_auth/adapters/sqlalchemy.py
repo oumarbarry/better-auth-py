@@ -257,11 +257,10 @@ class SQLAlchemyAdapter(BaseAdapter):
     def _condition(self, table: Table, where: list[Where] | None) -> ColumnElement | None:
         if not where:
             return None
-        result = self._clause(table, where[0])
-        for c in where:
-            expr = self._clause(table, c)
-            result = or_(result, expr) if c.connector == "OR" else and_(result, expr)
-        return result
+        # TS 5ba8bb2c3 (kysely/drizzle adapters): (all AND clauses) AND (any OR clause)
+        ands = [self._clause(table, c) for c in where if c.connector != "OR"]
+        ors = [self._clause(table, c) for c in where if c.connector == "OR"]
+        return and_(*ands, *([or_(*ors)] if ors else []))
 
     def _row(self, model: str, row: Any, select: list[str] | None) -> dict[str, Any]:
         native = {key: _from_storage(value) for key, value in row._mapping.items()}
