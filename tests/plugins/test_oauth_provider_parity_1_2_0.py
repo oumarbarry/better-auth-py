@@ -509,3 +509,71 @@ async def test_key_rotation_loses_to_a_concurrent_rotation():
             "client keys changed while rotating; retry with a fresh client assertion"
         ),
     }
+
+
+# --- 4d7da0bef PKCE errors are 400 --------------------------------------------------------
+
+
+async def test_pkce_failures_are_400_and_a_wrong_verifier_is_invalid_grant():
+    from test_oauth_provider_core import CB, SECRET, VERIFIER, client_for, get_code, seed, token
+    from test_oauth_provider_core import provider_auth as core_auth
+
+    auth = core_auth()
+    await seed(auth)
+    async with client_for(auth) as c:
+        await sign_up(c)
+        form = {
+            "grant_type": "authorization_code",
+            "client_id": "client-1",
+            "client_secret": SECRET,
+            "redirect_uri": CB,
+        }
+        code = await get_code(c, scope="openid", verifier=VERIFIER)
+        bad = await token(c, **form, code=code, code_verifier="wrong-" + "b" * 40)
+        assert bad.status_code == 400
+        assert bad.json() == {
+            "error": "invalid_grant",
+            "error_description": "code verification failed",
+        }
+        missing = await token(c, **form, code=code)
+        assert missing.status_code == 400
+        assert missing.json()["error"] == "invalid_request"
+        plain = await get_code(c, scope="openid")
+        extra = await token(c, **form, code=plain, code_verifier=VERIFIER)
+        assert extra.status_code == 400
+        assert extra.json()["error"] == "invalid_request"
+
+
+# --- f42c0c220 / 61c913da7 unknown client_id is "client not found" -----------------------
+
+
+async def test_unknown_client_is_reported_as_not_found():
+    from test_oauth_provider_core import (
+        ASSERTION_TYPE,
+        _assertion,
+        _ec_keypair,
+        basic,
+        client_for,
+        token,
+    )
+    from test_oauth_provider_core import provider_auth as core_auth
+
+    auth = core_auth()
+    async with client_for(auth) as c:
+        res = await token(
+            c, {"authorization": basic("nobody", "x")}, grant_type="client_credentials"
+        )
+        assert res.status_code == 401
+        assert res.json() == {"error": "invalid_client", "error_description": "client not found"}
+        key, _ = _ec_keypair()
+        res = await token(
+            c,
+            grant_type="client_credentials",
+            client_assertion_type=ASSERTION_TYPE,
+            client_assertion=_assertion(key, sub="nobody"),
+        )
+        assert res.json() == {"error": "invalid_client", "error_description": "client not found"}
+    auth = provider_auth()
+    async with make_client(auth) as client:
+        loc = loc_of(await client.get(authorize_url(client_id="nobody", scope="openid")))
+        assert "invalid_client" in loc and "client+not+found" in loc

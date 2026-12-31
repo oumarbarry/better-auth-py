@@ -376,7 +376,7 @@ async def verify_client_assertion(
 
     client = await get_client(ctx, opts, client_id)
     if not client:
-        raise _invalid_client("unknown client")
+        raise _invalid_client("client not found")  # TS 61c913da7
     if client.get("disabled"):
         raise _invalid_client("client is disabled")
     if client.get("tokenEndpointAuthMethod") != "private_key_jwt":

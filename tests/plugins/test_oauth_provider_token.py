@@ -387,7 +387,7 @@ async def test_pkce_used_in_auth_not_token_rejected():
             code=code,
             redirect_uri=CB,
         )
-        assert res.status_code == 401
+        assert res.status_code == 400  # 4d7da0bef
         assert res.json()["error"] == "invalid_request"
 
 
@@ -407,7 +407,7 @@ async def test_pkce_used_in_token_not_auth_rejected():
             redirect_uri=CB,
             code_verifier=verifier,
         )
-        assert res.status_code == 401
+        assert res.status_code == 400  # 4d7da0bef
         assert res.json()["error"] == "invalid_request"
 
 
@@ -430,8 +430,8 @@ async def test_pkce_mismatched_challenge_rejected():
             redirect_uri=CB,
             code_verifier=verifier,
         )
-        assert res.status_code == 401
-        assert res.json()["error"] == "invalid_request"
+        assert res.status_code == 400  # 4d7da0bef
+        assert res.json()["error"] == "invalid_grant"
 
 
 # --- authorization_code guards -------------------------------------------------------

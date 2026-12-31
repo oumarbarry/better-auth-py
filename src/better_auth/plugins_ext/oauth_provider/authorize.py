@@ -553,7 +553,7 @@ async def authorize_endpoint(
 
     client = await get_client(ctx, opts, query["client_id"])
     if not client:
-        return handle_redirect(ctx, get_error_url(ctx, "invalid_client", "client_id is required"))
+        return handle_redirect(ctx, get_error_url(ctx, "invalid_client", "client not found"))
     if client.get("disabled"):
         return handle_redirect(ctx, get_error_url(ctx, "client_disabled", "client is disabled"))
     if not client_allows_grant(client, "authorization_code"):

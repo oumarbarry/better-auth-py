@@ -147,7 +147,7 @@ async def validate_client_credentials(
     ``pre_verified`` means an assertion already proved control of ``client_id``."""
     client = await get_client(ctx, opts, client_id)
     if not client:
-        raise throw_invalid_client("missing client", method=auth_method)
+        raise throw_invalid_client("client not found", method=auth_method)  # TS f42c0c220
     if client.get("disabled"):
         raise throw_invalid_client("client is disabled", method=auth_method)
 
@@ -1227,13 +1227,13 @@ async def handle_authorization_code_grant(ctx: Ctx, opts: Any, body: dict[str, A
     if pkce_used_in_auth or pkce_used_in_token:
         if pkce_used_in_auth and not pkce_used_in_token:
             raise OAuthError(
-                401,
+                400,
                 "invalid_request",
                 "code_verifier required because PKCE was used in authorization",
             )
         if not pkce_used_in_auth and pkce_used_in_token:
             raise OAuthError(
-                401,
+                400,
                 "invalid_request",
                 "code_verifier provided but PKCE was not used in authorization",
             )
@@ -1245,7 +1245,8 @@ async def handle_authorization_code_grant(ctx: Ctx, opts: Any, body: dict[str, A
             else None
         )
         if challenge != query.get("code_challenge"):
-            raise OAuthError(401, "invalid_request", "code verification failed")
+            # TS token.ts:1629 (4d7da0bef): a wrong verifier is invalid_grant (RFC 7636 §4.6).
+            raise OAuthError(400, "invalid_grant", "code verification failed")
 
     user = await ctx.adapter.find_one("user", [Where("id", value["userId"])])
     if not user:

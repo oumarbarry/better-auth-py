@@ -233,7 +233,7 @@ async def test_unknown_basic_client_challenges():
             c, {"authorization": basic("nobody", "x")}, grant_type="client_credentials"
         )
     assert res.status_code == 401
-    assert res.json() == {"error": "invalid_client", "error_description": "missing client"}
+    assert res.json() == {"error": "invalid_client", "error_description": "client not found"}
     assert res.headers["www-authenticate"] == "Basic"
 
 
