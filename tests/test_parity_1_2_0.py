@@ -3,7 +3,7 @@
 import httpx
 
 from better_auth.config import OnAPIError
-from conftest import make_client, sign_up
+from conftest import SIGNUP, make_client, sign_up
 from test_oauth_machinery import VERIFIED, _make_account, gh_auth
 
 # --- a refresh failure keeps its cause server side (TS 02b3578af) ----------------------
@@ -246,3 +246,49 @@ async def test_after_commit_failures_raise_the_first_and_log_the_rest(caplog):
         await ia.transaction(work)
     assert calls == ["first", "second"]
     assert "Failed to run an after-commit hook" in caplog.text
+
+
+# --- a vetoed verification row hands nothing out (TS bde96d18d) -------------------------
+
+_VETO = {"verification": {"create": {"before": lambda data: False}}}
+
+
+async def test_vetoed_reset_token_is_not_sent_and_the_reply_is_unchanged():
+    from better_auth.config import EmailAndPassword
+    from conftest import make_auth
+
+    sent: list = []
+
+    async def send(user, url, token):
+        sent.append(token)
+
+    auth = make_auth(
+        email_and_password=EmailAndPassword(enabled=True, send_reset_password=send),
+        database_hooks=_VETO,
+    )
+    async with make_client(auth) as client:
+        await sign_up(client)
+        r = await client.post("/api/auth/request-password-reset", json={"email": SIGNUP["email"]})
+        unknown = await client.post(
+            "/api/auth/request-password-reset", json={"email": "nobody@b.com"}
+        )
+    assert r.status_code == 200 and r.json() == unknown.json()
+    assert sent == []
+
+
+async def test_vetoed_delete_account_token_fails_with_failed_to_create_verification():
+    from test_user_management import delete_user_auth
+
+    sent: list = []
+
+    async def send_delete(user, url, token):
+        sent.append(token)
+
+    auth, _events = delete_user_auth(send_delete_account_verification=send_delete)
+    async with make_client(auth) as client:
+        await sign_up(client)
+        auth.internal.hooks = [*auth.internal.hooks, _VETO]
+        r = await client.post("/api/auth/delete-user", json={})
+    assert r.status_code == 500 and r.json()["code"] == "FAILED_TO_CREATE_VERIFICATION", r.text
+    assert r.json()["message"] == "Unable to create verification"
+    assert sent == []

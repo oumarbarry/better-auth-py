@@ -294,13 +294,24 @@ async def register(plugin: SSOPlugin, ctx: Ctx) -> AuthResponse:
     domain_verification_token: str | None = None
     if plugin.domain_verification_enabled:
         domain_verification_token = generate_random_string(24)
-        await ctx.internal.create_verification_value(
-            {
-                "identifier": plugin.verification_identifier(provider_id),
-                "value": domain_verification_token,
-                "expiresAt": utcnow() + timedelta(days=7),
-            }
-        )
+        # TS bde96d18d sso.ts: a failed token write must not leave the provider behind,
+        # or a retry fails as a duplicate. ponytail: removed by id rather than rolled
+        # back in a transaction, as TS does on adapters without transactions.
+        try:
+            verification = await ctx.internal.create_verification_value(
+                {
+                    "identifier": plugin.verification_identifier(provider_id),
+                    "value": domain_verification_token,
+                    "expiresAt": utcnow() + timedelta(days=7),
+                }
+            )
+            if verification is None:
+                raise APIError(
+                    500, "FAILED_TO_CREATE_VERIFICATION", "Unable to create verification"
+                )
+        except Exception:
+            await ctx.adapter.delete(plugin.model_name, [Where("id", provider["id"])])
+            raise
 
     result: dict[str, Any] = {
         **filter_output_fields(provider, plugin.additional_fields),

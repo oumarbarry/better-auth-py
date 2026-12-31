@@ -391,6 +391,12 @@ merges those keys into what is persisted. The merge applies to the stored row
 (and therefore to the next `/get-session`), not to the body of the request that
 triggered it.
 
+When a `verification` create `before` hook returns `False`, endpoints that would
+hand out the code, link or token it backs fail with
+`FAILED_TO_CREATE_VERIFICATION` (HTTP 500) instead of sending one that can
+never work. Password reset sends nothing and gives its usual reply, so the
+answer still does not reveal whether the account exists.
+
 An `update` after hook runs only when the update matched a row. When a write
 runs inside a transaction (deleting a user, resetting a password), its after
 hooks wait for the commit. If one of them raises, the later hooks are skipped

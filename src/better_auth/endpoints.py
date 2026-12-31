@@ -702,13 +702,17 @@ async def request_password_reset(ctx: Ctx) -> AuthResponse:
         return AuthResponse(body={"status": True})
 
     token = generate_random_string(32)
-    await ctx.internal.create_verification_value(  # password.ts:127
+    verification = await ctx.internal.create_verification_value(  # password.ts:127
         {
             "identifier": f"reset-password:{token}",
             "value": user["id"],
             "expiresAt": utcnow() + timedelta(seconds=cfg.reset_password_token_expires_in),
         }
     )
+    if verification is None:
+        # TS bde96d18d: a vetoed token is not sent; the reply matches an unknown email's
+        logger.warning("Reset Password: a verification hook vetoed the reset token")
+        return AuthResponse(body={"status": True})
     url = (
         f"{ctx.auth.base_url}{ctx.auth.base_path}/reset-password/{token}"
         f"?callbackURL={quote(redirect_to, safe='')}"
@@ -1153,13 +1157,15 @@ async def delete_user(ctx: Ctx) -> AuthResponse:
 
     if opts.send_delete_account_verification is not None:
         token = generate_random_string(32)
-        await ctx.internal.create_verification_value(  # update-user.ts:509
+        verification = await ctx.internal.create_verification_value(  # update-user.ts:509
             {
                 "identifier": f"delete-account-{token}",
                 "value": user["id"],
                 "expiresAt": utcnow() + timedelta(seconds=opts.delete_token_expires_in),
             }
         )
+        if verification is None:  # TS bde96d18d
+            raise APIError(500, "FAILED_TO_CREATE_VERIFICATION", "Unable to create verification")
         url = (
             f"{ctx.auth.base_url}{ctx.auth.base_path}/delete-user/callback"
             f"?token={token}&callbackURL={quote(body.get('callbackURL') or '/', safe='')}"
