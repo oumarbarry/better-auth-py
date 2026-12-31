@@ -1135,3 +1135,47 @@ async def test_assertion_clock_tolerance_admits_a_client_clock_running_ahead():
             client_assertion=assertion,
         )
     assert res.status_code == 200, res.text
+
+
+# --- b9369e5c4 a refresh token the format rejects is unknown ------------------------------
+
+
+def _rejecting_format(error):
+    def decrypt(_token):
+        raise error
+
+    return {"encrypt": lambda token, _session_id=None: token, "decrypt": decrypt}
+
+
+async def test_a_refresh_token_the_format_rejects_reads_as_unknown():
+    import jwt as pyjwt
+    from test_oauth_provider_token import SECRET, introspect, seed
+    from test_oauth_provider_token import make_client as token_client
+    from test_oauth_provider_token import provider_auth as token_auth
+
+    auth = token_auth(format_refresh_token=_rejecting_format(pyjwt.InvalidTokenError("bad")))
+    await seed(auth)
+    creds = {"client_id": "client-1", "client_secret": SECRET}
+    async with token_client(auth) as c:
+        res = await introspect(c, token="not-a-token", **creds)
+        assert res.status_code == 200
+        assert res.json() == {"active": False}
+        res = await c.post(
+            "/api/auth/oauth2/revoke",
+            data={"token": "not-a-token", "token_type_hint": "refresh_token", **creds},
+        )
+        assert res.status_code == 200
+
+
+async def test_a_decoder_failure_is_still_a_server_error():
+    import jwt as pyjwt
+    from test_oauth_provider_token import SECRET, introspect, seed
+    from test_oauth_provider_token import make_client as token_client
+    from test_oauth_provider_token import provider_auth as token_auth
+
+    for error in (RuntimeError("kms down"), pyjwt.PyJWKClientError("jwks timeout")):
+        auth = token_auth(format_refresh_token=_rejecting_format(error))
+        await seed(auth)
+        async with token_client(auth) as c:
+            res = await introspect(c, token="x", client_id="client-1", client_secret=SECRET)
+            assert res.status_code == 500

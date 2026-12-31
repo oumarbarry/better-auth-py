@@ -22,7 +22,7 @@ from .dpop import strip_access_token_authorization_scheme
 from .resources import is_audience_claim_allowed, user_info_resource
 from .token import (
     authenticate_client,
-    decode_refresh_token,
+    decode_refresh_token_for_lookup,
     invalidate_refresh_family,
     validate_client_credentials,
 )
@@ -197,7 +197,7 @@ async def revoke_endpoint(ctx: Ctx, opts: Any) -> None:
 
         if token_type_hint in (None, "refresh_token"):
             try:
-                decoded = await decode_refresh_token(opts, token)
+                decoded = await decode_refresh_token_for_lookup(opts, token)
                 return await _revoke_refresh_token(ctx, opts, decoded["token"], client["clientId"])
             except OAuthError:
                 if token_type_hint == "refresh_token":

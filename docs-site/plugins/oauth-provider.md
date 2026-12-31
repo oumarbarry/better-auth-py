@@ -133,7 +133,7 @@ All options are keyword arguments of `OAuthProviderPlugin`.
 | `advertised_metadata` | `dict \| None` | `None` | Overrides advertised discovery values. `scopes_supported` must be a subset of `scopes`. `token_endpoint_auth_methods_supported` replaces the derived list, for example to list `"none"` when public clients are created by an admin rather than through open registration. It changes what discovery says, not what the token endpoint accepts. The revocation list shows `"none"` exactly when this list does. |
 | `store_tokens` | `str \| dict` | `"hashed"` | How access and refresh tokens are stored. |
 | `store_client_secret` | `str \| dict \| None` | `None` (hashed with jwt; encrypted without) | How client secrets are stored. |
-| `prefix`, `generate_client_id`, `generate_client_secret`, `generate_refresh_token`, `generate_opaque_access_token`, `format_refresh_token` | various | `None` | Token and id formats. |
+| `prefix`, `generate_client_id`, `generate_client_secret`, `generate_refresh_token`, `generate_opaque_access_token`, `format_refresh_token` | various | `None` | Token and id formats. Introspection and revocation also pass values that are not refresh tokens to `format_refresh_token["decrypt"]`: raise a PyJWT error (`jwt.InvalidTokenError`) for a value it cannot decode, and the endpoint treats it as an unknown token. Any other error, `PyJWKClientError` included, is a server error. |
 | `disable_jwt_plugin` | `bool` | `False` | Run without the JWT plugin (see [Enable](#enable)). |
 | `rate_limit` | `dict \| None` | `None` | Per-endpoint `{"window", "max"}` or `False`, keyed by `register`, `authorize`, `token`, `introspect`, `revoke`, `rotateClientKeys`, `userinfo`. |
 

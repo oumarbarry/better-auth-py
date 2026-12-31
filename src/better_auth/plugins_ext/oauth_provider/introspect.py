@@ -35,7 +35,7 @@ from .token import (
     NO_STORE_HEADERS,
     authenticate_client,
     confirmation_token_type,
-    decode_refresh_token,
+    decode_refresh_token_for_lookup,
     no_store,
     validate_client_credentials,
 )
@@ -419,7 +419,7 @@ async def _introspect(ctx: Ctx, opts: Any, body: dict[str, Any]) -> dict[str, An
 
         if token_type_hint in (None, "refresh_token"):
             try:
-                decoded = await decode_refresh_token(opts, token)
+                decoded = await decode_refresh_token_for_lookup(opts, token)
                 payload = await _validate_refresh_token(
                     ctx, opts, decoded["token"], client["clientId"]
                 )

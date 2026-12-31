@@ -237,6 +237,19 @@ async def decode_refresh_token(opts: Any, tok: str) -> dict[str, Any]:
     return {"token": tok}
 
 
+async def decode_refresh_token_for_lookup(opts: Any, tok: str) -> dict[str, Any]:
+    """TS ``decodeRefreshTokenForLookup`` (b9369e5c4) for introspection and revocation, which
+    try every token type: a value ``format_refresh_token.decrypt`` rejects with a PyJWT error
+    (the JOSE errors of TS) is an unknown token. A key-set failure (``PyJWKClientError``) or
+    any other error is a decoder failure and stays a server error."""
+    try:
+        return await decode_refresh_token(opts, tok)
+    except pyjwt.PyJWKClientError:
+        raise
+    except pyjwt.PyJWTError:
+        raise OAuthError(400, "invalid_token", "refresh token not found") from None
+
+
 # --- token minters -------------------------------------------------------------------
 
 
