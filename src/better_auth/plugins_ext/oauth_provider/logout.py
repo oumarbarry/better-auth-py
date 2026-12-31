@@ -516,14 +516,13 @@ async def _verify_logout_hint(
         else:
             jwt_plugin = get_jwt_plugin(ctx.auth)
             kid = pyjwt.get_unverified_header(hint).get("kid")
-            key = (await _load_verify_keys(jwt_plugin)).get(kid)
-            if key is None:
-                key = (await _load_verify_keys(jwt_plugin, refresh=True)).get(kid)
-            if key is None:
+            entry = (await _load_verify_keys(jwt_plugin)).get(kid)
+            if entry is None:
+                entry = (await _load_verify_keys(jwt_plugin, refresh=True)).get(kid)
+            if entry is None:
                 return None
-            payload = pyjwt.decode(
-                hint, key, algorithms=[jwt_plugin._alg()], options=_SIGNATURE_ONLY
-            )
+            key, alg = entry
+            payload = pyjwt.decode(hint, key, algorithms=[alg], options=_SIGNATURE_ONLY)
     except Exception:
         return None
     if payload.get("iss") != get_issuer(ctx, opts):

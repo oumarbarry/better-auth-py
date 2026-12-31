@@ -720,7 +720,7 @@ async def test_old_keys_keep_their_own_algorithm(legacy_alg, config_alg, expecte
 
 
 async def test_jwks_omits_the_configured_crv_on_rsa_keys():
-    auth, plugin = jwt_auth(key_pair_config={"alg": "EdDSA", "crv": "Ed25519"})
+    auth, _ = jwt_auth(key_pair_config={"alg": "EdDSA", "crv": "Ed25519"})
     await _legacy_key(auth, "RS256")
     async with make_client(auth) as client:
         (entry,) = (await fetch_jwks(client))["keys"]
@@ -760,3 +760,68 @@ async def test_verify_ignores_a_header_algorithm_other_than_the_keys():
         headers={"kid": legacy["id"]},
     )
     assert await plugin.verify_jwt(forged) is None
+
+
+# --- key selection: pins and rotation (TS sign.ts resolveSigningKey) -------------------
+
+
+async def _row(auth, alg: str, *, created: datetime, expires: datetime | None = None) -> dict:
+    public_jwk, private_jwk, _ = generate_exported_key_pair({"alg": alg})
+    data = {
+        "publicKey": json.dumps(public_jwk),
+        "privateKey": encode_jwk_private_key(SECRET, private_jwk),
+        "createdAt": created,
+        "alg": alg,
+    }
+    if expires is not None:
+        data["expiresAt"] = expires
+    return await auth.adapter.create("jwks", data)
+
+
+async def test_a_pinned_algorithm_never_signs_with_a_key_of_another_one():
+    # sign.ts:156: a pinned alg picks a key of that alg, minting one when it is the primary.
+    auth, plugin = jwt_auth(key_pair_config={"alg": "ES256"})
+    await _legacy_key(auth, "EdDSA")  # an old key of another algorithm
+    token = await plugin.sign_jwt(payload={"sub": "u1"}, signing_algorithm="ES256")
+    assert pyjwt.get_unverified_header(token)["alg"] == "ES256"
+    with pytest.raises(ValueError, match='no key with alg "PS256"'):
+        await plugin.sign_jwt(payload={"sub": "u1"}, signing_algorithm="PS256")
+
+
+async def test_a_pinned_key_must_match_a_pinned_algorithm_and_be_live():
+    auth, plugin = jwt_auth()
+    key = await _legacy_key(auth, "EdDSA")
+    with pytest.raises(ValueError, match='has alg "EdDSA" but signingAlgorithm was set to "ES256"'):
+        await plugin.sign_jwt(payload={}, signing_key_id=key["id"], signing_algorithm="ES256")
+    old = await _row(auth, "EdDSA", created=utcnow(), expires=utcnow() - timedelta(seconds=1))
+    with pytest.raises(ValueError, match="expired"):
+        await plugin.sign_jwt(payload={}, signing_key_id=old["id"])
+
+
+async def test_rotation_mints_rather_than_falling_back_to_an_older_key():
+    # An old key without expiresAt (rotation turned on later) must not outlive the newer
+    # expired key: the newest key decides, and an expired newest key is replaced.
+    auth, plugin = jwt_auth(rotation_interval=3600)
+    old = await _row(auth, "EdDSA", created=utcnow() - timedelta(days=2))
+    expired = await _row(
+        auth, "EdDSA", created=utcnow() - timedelta(days=1), expires=utcnow() - timedelta(hours=1)
+    )
+    kid = pyjwt.get_unverified_header(await plugin.sign_jwt(payload={"sub": "u"}))["kid"]
+    assert kid not in (old["id"], expired["id"])
+    assert len(await auth.adapter.find_many("jwks")) == 3
+
+
+async def test_oauth_verifiers_use_each_keys_own_algorithm():
+    # A token signed by an older key of another algorithm still verifies (access tokens via
+    # verify_jws_access_token, id_token_hint via the same verify-key cache).
+    from better_auth.plugins_ext.oauth_provider.utils import (
+        _load_verify_keys,
+        verify_jws_access_token,
+    )
+
+    auth, plugin = jwt_auth(key_pair_config={"alg": "ES256"})
+    legacy = await _legacy_key(auth, "EdDSA")
+    token = await plugin.sign_jwt(payload={"sub": "u1", "aud": BASE})
+    claims = await verify_jws_access_token(plugin, token, audience=BASE, issuer=BASE)
+    assert claims["sub"] == "u1"
+    assert (await _load_verify_keys(plugin, refresh=True))[legacy["id"]][1] == "EdDSA"

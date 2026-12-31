@@ -840,12 +840,18 @@ class JwsAccessTokenClaimInvalid(Exception):
 _verify_key_cache: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
 
-async def _load_verify_keys(jwt_plugin: Any, *, refresh: bool = False) -> dict[str, Any]:
+async def _load_verify_keys(
+    jwt_plugin: Any, *, refresh: bool = False
+) -> dict[str, tuple[Any, str]]:
+    """kid -> (public key, the algorithm that key signs with: jwt plugin ``key_alg``)."""
     cache = None if refresh else _verify_key_cache.get(jwt_plugin)
     if cache is None:
         cache = {}
         for key in await jwt_plugin._get_all_keys():
-            cache[key["id"]] = key_from_jwk(json.loads(key["publicKey"]))
+            cache[key["id"]] = (
+                key_from_jwk(json.loads(key["publicKey"])),
+                jwt_plugin.key_alg(key),
+            )
         _verify_key_cache[jwt_plugin] = cache
     return cache
 
@@ -871,12 +877,13 @@ async def verify_jws_access_token(
         raise JwsAccessTokenInvalid("missing kid")
 
     keys = await _load_verify_keys(jwt_plugin)
-    public_key = keys.get(kid)
-    if public_key is None:  # key rotated in since last cache -> refetch once
+    entry = keys.get(kid)
+    if entry is None:  # key rotated in since last cache -> refetch once
         keys = await _load_verify_keys(jwt_plugin, refresh=True)
-        public_key = keys.get(kid)
-    if public_key is None:
+        entry = keys.get(kid)
+    if entry is None:
         raise JwsAccessTokenInvalid("unknown kid")
+    public_key, alg = entry
 
     # ``audience=None`` verifies signature + issuer only; the caller checks ``aud`` (TS 1.7).
     auds = list(audience) if isinstance(audience, (list, tuple)) else audience
@@ -884,7 +891,7 @@ async def verify_jws_access_token(
         return pyjwt.decode(
             token,
             public_key,
-            algorithms=[jwt_plugin._alg()],
+            algorithms=[alg],
             audience=auds,
             issuer=issuer,
             options={"verify_aud": audience is not None},

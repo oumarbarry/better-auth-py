@@ -385,16 +385,55 @@ class JWTPlugin(Plugin):
         return await self.auth.adapter.find_one("jwks", [Where("id", kid)])
 
     async def _get_latest_or_new_key(self) -> dict[str, Any]:
-        """TS ``resolveSigningKey`` without overrides (sign.ts:193): the newest live key of
-        ``key_pair_config``'s algorithm, else the newest live key; mint one when none is live."""
-        now = utcnow()
-        live = [
-            k for k in await self._get_all_keys() if not k.get("expiresAt") or k["expiresAt"] > now
-        ]
-        live.sort(key=lambda k: k["createdAt"], reverse=True)
-        primary = [k for k in live if self.key_alg(k) == self._alg()]
-        pick = primary or live
-        return pick[0] if pick else await self._create_jwk()
+        return await self.resolve_signing_key()
+
+    async def resolve_signing_key(
+        self, *, signing_key_id: str | None = None, signing_algorithm: str | None = None
+    ) -> dict[str, Any]:
+        """TS ``resolveSigningKey`` (sign.ts:104): the key row a token is signed with; sign
+        with ``key_alg(key)``. A pinned kid must exist, be live and match a pinned algorithm.
+        A pinned algorithm takes the newest key of that algorithm, minted only when it is
+        ``key_pair_config``'s. Unpinned: the newest key of ``key_pair_config``'s algorithm,
+        else the newest key; a fresh one when there is none or it has expired.
+        ponytail: TS skips expired keys before taking the newest, so an older key without
+        ``expiresAt`` can outlive rotation there; here the newest key decides, so rotation
+        always mints. No ``keyPairConfigs`` (extra algorithms) yet."""
+        if signing_key_id is not None:
+            key = await self._get_key(signing_key_id)
+            if key is None:
+                raise ValueError(
+                    f'signJWT: signingKeyId "{signing_key_id}" not found in JWKS. The key must '
+                    "be provisioned before it can be referenced."
+                )
+            if signing_algorithm is not None and self.key_alg(key) != signing_algorithm:
+                raise ValueError(
+                    f'signJWT: signingKeyId "{signing_key_id}" has alg "{self.key_alg(key)}" but '
+                    f'signingAlgorithm was set to "{signing_algorithm}".'
+                )
+            if not self._expired(key):
+                return key
+        else:
+            keys = sorted(await self._get_all_keys(), key=lambda k: k["createdAt"], reverse=True)
+            alg = signing_algorithm or self._alg()
+            same_alg = [k for k in keys if self.key_alg(k) == alg]
+            if signing_algorithm is not None and not same_alg and alg != self._alg():
+                raise ValueError(
+                    f'signJWT: no key with alg "{alg}" found in JWKS. The plugin auto-mints only '
+                    f'one key matching keyPairConfig.alg="{self._alg()}".'
+                )
+            pick = same_alg if signing_algorithm is not None else (same_alg or keys)
+            if pick and not self._expired(pick[0]):
+                return pick[0]
+            if signing_algorithm is None or alg == self._alg():
+                return await self._create_jwk()
+        raise ValueError(  # sign.ts:221: never auto-mint behind an explicit kid/alg
+            "signJWT: requested signing key is expired and an explicit kid/alg was provided; "
+            "not auto-minting a replacement. Rotate the key explicitly."
+        )
+
+    @staticmethod
+    def _expired(key: dict[str, Any]) -> bool:
+        return bool(key.get("expiresAt") and key["expiresAt"] < utcnow())
 
     async def _create_jwk(self) -> dict[str, Any]:
         """TS ``createJwk`` (utils.ts:58): persist a new key with its ``alg`` and ``crv``
@@ -438,6 +477,7 @@ class JWTPlugin(Plugin):
         sign_fn: Any,
         header: dict[str, Any] | None = None,
         signing_key_id: str | None = None,
+        signing_algorithm: str | None = None,
     ) -> str:
         now_seconds = math.floor(time.time())
         iat = payload.get("iat")
@@ -462,16 +502,9 @@ class JWTPlugin(Plugin):
                 full["nbf"] = payload["nbf"]
             return await _maybe_await(sign_fn(full))
 
-        if signing_key_id is not None:
-            # TS resolveSigningKey (sign.ts:115): a pinned kid must exist, never auto-minted.
-            key = await self._get_key(signing_key_id)
-            if key is None:
-                raise ValueError(
-                    f'signJWT: signingKeyId "{signing_key_id}" not found in JWKS. The key must '
-                    "be provisioned before it can be referenced."
-                )
-        else:
-            key = await self._get_latest_or_new_key()
+        key = await self.resolve_signing_key(
+            signing_key_id=signing_key_id, signing_algorithm=signing_algorithm
+        )
         priv = key_from_jwk(self._decode_private(key))
 
         # jose sets exp/iss/aud unconditionally; iat/sub/nbf/jti stay as provided in payload.
@@ -576,9 +609,10 @@ class JWTPlugin(Plugin):
         override_options: dict[str, Any] | None = None,
         header: dict[str, Any] | None = None,
         signing_key_id: str | None = None,
+        signing_algorithm: str | None = None,
     ) -> str:
-        """TS server-only ``signJWT``: sign ``payload`` with the newest key, or the key whose id
-        is ``signing_key_id``. ``override_options`` may override
+        """TS server-only ``signJWT``: sign ``payload`` with the key ``resolve_signing_key``
+        picks (``signing_key_id`` / ``signing_algorithm`` pin it). ``override_options`` may override
         ``issuer``/``audience``/``expiration_time``/``sign`` for this call."""
         o = override_options or {}
         return await self._sign(
@@ -589,6 +623,7 @@ class JWTPlugin(Plugin):
             sign_fn=o.get("sign", self.sign),
             header=header,
             signing_key_id=signing_key_id,
+            signing_algorithm=signing_algorithm,
         )
 
     async def verify_jwt(self, token: str, issuer: str | None = None) -> dict[str, Any] | None:

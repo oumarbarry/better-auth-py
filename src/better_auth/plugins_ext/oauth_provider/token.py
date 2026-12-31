@@ -271,16 +271,12 @@ async def _create_jwt_access_token(
         }
     )
     jwt_plugin = get_jwt_plugin(ctx.auth)
-    if signing_algorithm and signing_algorithm != jwt_plugin._alg():
-        # ponytail: the jwt plugin signs with one algorithm (no multi-alg keyring yet), so a
-        # resource pinned to another alg fails like TS resolveSigningKey does when no key with
-        # that alg exists and none may be minted. Lift this with jwks keyPairConfigs.
-        raise ValueError(
-            f'signJWT: no key with alg "{signing_algorithm}" found in JWKS. The plugin '
-            f'auto-mints only one key matching keyPairConfig.alg="{jwt_plugin._alg()}".'
-        )
+    # the jwt plugin enforces a pinned alg on the key it picks (TS resolveSigningKey)
     return await jwt_plugin.sign_jwt(
-        payload=payload, header={"typ": "at+jwt"}, signing_key_id=signing_key_id
+        payload=payload,
+        header={"typ": "at+jwt"},
+        signing_key_id=signing_key_id,
+        signing_algorithm=signing_algorithm or None,
     )
 
 
@@ -406,7 +402,16 @@ async def _create_id_token(
         else None
     )
     disabled = getattr(opts, "disable_jwt_plugin", False)
-    alg = "HS256" if disabled else get_jwt_plugin(ctx.auth)._alg()
+    # at_hash follows the key the token is signed with (TS token.ts resolveSigningKey first)
+    jwt_plugin = None if disabled else get_jwt_plugin(ctx.auth)
+    signing_key = (
+        None if jwt_plugin is None or jwt_plugin.sign else await jwt_plugin.resolve_signing_key()
+    )
+    alg = (
+        "HS256"
+        if jwt_plugin is None
+        else (jwt_plugin.key_alg(signing_key) if signing_key else jwt_plugin._alg())
+    )
     emit_sid = bool(client.get("enableEndSession") or client.get("backchannelLogoutUri"))
     payload: dict[str, Any] = {
         **_ID_TOKEN_SCOPE_CLAIM_GUARDS,
@@ -434,8 +439,10 @@ async def _create_id_token(
         )
         return pyjwt.encode(_strip_none(payload), secret, algorithm="HS256")
 
-    jwt_plugin = get_jwt_plugin(ctx.auth)
-    return await jwt_plugin.sign_jwt(payload=_strip_none(payload))
+    assert jwt_plugin is not None
+    return await jwt_plugin.sign_jwt(
+        payload=_strip_none(payload), signing_key_id=signing_key["id"] if signing_key else None
+    )
 
 
 def _oidc_hash(token: str, signing_alg: str) -> str:

@@ -101,9 +101,8 @@ _VERIFIABLE_ALGS = [-8, -7, -36, -37, -38, -39, -257, -258, -259, -65535]
 
 
 def _supported_algorithm_ids(ids: list[int] | None) -> list[COSEAlgorithmIdentifier]:
-    """registration.supportedAlgorithmIDs, checked at setup (index.ts:45 assertSupportedAlgorithmIDs):
-    with attestation "none" an algorithm the verifier cannot handle would store passkeys that
-    can never sign in."""
+    """registration.supportedAlgorithmIDs, checked at setup (index.ts:45): with attestation
+    "none" an algorithm the verifier cannot handle would store passkeys that never sign in."""
     if ids is None:
         return _SUPPORTED_ALGS
     unsupported = [i for i in ids if i not in _VERIFIABLE_ALGS]
