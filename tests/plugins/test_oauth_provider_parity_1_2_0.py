@@ -5,6 +5,8 @@ Each test names the upstream commit it follows.
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 from test_oauth_provider_authorize import (
     LOGIN,
@@ -1525,7 +1527,8 @@ async def test_client_id_outside_vschar_is_unknown_without_a_lookup(client_id):
     class _Ctx:
         adapter = auth.adapter
 
-    assert await get_client(_Ctx(), None, client_id) is None  # type: ignore[arg-type]
+    ctx: Any = _Ctx()
+    assert await get_client(ctx, None, client_id) is None
     assert looked_up == []
 
 
