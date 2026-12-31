@@ -1665,3 +1665,54 @@ async def test_a_vetoed_authorization_code_redirects_with_server_error():
     assert query["error"] == ["server_error"]
     assert query["error_description"] == ["unable to issue an authorization code"]
     assert query["state"] == ["s1"]
+
+
+# --- 50f724040 resume the authorization after an OIDC SSO sign-in ---------------------------
+
+
+async def test_authorization_resumes_after_an_oidc_sso_sign_in():
+    from urllib.parse import parse_qs, urlsplit
+
+    from test_sso_callback import (
+        IDP,
+        _rsa_jwks_and_signer,
+        callback,
+        id_token_claims,
+        idp_http,
+        seed_provider,
+    )
+
+    from better_auth.plugins_ext.jwt import JWTPlugin
+    from better_auth.plugins_ext.oauth_provider import OAuthProviderPlugin
+    from better_auth.plugins_ext.sso import SSOPlugin
+    from conftest import make_auth
+
+    jwks, sign = _rsa_jwks_and_signer()
+    auth = make_auth(
+        plugins=[
+            SSOPlugin(),
+            JWTPlugin(),
+            OAuthProviderPlugin(login_page="https://app.example.com/login", consent_page="/c"),
+        ],
+        trusted_origins=[IDP],
+        http_client=idp_http(jwks, sign(id_token_claims())),
+    )
+    await seed_provider(auth)
+    await seed_client(auth, clientId="rp-1", skipConsent=True)
+    async with make_test_client(auth) as client:
+        login = loc_of(await client.get(authorize_url(client_id="rp-1", scope="openid", state="s")))
+        signed = urlsplit(login).query
+        res = await client.post(
+            "/api/auth/sign-in/sso",
+            json={"providerId": "corp", "callbackURL": "/dash", "oauth_query": signed},
+        )
+        assert res.status_code == 200, res.text
+        state = parse_qs(urlsplit(res.json()["url"]).query)["state"][0]
+        done = await callback(client, auth, state=state)
+    # The test client sends no navigation headers, so the resume answers as JSON.
+    assert done.status_code == 200, done.text
+    location = done.json()["url"]
+    assert location.startswith("https://app.example.com/cb?")
+    query = parse_qs(urlsplit(location).query)
+    assert query["state"] == ["s"]
+    assert "code" in query

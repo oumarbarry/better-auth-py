@@ -516,9 +516,9 @@ class OAuthProviderPlugin(Plugin):
         )
         # The social sign-in round trip carries the authorize query in the server-trusted OAuth
         # state channel, so a client cannot inject its own query through the request body
-        # (TS oauth.ts:641, 0cbaf81be). /sign-in/oauth2 is the port's legacy generic-oauth alias
-        # of /sign-in/social (generic_oauth.py), so it gets the same channel.
-        if ctx.request.path in ("/sign-in/social", "/sign-in/oauth2"):
+        # (TS oauth.ts:674, 0cbaf81be, 50f724040 for SSO). /sign-in/oauth2 is the port's legacy
+        # generic-oauth alias of /sign-in/social (generic_oauth.py), so it gets the same channel.
+        if ctx.request.path in ("/sign-in/social", "/sign-in/oauth2", "/sign-in/sso"):
             await add_oauth_server_context(
                 ctx,
                 {
