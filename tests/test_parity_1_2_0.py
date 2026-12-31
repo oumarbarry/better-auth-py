@@ -340,3 +340,101 @@ async def test_revoking_another_session_keeps_the_cookies():
         assert other is not None
         r = await client.post("/api/auth/revoke-session", json={"token": other["token"]})
     assert r.json() == {"status": True} and not _expires_session_cookies(r)
+
+
+# --- getAccountFields: a provider stores declared account fields (TS ae6584c7d) ---------
+
+
+def _account_fields_auth(get_account_fields, **account_kwargs):
+    from better_auth.config import AccountOptions
+    from better_auth.oauth.providers import GitHub
+    from better_auth.schema import Field
+    from conftest import make_auth
+    from test_oauth_machinery import github_http
+
+    return make_auth(
+        social_providers={
+            "github": GitHub(
+                client_id="cid", client_secret="cs", get_account_fields=get_account_fields
+            )
+        },
+        http_client=github_http(VERIFIED),
+        account=AccountOptions(
+            additional_fields={
+                "providerEmail": Field("string", required=False),
+                "role": Field("string", required=False, input=False),
+            },
+            **account_kwargs,
+        ),
+    )
+
+
+async def _github_account(auth):
+    from better_auth.adapters.base import Where
+
+    return await auth.adapter.find_one("account", [Where("providerId", "github")])
+
+
+async def test_get_account_fields_are_stored_on_create_and_on_sign_in():
+    from test_oauth_machinery import start_and_callback
+
+    calls: list = []
+
+    async def fields(tokens, info):
+        calls.append(info.email)
+        return {
+            "providerEmail": f"{info.email}#{len(calls)}",
+            "role": "admin",  # input: false, ignored
+            "accountId": "rebound",  # reserved, ignored
+            "accessToken": "forged",  # reserved, ignored
+            "undeclared": "x",  # not a declared field, ignored
+        }
+
+    auth = _account_fields_auth(fields)
+    async with make_client(auth) as client:
+        r = await start_and_callback(client)
+        assert r.status_code == 302, r.text
+        account = await _github_account(auth)
+        assert account is not None
+        assert account["providerEmail"] == f"{SIGNUP['email']}#1"
+        assert account.get("role") is None and account["accountId"] == "4242"
+        assert account["accessToken"] != "forged" and "undeclared" not in account
+        await start_and_callback(client)  # a returning user: the fields are updated
+    account = await _github_account(auth)
+    assert account is not None and account["providerEmail"] == f"{SIGNUP['email']}#2"
+
+
+async def test_get_account_fields_wait_for_update_account_on_sign_in():
+    from test_oauth_machinery import start_and_callback
+
+    n = {"calls": 0}
+
+    def fields(tokens, info):
+        n["calls"] += 1
+        return {"providerEmail": str(n["calls"])}
+
+    auth = _account_fields_auth(fields, update_account_on_sign_in=False)
+    async with make_client(auth) as client:
+        await start_and_callback(client)
+        await start_and_callback(client)
+    account = await _github_account(auth)
+    assert account is not None and account["providerEmail"] == "1"
+
+
+async def test_get_account_fields_none_stores_nothing_and_an_error_redirects():
+    from test_oauth_machinery import start_and_callback
+
+    auth = _account_fields_auth(lambda tokens, info: None)
+    async with make_client(auth) as client:
+        assert (await start_and_callback(client)).status_code == 302
+    account = await _github_account(auth)
+    assert account is not None and account.get("providerEmail") is None
+
+    def broken(tokens, info):
+        raise RuntimeError("boom")
+
+    auth = _account_fields_auth(broken)
+    async with make_client(auth) as client:
+        r = await start_and_callback(client)
+    assert "error=unable_to_get_user_info" in r.headers["location"]
+    assert await _github_account(auth) is None

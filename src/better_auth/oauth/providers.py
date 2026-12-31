@@ -125,6 +125,10 @@ class ProviderConfig:
     profile_mapper: ProfileMapper | None = None
     #: id-token-claims → OAuthUserInfo (idToken sign-in); defaults to the OIDC mapping
     id_token_mapper: ProfileMapper | None = None
+    #: TS ``getAccountFields`` (ae6584c7d): ``(tokens, info)`` (sync or async) returning
+    #: values for declared ``account.additional_fields``, stored when the account is
+    #: created, linked or updated at sign-in. None stores nothing.
+    get_account_fields: Callable[[OAuthTokens, OAuthUserInfo], Any] | None = None
 
     # --- authorize / exchange / refresh (shared) --------------------------------------
 
