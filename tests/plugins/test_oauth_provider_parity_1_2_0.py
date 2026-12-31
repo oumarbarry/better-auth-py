@@ -370,3 +370,142 @@ async def test_post_login_should_redirect_learns_it_is_a_continuation():
         assert res.status_code == 200, res.text
         assert not res.json()["url"].startswith(POSTLOGIN)
     assert seen == [False, True]
+
+
+# --- fe550a9c5 / 2832dbda0 client key rotation --------------------------------------------
+
+ROTATE = "/api/auth/oauth2/client/rotate-keys"
+ROTATE_AUD = "http://localhost:3000/api/auth/oauth2/client/rotate-keys"
+
+
+def _new_jwk(kid):
+    import json as _json
+
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from jwt.algorithms import ECAlgorithm
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    jwk = _json.loads(ECAlgorithm.to_jwk(key.public_key()))
+    jwk.update({"kid": kid, "alg": "ES256"})
+    return key, jwk
+
+
+async def _rotation_setup(**provider):
+    from test_oauth_provider_core import _pk_setup, client_for
+
+    auth, key = await _pk_setup(**provider)
+    return auth, key, client_for(auth)
+
+
+def _rotation_body(key, jwk, **claims):
+    from test_oauth_provider_core import ASSERTION_TYPE, _assertion
+
+    claims.setdefault("aud", ROTATE_AUD)
+    claims.setdefault("jti", "rot-1")
+    return {
+        "client_assertion_type": ASSERTION_TYPE,
+        "client_assertion": _assertion(key, **claims),
+        "jwks": {"keys": [jwk]},
+    }
+
+
+async def test_key_rotation_is_off_by_default():
+    _auth, key, c = await _rotation_setup()
+    _, jwk = _new_jwk("k2")
+    async with c:
+        res = await c.post(ROTATE, json=_rotation_body(key, jwk))
+    assert res.status_code == 403
+    assert res.json() == {
+        "error": "access_denied",
+        "error_description": "Client key rotation is disabled",
+    }
+
+
+async def test_key_rotation_replaces_inline_keys_with_a_single_use_assertion():
+    import json as _json
+
+    from test_oauth_provider_core import ASSERTION_TYPE, TOKEN_URL, _assertion, token
+
+    auth, key, c = await _rotation_setup(allow_client_key_rotation=True)
+    new_key, jwk = _new_jwk("k1")  # _assertion signs with kid k1
+    async with c:
+        # An assertion for the token endpoint or the issuer cannot rotate keys.
+        for aud in (TOKEN_URL, "http://localhost:3000/api/auth"):
+            res = await c.post(ROTATE, json=_rotation_body(key, jwk, aud=aud, jti=f"j-{aud}"))
+            assert res.status_code == 401, res.text
+            assert res.json()["error"] == "invalid_client"
+        body = _rotation_body(key, jwk)
+        res = await c.post(ROTATE, json=body)
+        assert res.status_code == 200, res.text
+        assert res.json() == {"client_id": "pk-client", "jwks": {"keys": [jwk]}}
+        assert res.headers["cache-control"] == "no-store"
+        row = await client_row(auth, "pk-client")
+        assert _json.loads(row["jwks"]) == {"keys": [jwk]}
+        # The assertion is spent.
+        assert (await c.post(ROTATE, json=body)).json()["error"] == "invalid_client"
+        # The old key stops working at once; the new one authenticates.
+        form = {"grant_type": "client_credentials", "client_assertion_type": ASSERTION_TYPE}
+        old = await token(c, **form, client_assertion=_assertion(key, jti="t-1"))
+        assert old.status_code == 401
+        new = await token(c, **form, client_assertion=_assertion(new_key, jti="t-2"))
+        assert new.status_code == 200, new.text
+
+
+async def test_key_rotation_refuses_bad_bodies_and_jwks_uri_clients():
+    from better_auth.adapters.base import Where
+
+    auth, key, c = await _rotation_setup(allow_client_key_rotation=True)
+    _, jwk = _new_jwk("k2")
+    async with c:
+        res = await c.post(ROTATE, json={"jwks": {"keys": [jwk]}})
+        assert res.status_code == 400
+        assert res.json() == {
+            "error": "invalid_client",
+            "error_description": "client_assertion is required",
+        }
+        res = await c.post(ROTATE, json={**_rotation_body(key, jwk), "jwks": {"keys": []}})
+        assert res.status_code == 400
+        assert res.json()["error"] == "invalid_client_metadata"
+
+        await auth.adapter.update(
+            "oauthClient",
+            [Where("clientId", "pk-client")],
+            {"jwks": None, "jwksUri": "https://keys.example.com/jwks"},
+        )
+        res = await c.post(ROTATE, json=_rotation_body(key, jwk))
+        assert res.status_code == 400
+        assert res.json() == {
+            "error": "invalid_client",
+            "error_description": (
+                "client keys are not stored inline; rotate them where the client publishes them"
+            ),
+        }
+    # Refused before the assertion is spent.
+    assert await auth.adapter.find_many("oauthClientAssertion", []) == []
+
+
+async def test_key_rotation_loses_to_a_concurrent_rotation():
+    from better_auth.adapters.base import Where
+
+    auth, key, c = await _rotation_setup(allow_client_key_rotation=True)
+    _, jwk = _new_jwk("k2")
+    _, other = _new_jwk("k3")
+    real_update = auth.adapter.update
+
+    async def racing_update(model, where, data, *args, **kwargs):
+        if model == "oauthClient" and "jwks" in data:
+            await real_update(
+                model, [Where("clientId", "pk-client")], {"jwks": f'{{"keys":[{other}]}}'}
+            )
+        return await real_update(model, where, data, *args, **kwargs)
+
+    auth.adapter.update = racing_update
+    async with c:
+        res = await c.post(ROTATE, json=_rotation_body(key, jwk))
+    assert res.status_code == 409
+    assert res.json() == {
+        "error": "invalid_request",
+        "error_description": (
+            "client keys changed while rotating; retry with a fresh client assertion"
+        ),
+    }

@@ -14,6 +14,7 @@ import json
 import math
 import re
 import time
+from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urlsplit
@@ -336,9 +337,16 @@ async def verify_client_assertion(
     client_assertion_type: str,
     client_id_hint: str | None,
     expected_audience: str | None,
+    *,
+    endpoint_audience_only: bool = False,
+    assert_client: Callable[[dict[str, Any]], None] | None = None,
 ) -> str:
     """TS ``verifyClientAssertion`` (client-assertion.ts:455). Returns the authenticated
-    ``client_id``. ``aud`` may name the serving endpoint or the issuer (801968e35)."""
+    ``client_id``. ``aud`` may name the serving endpoint or the issuer (801968e35).
+
+    ``endpoint_audience_only`` drops the issuer audience, so an assertion minted for another
+    endpoint cannot be redirected to one that changes credentials. ``assert_client`` runs on
+    the looked-up client before any key fetch or jti use (fe550a9c5)."""
     if client_assertion_type != CLIENT_ASSERTION_TYPE:
         raise _invalid_client("unsupported client_assertion_type")
     try:
@@ -373,11 +381,17 @@ async def verify_client_assertion(
         raise _invalid_client("client is disabled")
     if client.get("tokenEndpointAuthMethod") != "private_key_jwt":
         raise _invalid_client("client is not registered for private_key_jwt authentication")
+    if assert_client is not None:
+        assert_client(client)
 
     jwks = await _fetch_client_jwks(ctx, client)
     base = f"{ctx.auth.base_url}{ctx.auth.base_path}"
     endpoint_audience = expected_audience or f"{base}/oauth2/token"
-    accepted = list(dict.fromkeys([endpoint_audience, get_issuer(ctx, opts)]))
+    accepted = (
+        [endpoint_audience]
+        if endpoint_audience_only
+        else list(dict.fromkeys([endpoint_audience, get_issuer(ctx, opts)]))
+    )
     options = {"issuer": client_id, "subject": client_id, "audience": accepted}
     failed = _invalid_client("client assertion signature verification failed", 401)
     try:

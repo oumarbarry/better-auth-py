@@ -43,6 +43,7 @@ from .client_crud import (
     get_client_public_endpoint,
     get_client_public_prelogin_endpoint,
     get_clients_endpoint,
+    rotate_client_keys_endpoint,
     rotate_client_secret_endpoint,
     update_client_endpoint,
 )
@@ -142,6 +143,7 @@ class OAuthProviderPlugin(Plugin):
         refresh_token_expires_in: int = 2592000,
         refresh_token_reuse_interval: int = 0,
         assertion_max_lifetime: int = 300,
+        allow_client_key_rotation: bool = False,
         bind_client_auth_method: bool = True,
         scope_expirations: dict[str, int] | None = None,
         allow_dynamic_client_registration: bool = False,
@@ -278,6 +280,8 @@ class OAuthProviderPlugin(Plugin):
         self.refresh_token_reuse_interval = refresh_token_reuse_interval
         # Max seconds between now and a private_key_jwt assertion's exp / iat (TS types:697).
         self.assertion_max_lifetime = assertion_max_lifetime
+        # POST /oauth2/client/rotate-keys for private_key_jwt clients (TS types:754, fe550a9c5).
+        self.allow_client_key_rotation = allow_client_key_rotation
         # Port-only: False lets client_secret_basic and client_secret_post stand in for each
         # other, as in 1.0. TS always binds a client to its registered method (3ca2c08dc).
         self.bind_client_auth_method = bind_client_auth_method
@@ -384,6 +388,7 @@ class OAuthProviderPlugin(Plugin):
             ("GET", "/oauth2/get-clients", self._get_clients),
             ("POST", "/oauth2/update-client", self._update_client),
             ("POST", "/oauth2/client/rotate-secret", self._rotate),
+            ("POST", "/oauth2/client/rotate-keys", self._rotate_keys),
             ("POST", "/oauth2/delete-client", self._delete),
             ("GET", "/oauth2/authorize", self._authorize),
             ("POST", "/oauth2/authorize", self._authorize_post),
@@ -405,7 +410,12 @@ class OAuthProviderPlugin(Plugin):
         # TS ``metadata.noStore`` (2196ea65e): credential routes send no-store on errors too.
         # token, introspect, userinfo and end-session set it themselves, since their body
         # validation errors (raised before the TS handler runs) must stay without it.
-        no_store = {"/oauth2/register", "/oauth2/create-client", "/oauth2/client/rotate-secret"}
+        no_store = {
+            "/oauth2/register",
+            "/oauth2/create-client",
+            "/oauth2/client/rotate-secret",
+            "/oauth2/client/rotate-keys",
+        }
         # TS ``use: [sessionMiddleware]`` (oauthClient/index.ts:228, 585) rejects first.
         session_first = {"/oauth2/create-client", "/oauth2/client/rotate-secret"}
         return [
@@ -421,15 +431,16 @@ class OAuthProviderPlugin(Plugin):
 
     def rate_limit(self) -> list[RateLimitRule]:
         rules: list[RateLimitRule] = []
-        for path, defaults in (
-            ("/oauth2/register", (60, 5)),
-            ("/oauth2/authorize", (60, 30)),
-            ("/oauth2/token", (60, 20)),
-            ("/oauth2/introspect", (60, 100)),
-            ("/oauth2/revoke", (60, 30)),
-            ("/oauth2/userinfo", (60, 60)),
+        for path, key, defaults in (
+            ("/oauth2/register", "register", (60, 5)),
+            ("/oauth2/authorize", "authorize", (60, 30)),
+            ("/oauth2/token", "token", (60, 20)),
+            ("/oauth2/introspect", "introspect", (60, 100)),
+            ("/oauth2/revoke", "revoke", (60, 30)),
+            ("/oauth2/client/rotate-keys", "rotateClientKeys", (60, 5)),
+            ("/oauth2/userinfo", "userinfo", (60, 60)),
         ):
-            cfg = (self.rate_limit_config or {}).get(path.rsplit("/", 1)[-1])
+            cfg = (self.rate_limit_config or {}).get(key)
             if cfg is False:
                 continue
             window = (cfg or {}).get("window", defaults[0])
@@ -583,6 +594,9 @@ class OAuthProviderPlugin(Plugin):
 
     async def _rotate(self, ctx: Ctx) -> AuthResponse:
         return await rotate_client_secret_endpoint(ctx, self)
+
+    async def _rotate_keys(self, ctx: Ctx) -> AuthResponse:
+        return await rotate_client_keys_endpoint(ctx, self)
 
     async def _delete(self, ctx: Ctx) -> AuthResponse:
         return await delete_client_endpoint(ctx, self)

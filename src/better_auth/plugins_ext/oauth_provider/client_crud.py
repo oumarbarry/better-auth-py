@@ -323,3 +323,65 @@ async def delete_client_endpoint(ctx: Ctx, opts: Any) -> AuthResponse:
     await _assert_ownership(ctx, opts, session, client)
     await ctx.adapter.delete("oauthClient", [Where("clientId", client_id)])
     return AuthResponse(status=200, body={"success": True})
+
+
+async def rotate_client_keys_endpoint(ctx: Ctx, opts: Any) -> AuthResponse:
+    """POST /oauth2/client/rotate-keys, TS ``rotateClientKeysEndpoint`` (endpoints.ts:129,
+    fe550a9c5): a ``private_key_jwt`` client replaces its inline ``jwks`` with an assertion
+    signed by a current key and addressed to this endpoint only. No session. The write is
+    guarded on the key set the assertion was checked against, so a concurrent rotation wins.
+
+    ponytail: TS refuses to start on its memory adapter, which lets a jti tombstone be inserted
+    twice; the port's memory adapter refuses a duplicate id, so no start check is needed."""
+    from .client_assertion import validate_public_client_jwks, verify_client_assertion
+
+    if not getattr(opts, "allow_client_key_rotation", False):
+        raise OAuthError(403, "access_denied", "Client key rotation is disabled")
+    body = ctx.body()
+    for field in ("client_assertion", "client_assertion_type"):
+        if field not in body:
+            raise OAuthError(400, "invalid_client", f"{field} is required")
+        if not isinstance(body[field], str):
+            raise OAuthError(400, "invalid_client", f"{field} must be a string")
+    jwks = body.get("jwks")
+    if jwks is None:
+        raise OAuthError(400, "invalid_client_metadata", "jwks is required")
+    result = validate_public_client_jwks(jwks)
+    if not result["valid"]:
+        raise OAuthError(400, "invalid_client_metadata", result["error"])
+
+    verified: dict[str, Any] = {}
+
+    def assert_rotatable(client: dict[str, Any]) -> None:
+        _reject_trusted(opts, client["clientId"])
+        if client.get("clientDiscoveryId") or client.get("jwksUri") or not client.get("jwks"):
+            raise OAuthError(
+                400,
+                "invalid_client",
+                "client keys are not stored inline; rotate them where the client publishes them",
+            )
+        verified.update(client)
+
+    base = f"{ctx.auth.base_url}{ctx.auth.base_path}"
+    client_id = await verify_client_assertion(
+        ctx,
+        opts,
+        body["client_assertion"],
+        body["client_assertion_type"],
+        None,
+        f"{base}/oauth2/client/rotate-keys",
+        endpoint_audience_only=True,
+        assert_client=assert_rotatable,
+    )
+    updated = await ctx.adapter.update(
+        "oauthClient",
+        [Where("clientId", client_id), Where("jwks", verified["jwks"])],
+        {"jwks": oauth_to_schema({"jwks": jwks})["jwks"], "updatedAt": utcnow()},
+    )
+    if not updated:
+        raise OAuthError(
+            409,
+            "invalid_request",
+            "client keys changed while rotating; retry with a fresh client assertion",
+        )
+    return AuthResponse(body={"client_id": client_id, "jwks": jwks}, headers=list(NO_STORE_HEADERS))

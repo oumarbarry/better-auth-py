@@ -78,6 +78,7 @@ All options are keyword arguments of `OAuthProviderPlugin`.
 | --- | --- | --- | --- |
 | `bind_client_auth_method` | `bool` | `True` | A client must use its registered `token_endpoint_auth_method`. `False` lets `client_secret_basic` and `client_secret_post` stand in for each other. |
 | `assertion_max_lifetime` | `int` | `300` | Maximum seconds between now and a `private_key_jwt` assertion's `exp` or `iat`. |
+| `allow_client_key_rotation` | `bool` | `False` | Enables `POST /oauth2/client/rotate-keys`: a `private_key_jwt` client with inline `jwks` sends `client_assertion`, `client_assertion_type` and a new `jwks`. The assertion must be signed with a current key, have the rotation URL as `aud`, and is accepted once. Keys left out of the new set stop working at once. No user session is needed. Clients with a `jwks_uri` rotate their keys there. |
 | `dpop` | `dict \| None` | `None` | DPoP proof settings: `proofMaxAgeSeconds` (default `300`) and `signingAlgorithms` (default `EdDSA`, `ES256`, `ES512`, `PS256`, `RS256`). |
 
 ### Client registration
@@ -132,7 +133,7 @@ All options are keyword arguments of `OAuthProviderPlugin`.
 | `store_client_secret` | `str \| dict \| None` | `None` (hashed with jwt; encrypted without) | How client secrets are stored. |
 | `prefix`, `generate_client_id`, `generate_client_secret`, `generate_refresh_token`, `generate_opaque_access_token`, `format_refresh_token` | various | `None` | Token and id formats. |
 | `disable_jwt_plugin` | `bool` | `False` | Run without the JWT plugin (see [Enable](#enable)). |
-| `rate_limit` | `dict \| None` | `None` | Per-endpoint `{"window", "max"}` or `False`, keyed by `register`, `authorize`, `token`, `introspect`, `revoke`, `userinfo`. |
+| `rate_limit` | `dict \| None` | `None` | Per-endpoint `{"window", "max"}` or `False`, keyed by `register`, `authorize`, `token`, `introspect`, `revoke`, `rotateClientKeys`, `userinfo`. |
 
 ### Deprecated
 
@@ -289,7 +290,7 @@ plugins = [
 
 ## Endpoints
 
-25 routes under `/oauth2/`:
+26 routes under `/oauth2/`:
 
 | Method | Path |
 | --- | --- |
@@ -301,6 +302,7 @@ plugins = [
 | GET | `/oauth2/get-clients` |
 | POST | `/oauth2/update-client` |
 | POST | `/oauth2/client/rotate-secret` |
+| POST | `/oauth2/client/rotate-keys` |
 | POST | `/oauth2/delete-client` |
 | GET/POST | `/oauth2/authorize` |
 | POST | `/oauth2/token` |
