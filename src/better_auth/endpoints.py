@@ -286,7 +286,12 @@ async def sign_up_email(ctx: Ctx) -> AuthResponse:
         return opaque_or_fail()
 
     if cfg.require_email_verification or ctx.auth.email_verification.send_on_sign_up:
-        await _send_verification_email(ctx, user, body.get("callbackURL") or "/")
+        # TS 1c3410a5c: the user is saved, so a failed send is logged and the sign-up
+        # stands (a user.create.before hook is the way to refuse one)
+        try:
+            await _send_verification_email(ctx, user, body.get("callbackURL") or "/")
+        except Exception:
+            logger.exception("Failed to send the sign-up verification email")
 
     if should_return_generic_duplicate:  # requireEmailVerification || autoSignIn===false
         return AuthResponse(body={"token": None, "user": ctx.auth.parse_user_output(user)})

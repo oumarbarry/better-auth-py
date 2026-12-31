@@ -548,3 +548,25 @@ async def test_a_custom_token_auth_hook_replaces_caller_headers_in_any_casing():
         token_endpoint_auth=TokenEndpointAuth("custom", customize_request=customize),
     )
     assert seen[0] == ["Custom hook"]
+
+
+# --- a failing sign-up verification email keeps the sign-up (TS 1c3410a5c) --------------
+
+
+async def test_a_raising_sign_up_verification_email_is_logged_and_the_sign_up_kept(caplog):
+    from better_auth.config import EmailAndPassword, EmailVerification
+    from conftest import make_auth
+
+    async def send(user, url, token):
+        raise RuntimeError("mail server down")
+
+    auth = make_auth(
+        email_and_password=EmailAndPassword(enabled=True),
+        email_verification=EmailVerification(send_on_sign_up=True, send_verification_email=send),
+    )
+    async with make_client(auth) as client:
+        with caplog.at_level("ERROR", logger="better_auth"):
+            r = await client.post("/api/auth/sign-up/email", json=SIGNUP)
+    assert r.status_code == 200, r.text
+    assert "mail server down" in caplog.text
+    assert await auth.internal.find_user_by_email(SIGNUP["email"]) is not None

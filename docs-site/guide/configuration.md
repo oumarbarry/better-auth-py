@@ -174,6 +174,10 @@ EmailVerification(
 
 Verification tokens are stateless HS256 JWTs, matching the TypeScript library.
 
+The sign-up email goes out once the new user is saved. If
+`send_verification_email` raises, the error is logged and the sign-up still
+succeeds. To refuse a sign-up, use a `user` create `before` hook.
+
 ## Sessions
 
 ```python
