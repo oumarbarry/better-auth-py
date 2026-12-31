@@ -97,6 +97,8 @@ ERROR_CODES: dict[str, str] = {
         "Please try again later."
     ),
     "INVALID_TWO_FACTOR_COOKIE": "Invalid two factor cookie",
+    # ours (maintainer decision 29/12): see ``allow_unverified_email``
+    "EMAIL_NOT_VERIFIED": "Verify your email before enabling two-factor authentication",
 }
 #: TS naming alias.
 TWO_FACTOR_ERROR_CODES = ERROR_CODES
@@ -310,6 +312,7 @@ class TwoFactorPlugin(Plugin):
         backup_code_options: dict[str, Any] | None = None,
         skip_verification_on_enable: bool = False,
         allow_passwordless: bool = False,
+        allow_unverified_email: bool = False,
         two_factor_cookie_max_age: int = 600,
         trust_device_max_age: int = TRUST_DEVICE_COOKIE_MAX_AGE,
         account_lockout: dict[str, Any] | None = None,
@@ -318,6 +321,11 @@ class TwoFactorPlugin(Plugin):
         self.table = two_factor_table
         self.skip_verification_on_enable = skip_verification_on_enable
         self.allow_passwordless = allow_passwordless
+        #: ours: enabling is refused while the email is unverified, so someone who signed
+        #: up with another person's address cannot lock the real owner out with a second
+        #: factor. Proving the email removes a second factor set before (internal_adapter
+        #: ``_strip_unproven_access``).
+        self.allow_unverified_email = allow_unverified_email
         self.two_factor_cookie_max_age = two_factor_cookie_max_age
         self.trust_device_max_age = trust_device_max_age
         self.account_lockout = account_lockout or {}
@@ -376,6 +384,12 @@ class TwoFactorPlugin(Plugin):
 
     def init(self, auth: BetterAuth) -> None:
         self._auth = auth
+        # a second factor set up before the email was proven goes when it is
+        auth.internal.unproven_credentials.append((self.table, "userId"))
+
+    def _assert_email_verified(self, user: dict[str, Any]) -> None:
+        if not self.allow_unverified_email and not user.get("emailVerified"):
+            raise _err(403, "EMAIL_NOT_VERIFIED")
 
     def routes(self) -> list[tuple[str, str, Any]]:
         return [
@@ -587,6 +601,7 @@ class TwoFactorPlugin(Plugin):
         # Enabling replaces the session, so a cached cookie must not outlive a revocation.
         result = await ctx.require_authoritative_session(allow_outside_store=True)
         user = result["user"]
+        self._assert_email_verified(user)
         body = ctx.body()
         await self._require_password(user["id"], body.get("password"), self.allow_passwordless)
         # TS two-factor/index.ts:72 `method: z.enum(["otp", "totp"]).default("totp")`.
@@ -803,6 +818,7 @@ class TwoFactorPlugin(Plugin):
         # Enrollment mode: row exists but isn't verified yet.
         if tf.get("verified") is not True:
             if not user.get("twoFactorEnabled"):
+                self._assert_email_verified(user)
                 active = challenge.session["session"]
                 updated = await self.auth.internal.update_user(
                     user["id"], {"twoFactorEnabled": True}
@@ -875,6 +891,7 @@ class TwoFactorPlugin(Plugin):
             if tf:
                 await self._reset_failures(tf)
             if not challenge.user.get("twoFactorEnabled"):
+                self._assert_email_verified(challenge.user)
                 active = challenge.session["session"]
                 if not active:
                     raise APIError(400, "FAILED_TO_CREATE_SESSION", "failed to create session")

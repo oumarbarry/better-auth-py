@@ -32,6 +32,7 @@ auth = BetterAuth(
 | `backup_code_options` | `dict \| None` | `None` | Backup-code group, e.g. `{"amount": 10, "length": 10}`. |
 | `skip_verification_on_enable` | `bool` | `False` | Enable 2FA without requiring a first verified code. |
 | `allow_passwordless` | `bool` | `False` | Allow enabling 2FA on accounts without a password credential. |
+| `allow_unverified_email` | `bool` | `False` | Allow enabling 2FA before the user has verified their email. See below. |
 | `two_factor_cookie_max_age` | `int` | `600` | Lifetime (seconds) of the sign-in challenge cookie. |
 | `trust_device_max_age` | `int` | `2592000` | Lifetime (seconds) of the trusted-device cookie (30 days). |
 | `account_lockout` | `dict \| None` | `None` | Lockout group (failed-attempt threshold and duration). |
@@ -73,6 +74,24 @@ same moment get one success when verification values live in the database
 with the default or `"uuid"` id strategy, or in a secondary storage that
 implements `increment`. With another id strategy, or a storage without
 `increment`, that holds within one process only.
+
+## Verify the email first
+
+Since 1.2, enabling two-factor is refused while the user's email is not
+verified: `/two-factor/enable`, and `/two-factor/verify-totp` or
+`/two-factor/verify-otp` when they would turn it on, answer `403` with the
+code `EMAIL_NOT_VERIFIED`.
+
+The reason: anyone can sign up with someone else's address. If your app lets
+unverified users sign in, that person could add a second factor, and the real
+owner would be locked out once they take the address back. When the real owner
+proves the email (magic link, email OTP, password reset by email), the
+account's earlier access is removed, and since 1.2 that includes a second
+factor: its `twoFactor` rows are deleted and `twoFactorEnabled` goes back to
+`false`.
+
+Set `allow_unverified_email=True` to allow enabling anyway, for example when
+users have no real email (anonymous accounts).
 
 ## Schema
 

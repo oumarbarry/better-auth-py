@@ -73,7 +73,7 @@ async def test_pending_second_factor_keeps_the_guest_and_leaks_no_session():
         AnonymousPlugin(on_link_account=linked.append),
         BearerPlugin(),
         MultiSessionPlugin(),
-        TwoFactorPlugin(skip_verification_on_enable=True),
+        TwoFactorPlugin(skip_verification_on_enable=True, allow_unverified_email=True),
     ]
     auth = make_auth(plugins=plugins)
     async with make_client(auth) as owner, make_client(auth) as guest:

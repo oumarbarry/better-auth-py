@@ -51,8 +51,8 @@ DAY = 60 * 60 * 24
 _CLEANUP_LOCK_EXPIRES_S = 5.0
 #: plugin rows that let their holder in without the email, with their owner column, in
 #: delete order (an access token references its refresh token). Ours: TS strips only
-#: accounts and sessions when an email proof promotes an unverified user. A second factor
-#: stays: inbox control alone must never remove one.
+#: accounts and sessions when an email proof promotes an unverified user. The two-factor
+#: plugin adds its own table at init (maintainer decision 29/12).
 #: ponytail: default table names only; a renamed apikey table is not stripped.
 _UNPROVEN_CREDENTIALS = (
     ("passkey", "userId"),
@@ -325,6 +325,9 @@ class InternalAdapter:
         #: when the next expired-verification sweep may run (epoch ms), shared with
         #: transaction copies (TS ``nextVerificationCleanupAt``, b77e78341)
         self._verification_cleanup = {"next": 0.0}
+        #: ``(model, owner column)`` rows :meth:`_strip_unproven_access` deletes; plugins
+        #: with a configurable table name append theirs in ``init``
+        self.unproven_credentials: list[tuple[str, str]] = list(_UNPROVEN_CREDENTIALS)
         #: names this adapter (and its transaction copies) in ``_AFTER_QUEUE``
         self._queue_owner: object = self
         #: per-identifier locks serializing consume_verification_value (TS consume lock);
@@ -552,6 +555,7 @@ class InternalAdapter:
             tx._verification_cleanup = self._verification_cleanup
             tx.hooks = self.hooks
             tx.validate_user_info = self.validate_user_info
+            tx.unproven_credentials = self.unproven_credentials
             tx._queue_owner = self._queue_owner
             return await callback(tx)
 
@@ -673,8 +677,8 @@ class InternalAdapter:
         """Remove what an unverified user accrued before control of its email was proven,
         then mark the email verified and return the user. Accounts and sessions as TS
         ``revokeUnprovenAccountAccess`` does; plugin credentials and grants too (passkeys,
-        SIWE wallets, API keys, OAuth provider tokens and consents, device codes) and a
-        phone number bound before the proof, which TS keeps. 2FA is left alone.
+        SIWE wallets, API keys, OAuth provider tokens and consents, device codes, a second
+        factor) and a phone number bound before the proof, which TS keeps.
         ``keep_credential`` spares the credential account a password reset has just
         written."""
         for account in await self.adapter.find_many(
@@ -683,13 +687,15 @@ class InternalAdapter:
             if not (keep_credential and account.get("providerId") == "credential"):
                 await self.delete_account(account["id"])
         schema = self.adapter.schema
-        for model, owner in _UNPROVEN_CREDENTIALS:
+        for model, owner in self.unproven_credentials:
             if model in schema:
                 await self._delete_many(model, [Where(owner, user_id)])
         await self.delete_user_sessions(user_id)
         changes: dict[str, Any] = {"emailVerified": True}
         if "phoneNumber" in schema.get("user", {}):  # a phone signs in by itself
             changes |= {"phoneNumber": None, "phoneNumberVerified": False}
+        if "twoFactorEnabled" in schema.get("user", {}):  # its rows went above
+            changes["twoFactorEnabled"] = False
         return await self.update_user(user_id, changes)
 
     async def update_user(

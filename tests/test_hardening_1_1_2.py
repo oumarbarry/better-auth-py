@@ -127,7 +127,7 @@ async def test_two_factor_secret_encrypted_before_a_rotation_still_verifies():
     from better_auth.plugins_ext.two_factor import TwoFactorPlugin
     from conftest import SIGNUP, make_auth
 
-    before = make_auth(secret=OLD, plugins=[TwoFactorPlugin()])
+    before = make_auth(secret=OLD, plugins=[TwoFactorPlugin(allow_unverified_email=True)])
     async with make_client(before) as client:
         signup = await sign_up(client)
         enabled = await client.post(
@@ -138,7 +138,7 @@ async def test_two_factor_secret_encrypted_before_a_rotation_still_verifies():
     row = await before.adapter.find_one("twoFactor", [Where("userId", signup["user"]["id"])])
     assert row is not None
     code = generate_totp(symmetric_decrypt(OLD, row["secret"]))
-    after = _rotated(before.adapter, plugins=[TwoFactorPlugin()])
+    after = _rotated(before.adapter, plugins=[TwoFactorPlugin(allow_unverified_email=True)])
     async with make_client(after) as client:
         client.cookies.update(cookies)
         verified = await client.post("/api/auth/two-factor/verify-totp", json={"code": code})
@@ -702,7 +702,7 @@ async def test_two_factor_refuses_a_password_that_is_not_a_string():
     from better_auth.plugins_ext.two_factor import TwoFactorPlugin
     from conftest import make_auth
 
-    auth = make_auth(plugins=[TwoFactorPlugin()])
+    auth = make_auth(plugins=[TwoFactorPlugin(allow_unverified_email=True)])
     async with make_client(auth) as client:
         await sign_up(client)
         for path in ("/api/auth/two-factor/enable", "/api/auth/two-factor/disable"):
@@ -722,7 +722,10 @@ async def test_backup_code_with_disable_session_consumes_the_challenge():
     from conftest import make_auth
 
     box = {}
-    plugin = TwoFactorPlugin(otp_options={"send_otp": lambda d, c=None: box.update(otp=d["otp"])})
+    plugin = TwoFactorPlugin(
+        otp_options={"send_otp": lambda d, c=None: box.update(otp=d["otp"])},
+        allow_unverified_email=True,
+    )
     auth = make_auth(plugins=[plugin])
     async with make_client(auth) as client:
         uid = (await sign_up(client))["user"]["id"]
@@ -1216,9 +1219,10 @@ async def _assert_only_credential_left(auth, uid, *, credential=True):
     user = await auth.adapter.find_one("user", [Where("id", uid)])
     assert user is not None
     assert user["emailVerified"] is True and user["phoneNumber"] is None
-    # inbox control alone never removes a second factor
-    assert user["twoFactorEnabled"] is True
-    assert await auth.adapter.find_one("twoFactor", [Where("userId", uid)]) is not None
+    # since 1.2 (maintainer decision 29/12) a second factor set before the proof goes too:
+    # it was set up by whoever held the account before the owner proved the inbox
+    assert user["twoFactorEnabled"] is False
+    assert await auth.adapter.find_one("twoFactor", [Where("userId", uid)]) is None
 
 
 async def test_promoting_an_unverified_user_strips_every_account_and_plugin_credential():
@@ -1260,7 +1264,7 @@ async def test_the_email_reset_link_proves_the_address_and_strips_earlier_access
                 json={"email": SIGNUP["email"], "password": "owner-pass-123"},
             )
             assert signed.status_code == 200, signed.text
-            assert signed.json().get("twoFactorRedirect") is True  # 2FA still guards it
+            assert signed.json().get("twoFactorRedirect") is None  # the squatter's 2FA is gone
             by_phone = await owner.post(
                 "/api/auth/sign-in/phone-number",
                 json={"phoneNumber": "+15550100", "password": "owner-pass-123"},

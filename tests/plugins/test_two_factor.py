@@ -123,10 +123,17 @@ def set_cookies(resp: Any) -> dict[str, tuple[str, dict[str, str]]]:
     return out
 
 
-async def sign_up(s: Session, email: str = "user@example.com", password: str = PW) -> str:
+async def sign_up(
+    s: Session, email: str = "user@example.com", password: str = PW, *, verified: bool = True
+) -> str:
+    """Sign up; the email is marked verified unless ``verified=False``, since enabling
+    two-factor is refused on an unverified email."""
     resp = await s.post("/sign-up/email", {"email": email, "password": password, "name": "U"})
     assert resp.status == 200, resp.body
-    return resp.body["user"]["id"]
+    uid = resp.body["user"]["id"]
+    if verified:
+        await s.auth.adapter.update("user", [Where("id", uid)], {"emailVerified": True})
+    return uid
 
 
 async def row(auth: Any, user_id: str, table: str = "twoFactor") -> dict[str, Any] | None:
@@ -1208,3 +1215,80 @@ async def test_wrong_guess_does_not_shadow_a_code_resent_meanwhile() -> None:
     assert (await fresh.post("/two-factor/verify-otp", {"code": wrong})).status == 401
     res = await fresh.post("/two-factor/verify-otp", {"code": box["otp"]})
     assert res.status == 200, res.body
+
+
+# --- an unverified email cannot enable two-factor (maintainer decision 29/12) ---------
+# Someone signs up with another person's email. If the app lets unverified users sign
+# in, a second factor would lock the real owner out after they prove the email.
+
+
+async def _unverify(auth: Any, uid: str) -> None:
+    await auth.adapter.update("user", [Where("id", uid)], {"emailVerified": False})
+
+
+@pytest.mark.parametrize("method", ["totp", "otp"])
+async def test_enable_is_refused_while_the_email_is_unverified(method: str) -> None:
+    auth, _box, _plugin = build()
+    s = Session(auth)
+    uid = await sign_up(s, verified=False)
+    res = await s.post("/two-factor/enable", {"password": PW, "method": method})
+    assert res.status == 403
+    assert res.body == {"code": "EMAIL_NOT_VERIFIED", "message": ERROR_CODES["EMAIL_NOT_VERIFIED"]}
+    assert await row(auth, uid) is None
+    user = await auth.adapter.find_one("user", [Where("id", uid)])
+    assert user["twoFactorEnabled"] is False
+
+
+async def test_allow_unverified_email_turns_the_refusal_off() -> None:
+    auth, _box, _plugin = build(allow_unverified_email=True)
+    s = Session(auth)
+    uid = await sign_up(s, verified=False)
+    assert (await s.post("/two-factor/enable", {"password": PW})).status == 200
+    verify = await s.post("/two-factor/verify-totp", {"code": await totp_for(auth, uid)})
+    assert verify.status == 200, verify.body
+
+
+async def test_verify_totp_does_not_finish_enrollment_on_an_unverified_email() -> None:
+    # a row started before the email lost its verified flag (or before the upgrade)
+    auth, _box, _plugin = build()
+    s = Session(auth)
+    uid = await sign_up(s)
+    assert (await s.post("/two-factor/enable", {"password": PW})).status == 200
+    await _unverify(auth, uid)
+    res = await s.post("/two-factor/verify-totp", {"code": await totp_for(auth, uid)})
+    assert res.status == 403 and res.body["code"] == "EMAIL_NOT_VERIFIED"
+    user = await auth.adapter.find_one("user", [Where("id", uid)])
+    assert user["twoFactorEnabled"] is False
+    assert (await require_row(auth, uid))["verified"] is False
+
+
+async def test_verify_otp_does_not_enable_on_an_unverified_email() -> None:
+    auth, box, _plugin = build()
+    s = Session(auth)
+    uid = await sign_up(s, verified=False)
+    assert (await s.post("/two-factor/send-otp", {})).status == 200
+    res = await s.post("/two-factor/verify-otp", {"code": box["otp"]})
+    assert res.status == 403 and res.body["code"] == "EMAIL_NOT_VERIFIED"
+    user = await auth.adapter.find_one("user", [Where("id", uid)])
+    assert user["twoFactorEnabled"] is False
+
+
+@pytest.mark.parametrize("through_reset", [False, True])
+async def test_proving_the_email_removes_a_second_factor_set_before(through_reset: bool) -> None:
+    # (a): the real owner proves the inbox, so what the squatter set up goes, 2FA included
+    auth, _box, _plugin = build(two_factor_table="secondFactor", allow_unverified_email=True)
+    s = Session(auth)
+    uid = await sign_up(s, verified=False)
+    assert (await s.post("/two-factor/enable", {"password": PW, "method": "otp"})).status == 200
+    await auth.adapter.create(
+        "secondFactor", {"userId": uid, "secret": "x", "backupCodes": "y", "verified": True}
+    )
+    if through_reset:
+        promoted = await auth.internal.reset_credential_password(
+            uid, "hash", revoke=True, verify_email=True
+        )
+    else:
+        promoted = await auth.internal.revoke_unproven_account_access(uid)
+    assert promoted is not None
+    assert promoted["emailVerified"] is True and promoted["twoFactorEnabled"] is False
+    assert await row(auth, uid, "secondFactor") is None
