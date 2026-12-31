@@ -292,3 +292,51 @@ async def test_vetoed_delete_account_token_fails_with_failed_to_create_verificat
     assert r.status_code == 500 and r.json()["code"] == "FAILED_TO_CREATE_VERIFICATION", r.text
     assert r.json()["message"] == "Unable to create verification"
     assert sent == []
+
+
+# --- /revoke-session reports a veto and expires the current cookies (7e229f009, 946177e50)
+
+
+def _expires_session_cookies(response) -> bool:
+    cookies = response.headers.get_list("set-cookie")
+    return any(c.startswith("better-auth.session_token=;") and "Max-Age=0" in c for c in cookies)
+
+
+async def test_revoke_session_answers_false_when_a_hook_vetoes_the_delete():
+    from conftest import make_auth
+
+    auth = make_auth()
+    async with make_client(auth) as client:
+        signup = await sign_up(client)
+        auth.internal.hooks = [*auth.internal.hooks, {"session": {"delete": {"before": _no}}}]
+        r = await client.post("/api/auth/revoke-session", json={"token": signup["token"]})
+    assert r.status_code == 200 and r.json() == {"status": False}
+    assert not _expires_session_cookies(r)
+
+
+def _no(*_):
+    return False
+
+
+async def test_revoking_the_current_session_or_all_sessions_expires_the_cookies():
+    from conftest import make_auth
+
+    for path in ("/api/auth/revoke-session", "/api/auth/revoke-sessions"):
+        auth = make_auth()
+        async with make_client(auth) as client:
+            signup = await sign_up(client)
+            r = await client.post(path, json={"token": signup["token"]})
+        assert r.status_code == 200 and r.json() == {"status": True}
+        assert _expires_session_cookies(r), path
+
+
+async def test_revoking_another_session_keeps_the_cookies():
+    from conftest import make_auth
+
+    auth = make_auth()
+    async with make_client(auth) as client:
+        signup = await sign_up(client)
+        other = await auth.internal.create_session(signup["user"]["id"])
+        assert other is not None
+        r = await client.post("/api/auth/revoke-session", json={"token": other["token"]})
+    assert r.json() == {"status": True} and not _expires_session_cookies(r)

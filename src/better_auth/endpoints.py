@@ -485,16 +485,24 @@ async def revoke_session(ctx: Ctx) -> AuthResponse:
     result = await ctx.require_authoritative_session()
     body = ctx.body()
     require_fields(body, "token")
-    session = await ctx.adapter.find_one("session", [Where("token", body["token"])])
+    where = [Where("token", body["token"])]
+    session = await ctx.adapter.find_one("session", where)
     if session is not None and session["userId"] == result["user"]["id"]:
-        await ctx.internal.delete_many("session", [Where("token", body["token"])], ctx=ctx)
-    return AuthResponse(body={"status": True})
+        await ctx.internal.delete_many("session", where, ctx=ctx)
+        if await ctx.adapter.find_one("session", where) is not None:
+            return AuthResponse(body={"status": False})  # TS 7e229f009: a hook kept it
+    response = AuthResponse(body={"status": True})
+    if body["token"] == result["session"]["token"]:  # TS 946177e50
+        _clear_session(response, ctx)
+    return response
 
 
 async def revoke_sessions(ctx: Ctx) -> AuthResponse:
     result = await ctx.require_authoritative_session()
     await ctx.internal.delete_many("session", [Where("userId", result["user"]["id"])], ctx=ctx)
-    return AuthResponse(body={"status": True})
+    response = AuthResponse(body={"status": True})
+    _clear_session(response, ctx)  # TS 946177e50
+    return response
 
 
 async def revoke_other_sessions(ctx: Ctx) -> AuthResponse:
