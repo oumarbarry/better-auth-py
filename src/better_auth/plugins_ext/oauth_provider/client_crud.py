@@ -8,6 +8,7 @@ through :func:`assert_client_privileges`; ``cachedTrustedClients`` are immutable
 from __future__ import annotations
 
 import inspect
+import re
 from datetime import datetime, timezone
 from typing import Any
 
@@ -75,10 +76,17 @@ def _updated_at_now() -> datetime:
     return datetime.fromtimestamp(int(utcnow().timestamp()), tz=timezone.utc)
 
 
+_CLIENT_ID = re.compile(r"[\x20-\x7e]+\Z")
+
+
 async def get_client(ctx: Ctx, opts: Any, client_id: str) -> dict[str, Any] | None:
     """Load a client by id. ponytail: TS keeps a module TTL cache of ``cachedTrustedClients``;
     the port reads the DB directly (a correctness-equivalent, cache-free lookup) — add the
-    cache if client reads ever become hot."""
+    cache if client reads ever become hot. An id outside RFC 6749 A.1 VSCHAR (printable
+    ASCII) is unknown without a lookup, so a NUL byte never reaches the database
+    (c87030213)."""
+    if not _CLIENT_ID.match(client_id):
+        return None
     return await ctx.adapter.find_one("oauthClient", [Where("clientId", client_id)])
 
 

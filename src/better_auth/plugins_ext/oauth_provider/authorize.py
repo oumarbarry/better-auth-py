@@ -129,7 +129,8 @@ def sign_params(
     """Sign the authorization query for an app-hosted page redirect — TS ``signParams``."""
     issued_at = int(utcnow().timestamp() * 1000)
     iat = issued_at // 1000
-    exp = iat + (opts.code_expires_in or 600)
+    # TS authorize.ts:1162 (850032813).
+    exp = iat + (getattr(opts, "signed_query_expires_in", None) or opts.code_expires_in or 600)
     return sign_oauth_query(
         serialize_authorization_query(query),
         ctx.auth.secret,

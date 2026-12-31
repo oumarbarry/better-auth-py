@@ -137,6 +137,7 @@ class OAuthProviderPlugin(Plugin):
         valid_audiences: list[str] | None = None,
         advertised_metadata: dict[str, Any] | None = None,
         code_expires_in: int = 600,
+        signed_query_expires_in: int | None = None,
         access_token_expires_in: int = 3600,
         m2m_access_token_expires_in: int = 3600,
         id_token_expires_in: int = 36000,
@@ -295,6 +296,9 @@ class OAuthProviderPlugin(Plugin):
         self.valid_audiences = valid_audiences
         self.advertised_metadata = advertised_metadata
         self.code_expires_in = code_expires_in
+        #: Lifetime of the signed authorize query sent to login/consent pages (TS
+        #: signedQueryExpiresIn); defaults to code_expires_in.
+        self.signed_query_expires_in = signed_query_expires_in
         self.access_token_expires_in = access_token_expires_in
         self.m2m_access_token_expires_in = m2m_access_token_expires_in
         self.id_token_expires_in = id_token_expires_in

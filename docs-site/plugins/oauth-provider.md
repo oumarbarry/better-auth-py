@@ -64,6 +64,7 @@ All options are keyword arguments of `OAuthProviderPlugin`.
 | `scopes` | `list[str] \| None` | `["openid", "profile", "email", "offline_access"]` | Supported scopes advertised in discovery. |
 | `require_openid` | `bool` | `False` | Every `/oauth2/authorize` request must include the `openid` scope. A request without it, even one with no `scope` at all, goes back to the `redirect_uri` with `invalid_scope`. Device authorization is not affected. Needs `openid` in `scopes`. |
 | `code_expires_in` | `int` | `600` | Authorization-code lifetime (seconds). |
+| `signed_query_expires_in` | `int \| None` | `None` | Seconds the signed authorize query sent to your login and consent pages stays valid. Each redirect to one of those pages signs a new query. Defaults to `code_expires_in`. Keep it as short as your sign-in allows: with `prompt=login`, any sign-in after the query was signed counts as the new login. |
 | `access_token_expires_in` | `int` | `3600` | Access-token lifetime. |
 | `m2m_access_token_expires_in` | `int` | `3600` | Client-credentials token lifetime. |
 | `id_token_expires_in` | `int` | `36000` | Id-token lifetime. |

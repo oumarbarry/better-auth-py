@@ -1503,3 +1503,61 @@ async def test_logout_confirmation_page_csp_has_no_form_action():
     assert res.headers["content-security-policy"] == (
         "default-src 'none'; base-uri 'none'; frame-ancestors 'none'"
     )
+
+
+# --- c87030213 a client_id outside the RFC 6749 charset is unknown ---------------------------
+
+
+@pytest.mark.parametrize("client_id", ["bad\x00id", "caf\u00e9", "tab\tid", ""])
+async def test_client_id_outside_vschar_is_unknown_without_a_lookup(client_id):
+    from better_auth.plugins_ext.oauth_provider.client_crud import get_client
+
+    auth = provider_auth()
+    looked_up = []
+    original = auth.adapter.find_one
+
+    async def spy(model, where, *args, **kwargs):
+        looked_up.append(model)
+        return await original(model, where, *args, **kwargs)
+
+    auth.adapter.find_one = spy  # type: ignore[method-assign]
+
+    class _Ctx:
+        adapter = auth.adapter
+
+    assert await get_client(_Ctx(), None, client_id) is None  # type: ignore[arg-type]
+    assert looked_up == []
+
+
+async def test_a_token_request_with_a_control_character_client_id_is_invalid_client():
+    from test_oauth_provider_token import make_client as token_client
+    from test_oauth_provider_token import provider_auth as token_auth
+
+    auth = token_auth()
+    async with token_client(auth) as c:
+        res = await c.post(
+            "/api/auth/oauth2/token",
+            data={"grant_type": "client_credentials", "client_id": "a\x00b", "client_secret": "x"},
+        )
+    assert res.status_code == 400
+    assert res.json() == {"error": "invalid_client", "error_description": "client not found"}
+
+
+# --- 850032813 signed_query_expires_in -----------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("options", "window"),
+    [({}, 600), ({"code_expires_in": 120}, 120), ({"signed_query_expires_in": 30}, 30)],
+)
+async def test_signed_query_expires_in(options, window):
+    import time
+    from urllib.parse import parse_qs, urlsplit
+
+    auth = provider_auth(**options)
+    await seed_client(auth)
+    async with make_client(auth) as client:
+        before = int(time.time())
+        loc = loc_of(await client.get(authorize_url(scope="openid")))
+    exp = int(parse_qs(urlsplit(loc).query)["exp"][0])
+    assert before + window <= exp <= before + window + 1
