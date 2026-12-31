@@ -8,10 +8,11 @@ Verified against TS `packages/better-auth/src/plugins/custom-session/index.ts` a
 from __future__ import annotations
 
 from better_auth import AuthResponse, Plugin, SessionOptions
+from better_auth.adapters.base import Where
 from better_auth.config import CookieCache
 from better_auth.plugins import HookSet, PluginHook
 from better_auth.plugins_ext.custom_session import CustomSessionPlugin
-from better_auth.types import Ctx
+from better_auth.types import APIError, Ctx
 from conftest import make_auth, make_client, sign_up
 
 
@@ -173,3 +174,36 @@ def test_hookset_type_is_reused():
     hooks = plugin.hooks()
     assert isinstance(hooks, HookSet)
     assert isinstance(hooks.after[0], PluginHook)
+
+
+async def test_null_session_still_clears_stale_cookies():
+    # TS 193efff3d: a revoked session's cookies are cleared through customSession too
+    auth = custom_session_auth()
+    async with make_client(auth) as client:
+        await sign_up(client)
+        for row in await auth.adapter.find_many("session"):
+            await auth.adapter.delete("session", [Where("id", row["id"])])
+        response = await client.get("/api/auth/get-session")
+        assert response.status_code == 200
+        assert response.json() is None
+        cleared = [c for c in response.headers.get_list("set-cookie") if "session_token" in c]
+        assert cleared and all("Max-Age=0" in c for c in cleared)
+        assert response.headers["cache-control"] == "no-store"
+
+
+async def test_session_lookup_errors_are_not_read_as_signed_out():
+    # TS 352d04c8e: a failing lookup answers an error, not null
+    auth = custom_session_auth()
+    async with make_client(auth) as client:
+        await sign_up(client)
+
+        real = auth.adapter.find_one
+
+        async def broken(model, *a, **k):
+            if model == "session":
+                raise APIError(503, "SERVICE_UNAVAILABLE", "store down")
+            return await real(model, *a, **k)
+
+        auth.adapter.find_one = broken
+        response = await client.get("/api/auth/get-session")
+        assert response.status_code == 503

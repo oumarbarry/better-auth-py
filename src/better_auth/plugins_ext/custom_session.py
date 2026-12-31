@@ -11,7 +11,7 @@ from typing import Any
 
 from ..endpoints import get_session_handler
 from ..plugins import HookSet, Plugin, PluginHook, Route
-from ..types import AuthResponse, Ctx, no_store_headers
+from ..types import AuthResponse, Ctx
 
 Fn = Callable[[dict[str, Any], Ctx], Awaitable[Any]]
 
@@ -38,16 +38,11 @@ class CustomSessionPlugin(Plugin):
         return [("GET", "/get-session", self._get_session)]
 
     async def _get_session(self, ctx: Ctx) -> AuthResponse:
-        try:
-            core_response = await get_session_handler(ctx)
-        except Exception:
-            core_response = None
-        if not isinstance(core_response, AuthResponse) or core_response.body is None:
-            return AuthResponse(body=None, headers=no_store_headers())  # TS 352503768
-
-        result = await self.fn(core_response.body, ctx)
-
-        response = AuthResponse(body=result)
+        # A failing lookup is an error, not a signed-out user (352d04c8e), and a null
+        # session still forwards the core cookie cleanup (193efff3d).
+        core_response = await get_session_handler(ctx)
+        body = core_response.body
+        response = AuthResponse(body=await self.fn(body, ctx) if body is not None else None)
         # Forward every header (including each Set-Cookie) as its own separate entry --
         # AuthResponse.headers is already a list of tuples, never comma-joined, so a
         # plain copy preserves each cookie's own attributes (Max-Age, etc.) intact.

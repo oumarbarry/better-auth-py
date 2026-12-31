@@ -42,3 +42,6 @@ Overrides the existing route:
 
 - Deliberate simplification: TS's `fn` also receives a third `options` argument used only for
   type inference; the Python callable takes `(session, ctx)`.
+- With no session, the route answers `null` and `fn` is not called. Since 1.2, the
+  cookies of an expired or revoked session are still cleared, and a failing session
+  lookup answers an error instead of `null`.
