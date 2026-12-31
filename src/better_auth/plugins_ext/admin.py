@@ -448,7 +448,7 @@ class AdminPlugin(Plugin):
         if await ctx.adapter.find_one("user", [Where("id", user_id)]) is None:
             raise _not_found()
 
-        updated = await ctx.internal.update_user(user_id, data)
+        updated = await ctx.internal.update_user(user_id, data, ctx=ctx)
         if data.get("banned") is True:
             await ctx.internal.delete_user_sessions(user_id)
         return AuthResponse(body=ctx.auth.parse_user_output(updated))

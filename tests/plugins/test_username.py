@@ -14,7 +14,7 @@ from typing import Any
 
 import pytest
 
-from better_auth import EmailAndPassword
+from better_auth import EmailAndPassword, Where
 from better_auth.config import EmailVerification
 from better_auth.plugins_ext.username import ERROR_CODES, UsernamePlugin
 from conftest import make_auth, make_client
@@ -571,3 +571,66 @@ async def test_error_codes_surface_on_instance():
 )
 def test_error_code_strings_exact(key: str, message: str):
     assert ERROR_CODES[key] == message
+
+
+# --- validation order on sign-in / is-available (TS 6e7fa279a) -------------------------
+
+
+def _post_norm_auth() -> Any:
+    plugin = UsernamePlugin(
+        validation_order={"username": "post-normalization"},
+        username_normalization=lambda u: u.replace(" ", "_").lower(),
+    )
+    return make_auth(plugins=[plugin])
+
+
+async def test_post_normalization_applies_to_sign_in_and_is_available():
+    async with make_client(_post_norm_auth()) as client:
+        assert (await _signup(client, username="Test Username")).status_code == 200
+        r = await client.post(
+            "/api/auth/sign-in/username",
+            json={"username": "Test Username", "password": SIGNUP["password"]},
+        )
+        assert r.status_code == 200, r.text
+        r = await client.post("/api/auth/is-username-available", json={"username": "Other User"})
+        assert r.status_code == 200, r.text
+        assert r.json() == {"available": True}
+
+
+# --- admin update-user checks the target user (TS bb3c77a87) ---------------------------
+
+
+def _admin_username_auth() -> Any:
+    from better_auth.plugins_ext.admin import AdminPlugin
+
+    return make_auth(plugins=[AdminPlugin(), UsernamePlugin()])
+
+
+async def _admin_and_target(auth: Any, client: Any) -> str:
+    """Sign up a target, then an admin whose session the client keeps; return the target id."""
+    target = (await _signup(client, email="t@example.com", username="target")).json()
+    admin = (await _signup(client, email="admin@example.com", username="boss")).json()
+    await auth.adapter.update("user", [Where("id", admin["user"]["id"])], {"role": "admin"})
+    return target["user"]["id"]
+
+
+async def test_admin_update_user_keeps_the_targets_unchanged_username():
+    auth = _admin_username_auth()
+    async with make_client(auth) as client:
+        target_id = await _admin_and_target(auth, client)
+        r = await client.post(
+            "/api/auth/admin/update-user",
+            json={"userId": target_id, "data": {"username": "target", "name": "New"}},
+        )
+        assert r.status_code == 200, r.text
+
+
+async def test_admin_update_user_cannot_give_the_admins_username():
+    auth = _admin_username_auth()
+    async with make_client(auth) as client:
+        target_id = await _admin_and_target(auth, client)
+        r = await client.post(
+            "/api/auth/admin/update-user",
+            json={"userId": target_id, "data": {"username": "boss"}},
+        )
+        assert (r.status_code, r.json()["code"]) == (400, "USERNAME_IS_ALREADY_TAKEN")

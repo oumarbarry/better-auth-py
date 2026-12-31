@@ -692,8 +692,10 @@ class InternalAdapter:
             changes |= {"phoneNumber": None, "phoneNumberVerified": False}
         return await self.update_user(user_id, changes)
 
-    async def update_user(self, user_id: str, data: dict[str, Any]) -> dict[str, Any] | None:
-        return await self._update("user", [Where("id", user_id)], data, custom_fn=None)
+    async def update_user(
+        self, user_id: str, data: dict[str, Any], *, ctx: Any = None
+    ) -> dict[str, Any] | None:
+        return await self._update("user", [Where("id", user_id)], data, custom_fn=None, ctx=ctx)
 
     async def delete_user(self, user_id: str, *, ctx: Any = None) -> None:
         # TS a03e4c186 + fd49908b4 (db/internal-adapter.ts:427-463, v1.7.6): deleting a
