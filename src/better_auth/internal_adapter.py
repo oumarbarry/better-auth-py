@@ -37,8 +37,11 @@ from .types import APIError, BetterAuthError
 
 logger = logging.getLogger("better_auth")
 
+#: one queued after-commit run, with TS's ``handled`` flag (queued with ``onError``)
+AfterCommit = tuple[Callable[[], Awaitable[None]], bool]
+
 #: ``(owner, after-hooks waiting for the commit)`` of the transaction in progress
-_AFTER_QUEUE: ContextVar[tuple[object, list[Callable[[], Awaitable[None]]]] | None] = ContextVar(
+_AFTER_QUEUE: ContextVar[tuple[object, list[AfterCommit]] | None] = ContextVar(
     "_AFTER_QUEUE", default=None
 )
 
@@ -325,7 +328,7 @@ class InternalAdapter:
         self._consume_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
     @property
-    def _after_queue(self) -> list[Callable[[], Awaitable[None]]] | None:
+    def _after_queue(self) -> list[AfterCommit] | None:
         """Non-None while the current request is inside :meth:`transaction`: after-hooks
         wait for the commit. Context-local, since requests run side by side."""
         current = _AFTER_QUEUE.get()
@@ -358,6 +361,18 @@ class InternalAdapter:
                 actual = {**actual, **result["data"]}
         return actual, False
 
+    async def _after_commit(
+        self, run: Callable[[], Awaitable[None]], *, handled: bool = False
+    ) -> None:
+        """TS ``queueAfterTransactionHook``: ``run`` once the transaction commits, or
+        now outside one. ``handled`` work (TS ``onError``) still runs after an earlier
+        queued hook failed."""
+        queue = self._after_queue
+        if queue is not None:
+            queue.append((run, handled))
+        else:
+            await run()
+
     async def _queue_after(self, model: str, op: str, payload: Any, ctx: Any) -> None:
         fns = self._hook(model, op, "after")
         if not fns:
@@ -367,10 +382,7 @@ class InternalAdapter:
             for fn in fns:
                 await _call_hook(fn, payload, ctx)
 
-        if self._after_queue is not None:
-            self._after_queue.append(run)
-        else:
-            await run()
+        await self._after_commit(run)
 
     async def _create(
         self,
@@ -403,7 +415,10 @@ class InternalAdapter:
         custom_fn: CustomFn | None,
         ctx: Any = None,
         on_write: Callable[[dict[str, Any]], bool] | None = None,
+        on_updated: Callable[[dict[str, Any]], Awaitable[Any]] | None = None,
     ) -> dict[str, Any] | None:
+        """``on_updated`` runs after a successful update, before the after hooks (TS
+        with-hooks.ts ``onUpdated``, fcd3cbf4a)."""
         data, aborted = await self._run_before(model, "update", data, ctx)
         # ``on_write`` sees the payload once every before-hook passed (TS ``validateWrite``)
         # and can still call the write off by returning False
@@ -416,11 +431,31 @@ class InternalAdapter:
             updated = await self.adapter.update(model, where, data)
         else:
             updated = custom_result
+        if updated is None:  # TS fcd3cbf4a: nothing matched, no record for the after hooks
+            return None
+        # the update happened, so the after hooks are queued even when on_updated fails;
+        # its error is raised once they are
+        failure: Exception | None = None
+        if on_updated is not None:
+            try:
+                await on_updated(updated)
+            except Exception as exc:
+                failure = exc
         await self._queue_after(model, "update", updated, ctx)
+        if failure is not None:
+            raise failure
         return updated
 
-    async def _delete(self, model: str, where: list[Where], ctx: Any = None) -> bool:
-        """True when a row was found and deleted (TS ``deleteWithHooks`` non-null)."""
+    async def _delete(
+        self,
+        model: str,
+        where: list[Where],
+        ctx: Any = None,
+        on_deleted: Callable[[], Awaitable[None]] | None = None,
+    ) -> bool:
+        """True when a row was found and deleted (TS ``deleteWithHooks`` non-null).
+        ``on_deleted`` runs once the row is gone, before the after hooks, which can
+        raise (TS 47a77c0fd custom ``fn``)."""
         entity = None
         try:
             rows = await self.adapter.find_many(model, where, limit=1)
@@ -432,12 +467,21 @@ class InternalAdapter:
             if aborted:
                 return False
         await self.adapter.delete(model, where)
+        if entity is not None and on_deleted is not None:
+            await on_deleted()
         if entity is not None:
             await self._queue_after(model, "delete", entity, ctx)
         return entity is not None
 
-    async def _delete_many(self, model: str, where: list[Where], ctx: Any = None) -> int | None:
-        """Rows deleted, or None when a before-hook aborted (TS ``deleteManyWithHooks``)."""
+    async def _delete_many(
+        self,
+        model: str,
+        where: list[Where],
+        ctx: Any = None,
+        on_deleted: Callable[[], Awaitable[None]] | None = None,
+    ) -> int | None:
+        """Rows deleted, or None when a before-hook aborted (TS ``deleteManyWithHooks``).
+        ``on_deleted`` runs once the rows are gone, before the after hooks."""
         try:
             # every row: the default page of 100 would leave the others without their hooks
             entities = await self.adapter.find_many(model, where, limit=2**31 - 1)
@@ -448,6 +492,8 @@ class InternalAdapter:
             if aborted:
                 return None
         deleted = await self.adapter.delete_many(model, where)
+        if on_deleted is not None:
+            await on_deleted()
         for entity in entities:
             await self._queue_after(model, "delete", entity, ctx)
         return deleted
@@ -485,7 +531,7 @@ class InternalAdapter:
     async def transaction(self, callback: Callable[[InternalAdapter], Awaitable[Any]]) -> Any:
         """Run ``callback`` in a DB transaction, flushing after-hooks once it commits."""
         outermost = self._after_queue is None
-        queue: list[Callable[[], Awaitable[None]]] = []
+        queue: list[AfterCommit] = []
 
         async def _cb(tx_adapter: BaseAdapter) -> Any:
             tx = InternalAdapter(
@@ -510,8 +556,23 @@ class InternalAdapter:
             result = await self.adapter.transaction(_cb)
         finally:
             _AFTER_QUEUE.reset(token)
-        for run in queue:
-            await run()
+        # TS transaction.ts runPendingHooks (47a77c0fd, 55513e853): a failed hook skips
+        # later unhandled ones, handled ones still run; the first failure is raised and
+        # the later ones logged.
+        failures: list[Exception] = []
+        skip_unhandled = False
+        for run, handled in queue:
+            if skip_unhandled and not handled:
+                continue
+            try:
+                await run()
+            except Exception as exc:
+                failures.append(exc)
+                skip_unhandled = skip_unhandled or not handled
+        for failure in failures[1:]:
+            logger.error("Failed to run an after-commit hook", exc_info=failure)
+        if failures:
+            raise failures[0]
         return result
 
     # --- user --------------------------------------------------------------------------
@@ -641,9 +702,13 @@ class InternalAdapter:
         if self._database_stores_sessions:
             await self._delete_many("session", [Where("userId", user_id)], ctx)
         await self._delete_many("account", [Where("userId", user_id)], ctx)
-        if await self._delete("user", [Where("id", user_id)], ctx):
-            await self._queue_cached_session_deletion(user_id, references)
-        elif await self.adapter.find_one("user", [Where("id", user_id)]) is not None:
+
+        async def revoke() -> None:
+            await self._revoke_cached_sessions(user_id, references)
+
+        # TS 47a77c0fd: revoke before the user delete.after hooks, which can raise
+        deleted = await self._delete("user", [Where("id", user_id)], ctx, on_deleted=revoke)
+        if not deleted and await self.adapter.find_one("user", [Where("id", user_id)]) is not None:
             raise _DeleteVetoedError  # roll back: the user keeps a way to sign in
 
     async def list_users(
@@ -929,31 +994,33 @@ class InternalAdapter:
     async def update_verification_by_identifier(
         self, identifier: str, data: dict[str, Any]
     ) -> dict[str, Any] | None:
-        """TS ``updateVerificationByIdentifier`` (db/internal-adapter.ts:1498) — used by
-        email-otp to bump the attempts counter."""
+        """TS ``updateVerificationByIdentifier`` (db/internal-adapter.ts, fcd3cbf4a): the
+        updated value, or None when a ``verification.update.before`` hook vetoed it (no
+        store changed) or nothing is stored for ``identifier``."""
         _, stored = await self._stored_identifier(identifier)
-        if self.secondary_storage:
-            cached = await self.secondary_storage.get(f"verification:{stored}")
-            if cached:
-                parsed = _safe_json(cached)
-                if parsed:
-                    updated = {**parsed, **data}
-                    ttl = _ttl_seconds(
-                        _expires_ms(updated.get("expiresAt") or parsed.get("expiresAt")),
-                        _now_ms(),
-                    )
-                    if ttl > 0:
-                        await self.secondary_storage.set(
-                            f"verification:{stored}", _dumps(updated), ttl
-                        )
-                    if not self.verification_store_in_database:
-                        return _parse_dates(updated)
+        key = f"verification:{stored}"
+        ss = self.secondary_storage
 
-        if not self.secondary_storage or self.verification_store_in_database:
-            return await self._update(
-                "verification", [Where("identifier", stored)], data, custom_fn=None
-            )
-        return data
+        async def write_cache(update: dict[str, Any]) -> dict[str, Any] | None:
+            cached = await ss.get(key) if ss else None
+            parsed = _safe_json(cached) if cached else None
+            if not ss or not parsed:
+                return None
+            updated = {**parsed, **update}
+            expires = updated.get("expiresAt") or parsed.get("expiresAt")
+            ttl = _ttl_seconds(_expires_ms(expires), _now_ms())
+            if ttl > 0:
+                await ss.set(key, _dumps(updated), ttl)
+            return _parse_dates(updated)
+
+        where = [Where("identifier", stored)]
+        if ss and not self.verification_store_in_database:
+            custom = {"fn": write_cache, "execute_main_fn": False}
+            return await self._update("verification", where, data, custom_fn=custom)
+        # the database decides whether the update happened; the cached copy follows it
+        return await self._update(
+            "verification", where, data, custom_fn=None, on_updated=write_cache if ss else None
+        )
 
     async def delete_verification_by_identifier(self, identifier: str) -> None:
         """TS ``deleteVerificationByIdentifier`` (db/internal-adapter.ts:1207) — clears
@@ -1318,8 +1385,18 @@ class InternalAdapter:
         if not self._database_stores_sessions:
             await self._queue_cached_session_deletion(user_id, references)
             return
-        if await self._delete_many("session", [Where("userId", user_id)]) is not None:
-            await self._queue_cached_session_deletion(user_id, references)
+
+        async def revoke() -> None:
+            await self._revoke_cached_sessions(user_id, references)
+
+        # TS 47a77c0fd deleteSessionRows: revoke before the delete.after hooks, which can raise
+        await self._delete_many("session", [Where("userId", user_id)], on_deleted=revoke)
+
+    async def _revoke_cached_sessions(self, user_id: str, references: list[dict[str, Any]]) -> None:
+        """TS ``revokeCachedUserSessions``: the captured sessions plus those listed now
+        (one created while the before hooks ran is missing from the first read)."""
+        current = await self._active_session_references(user_id)
+        await self._queue_cached_session_deletion(user_id, [*references, *current])
 
     async def _active_session_references(self, user_id: str) -> list[dict[str, Any]]:
         """TS ``getActiveSessionReferences`` (db/internal-adapter.ts:140-148)."""
@@ -1361,7 +1438,4 @@ class InternalAdapter:
             except Exception:
                 logger.exception("Failed to delete committed user sessions from secondary storage")
 
-        if self._after_queue is not None:
-            self._after_queue.append(run)
-        else:
-            await run()
+        await self._after_commit(run, handled=True)  # TS: queued with onError

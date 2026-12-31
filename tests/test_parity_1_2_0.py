@@ -16,7 +16,7 @@ async def test_refresh_failure_keeps_the_provider_error_as_cause():
     for path in ("/api/auth/refresh-token", "/api/auth/get-access-token"):
         seen: list[BaseException] = []
 
-        async def on_error(error, request):
+        async def on_error(error, request, seen=seen):
             seen.append(error)
 
         auth = gh_auth(
@@ -35,7 +35,7 @@ async def test_refresh_failure_keeps_the_provider_error_as_cause():
 # --- compact cookie cache: JSON.stringify text, verified exactly (TS 9ec7f6cf1) ---------
 
 
-def _ts_compact_value(auth, name: str, **dumps_kwargs) -> str:
+def _ts_compact_value(auth, name: str, separators: tuple[str, str] = (",", ":")) -> str:
     """A compact cache as a TS server writes it: JSON.stringify keeps non-ASCII raw."""
     import json
     import time
@@ -57,7 +57,7 @@ def _ts_compact_value(auth, name: str, **dumps_kwargs) -> str:
 
     signature = sign_hmac_b64url(auth.secret, stringify({**payload, "expiresAt": expires_at}))
     envelope = {"session": payload, "expiresAt": expires_at, "signature": signature}
-    text = json.dumps(envelope, ensure_ascii=False, **({"separators": (",", ":")} | dumps_kwargs))
+    text = json.dumps(envelope, ensure_ascii=False, separators=separators)
     return b64url_encode_nopad(text.encode())
 
 
@@ -88,3 +88,161 @@ async def test_compact_cache_text_that_does_not_serialize_back_is_refused():
     auth = _cached_auth()
     spaced = _ts_compact_value(auth, "Ada", separators=(", ", ": "))
     assert get_cookie_cache(auth, _request_with_cache(auth, spaced)) is None
+
+
+# --- update hooks and verification updates (TS fcd3cbf4a) -----------------------------
+
+
+def _ia(**kwargs):
+    from better_auth.adapters.memory import MemoryAdapter
+    from better_auth.internal_adapter import InternalAdapter
+    from better_auth.schema import CORE_SCHEMA
+
+    adapter = MemoryAdapter()
+    adapter.init(CORE_SCHEMA)
+    return InternalAdapter(adapter, **kwargs)
+
+
+def _in_a_minute():
+    from datetime import datetime, timedelta, timezone
+
+    return datetime.now(timezone.utc) + timedelta(minutes=1)
+
+
+async def test_update_after_hooks_do_not_run_when_no_row_matched():
+    seen: list = []
+    ia = _ia(database_hooks={"user": {"update": {"after": seen.append}}})
+    assert await ia.update_user("missing", {"name": "X"}) is None
+    assert seen == []
+
+
+async def test_update_verification_returns_none_when_the_value_is_gone_or_vetoed():
+    from better_auth.secondary_storage import MemorySecondaryStorage
+
+    # secondary storage only: no stored value
+    ia = _ia(secondary_storage=MemorySecondaryStorage())
+    assert await ia.update_verification_by_identifier("nope", {"value": "x"}) is None
+    # a verification.update.before veto, in each storage layout
+    veto = {"verification": {"update": {"before": lambda data: False}}}
+    for kwargs in (
+        {},
+        {"secondary_storage": MemorySecondaryStorage()},
+        {"secondary_storage": MemorySecondaryStorage(), "verification_store_in_database": True},
+    ):
+        ia = _ia(database_hooks=veto, **kwargs)
+        await ia.create_verification_value(
+            {"identifier": "id1", "value": "old", "expiresAt": _in_a_minute()}
+        )
+        assert await ia.update_verification_by_identifier("id1", {"value": "new"}) is None, kwargs
+        row = await ia.find_verification_value("id1")
+        assert row is not None and row["value"] == "old", kwargs
+
+
+async def test_update_verification_runs_update_hooks_on_secondary_storage():
+    from better_auth.secondary_storage import MemorySecondaryStorage
+
+    seen: list = []
+    hooks = {
+        "verification": {
+            "update": {
+                "before": lambda data: {"data": {"value": "hooked"}},
+                "after": seen.append,
+            }
+        }
+    }
+    ia = _ia(database_hooks=hooks, secondary_storage=MemorySecondaryStorage())
+    await ia.create_verification_value(
+        {"identifier": "id1", "value": "old", "expiresAt": _in_a_minute()}
+    )
+    updated = await ia.update_verification_by_identifier("id1", {"value": "new"})
+    assert updated is not None and updated["value"] == "hooked"
+    assert len(seen) == 1 and seen[0]["value"] == "hooked"
+    row = await ia.find_verification_value("id1")
+    assert row is not None and row["value"] == "hooked"
+
+
+async def test_update_verification_changes_the_cache_only_after_the_database():
+    from better_auth.adapters.base import Where
+    from better_auth.secondary_storage import MemorySecondaryStorage
+
+    ss = MemorySecondaryStorage()
+    ia = _ia(secondary_storage=ss, verification_store_in_database=True)
+    await ia.create_verification_value(
+        {"identifier": "id1", "value": "old", "expiresAt": _in_a_minute()}
+    )
+    await ia.adapter.delete_many("verification", [Where("identifier", "id1")])
+    assert await ia.update_verification_by_identifier("id1", {"value": "new"}) is None
+    cached = await ss.get("verification:id1")
+    assert cached is not None and '"value":"old"' in cached
+
+
+# --- after-commit work: one raising hook no longer skips the rest (55513e853, 47a77c0fd)
+
+
+async def _user_with_cached_session(ia):
+    user = await ia.create_user({"name": "Ada", "email": "ada@x.com"}, force_allow_id=True)
+    assert user is not None
+    session = await ia.create_session(user["id"])
+    assert session is not None
+    return user, session
+
+
+def _raise(*_):
+    raise RuntimeError("after hook failed")
+
+
+async def test_a_raising_after_hook_does_not_keep_cached_sessions_on_delete_user():
+    import pytest
+
+    from better_auth.secondary_storage import MemorySecondaryStorage
+
+    ss = MemorySecondaryStorage()
+    hooks = {"user": {"delete": {"after": _raise}}}
+    ia = _ia(secondary_storage=ss, store_session_in_database=True, database_hooks=hooks)
+    user, session = await _user_with_cached_session(ia)
+    with pytest.raises(RuntimeError, match="after hook failed"):
+        await ia.delete_user(user["id"])
+    assert await ss.get(session["token"]) is None
+
+
+async def test_a_raising_session_after_hook_does_not_keep_cached_sessions():
+    import pytest
+
+    from better_auth.secondary_storage import MemorySecondaryStorage
+
+    ss = MemorySecondaryStorage()
+    hooks = {"session": {"delete": {"after": _raise}}}
+    ia = _ia(secondary_storage=ss, store_session_in_database=True, database_hooks=hooks)
+    user, session = await _user_with_cached_session(ia)
+    with pytest.raises(RuntimeError, match="after hook failed"):
+        await ia.delete_user_sessions(user["id"])
+    assert await ss.get(session["token"]) is None
+
+
+async def test_after_commit_failures_raise_the_first_and_log_the_rest(caplog):
+    import pytest
+
+    calls: list[str] = []
+
+    def first(row):
+        calls.append("first")
+        raise RuntimeError("first")
+
+    def second(row):
+        calls.append("second")
+        raise RuntimeError("second")
+
+    async def handled():
+        second(None)
+
+    ia = _ia(database_hooks=[{"user": {"create": {"after": first}}}])
+
+    async def work(tx):
+        await tx.create_user({"name": "A", "email": "a@x.com"})
+        # handled work (the cached-session revocation kind) still runs after a failure
+        await tx._after_commit(handled, handled=True)
+
+    with caplog.at_level("ERROR", logger="better_auth"), pytest.raises(RuntimeError, match="first"):
+        await ia.transaction(work)
+    assert calls == ["first", "second"]
+    assert "Failed to run an after-commit hook" in caplog.text

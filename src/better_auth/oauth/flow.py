@@ -799,7 +799,8 @@ async def _dispatch_verification_email(
     # runs); expose a public queue method if a second caller needs one.
     queue = ctx.internal._after_queue
     if defer and queue is not None:
-        queue.append(lambda: _dispatch_verification_email(ctx, user, callback_url))
+        # handled: the send logs its own failure, so it runs after a failed hook too
+        queue.append((lambda: _dispatch_verification_email(ctx, user, callback_url), True))
         return
     try:
         token = sign_email_verification_token(
