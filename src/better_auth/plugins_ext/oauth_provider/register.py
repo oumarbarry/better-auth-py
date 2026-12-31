@@ -1035,6 +1035,21 @@ async def register_endpoint(ctx: Ctx, opts: Any) -> AuthResponse:
             body={"error_description": "Authentication required for client registration"},
             headers=[("WWW-Authenticate", "Bearer"), *NO_STORE_HEADERS],
         )
+    # TS register.ts:343 (906c32f4b): RFC 7591 §3.2.1 lets the server replace requested
+    # metadata, so register the supported grants instead of refusing the request (MCP
+    # connectors send one grant union to every server).
+    requested_grants = body.get("grant_types")
+    if requested_grants:
+        supported = set(get_supported_grant_types(opts))
+        kept = [g for g in requested_grants if g in supported]
+        if not kept:
+            raise _invalid_metadata(
+                f"no mutually supported grant_type among {', '.join(requested_grants)}"
+            )
+        body["grant_types"] = kept
+        if "authorization_code" in requested_grants and "authorization_code" not in kept:
+            # ``code`` goes with authorization_code; the defaults derive it from the grants.
+            body.pop("response_types", None)
     anonymous = not session and token_authorization is None
     if anonymous and "client_credentials" in (body.get("grant_types") or []):
         raise _invalid_metadata("client_credentials grant requires authenticated registration")

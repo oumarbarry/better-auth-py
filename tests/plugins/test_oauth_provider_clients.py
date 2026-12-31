@@ -120,14 +120,16 @@ async def test_dcr_rejects_skip_consent_and_unsupported_grants():
             "error": "invalid_client_metadata",
             "error_description": "skip_consent must be a never",
         }
+        # 906c32f4b: unsupported grants are dropped; only no mutual grant is refused.
         grant = await register(
-            client,
-            redirect_uris=[RP],
-            grant_types=["authorization_code", "urn:ietf:params:oauth:grant-type:jwt-bearer"],
+            client, redirect_uris=[RP], grant_types=["urn:ietf:params:oauth:grant-type:jwt-bearer"]
         )
-        assert grant.json()["error_description"] == (
-            "unsupported grant_type urn:ietf:params:oauth:grant-type:jwt-bearer"
-        )
+        assert grant.json() == {
+            "error": "invalid_client_metadata",
+            "error_description": (
+                "no mutually supported grant_type among urn:ietf:params:oauth:grant-type:jwt-bearer"
+            ),
+        }
         empty = await register(client, redirect_uris=[RP], grant_types=[])
         assert empty.json()["error"] == "invalid_client_metadata"
 

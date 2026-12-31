@@ -160,7 +160,10 @@ server-side `admin_create_client` method. The body uses RFC 7591 names:
 | `client_name`, `client_uri`, `logo_uri`, `contacts`, `tos_uri`, `policy_uri`, `software_id`, `software_version`, `software_statement` | Display and software metadata. |
 
 `/oauth2/register` also accepts `subject_type`, `resources` and
-`skip_consent`. The admin method also accepts `client_credentials_scopes`,
+`skip_consent`. It keeps the requested `grant_types` this server supports
+and drops the rest (the response lists what was kept); it refuses the
+request only when none is supported. Client creation and updates still
+refuse an unsupported grant. The admin method also accepts `client_credentials_scopes`,
 `client_secret_expires_at`, `skip_consent`, `enable_end_session`,
 `require_pkce`, `subject_type`, `metadata` and `resources` (each one must
 exist and pass `resource_privileges` for the `link` action). The admin

@@ -633,3 +633,52 @@ async def test_narrowed_device_poll_keeps_approved_resources_refreshable():
             headers=FORM,
         )
         assert refreshed.status_code == 200, refreshed.text
+
+
+# --- 906c32f4b dynamic registration keeps the supported grants ----------------------------
+
+JWT_BEARER = "urn:ietf:params:oauth:grant-type:jwt-bearer"
+
+
+async def test_dcr_drops_unsupported_grants_and_returns_the_kept_ones():
+    auth = clients_auth()
+    async with make_test_client(auth) as client:
+        await sign_up(client)
+        res = await register(
+            client,
+            redirect_uris=[RP],
+            grant_types=["authorization_code", "refresh_token", JWT_BEARER],
+            response_types=["code"],
+        )
+        assert res.status_code == 201, res.text
+        assert res.json()["grant_types"] == ["authorization_code", "refresh_token"]
+        assert res.json()["response_types"] == ["code"]
+        # Admin creation stays strict.
+        strict = await client.post(
+            "/api/auth/oauth2/create-client",
+            json={"redirect_uris": [RP], "grant_types": ["authorization_code", JWT_BEARER]},
+        )
+        assert strict.status_code == 400
+        assert strict.json()["error_description"] == f"unsupported grant_type {JWT_BEARER}"
+
+
+async def test_dcr_drops_code_with_a_dropped_authorization_code_grant():
+    auth = clients_auth(grant_types=["client_credentials"])
+    async with make_test_client(auth) as client:
+        await sign_up(client)
+        res = await register(
+            client,
+            grant_types=["authorization_code", "client_credentials"],
+            response_types=["code"],
+        )
+        assert res.status_code == 201, res.text
+        assert res.json()["grant_types"] == ["client_credentials"]
+        assert not res.json().get("response_types")
+
+    # Anonymous registration is judged on the kept grants.
+    auth = clients_auth(allow_unauthenticated_client_registration=True)
+    async with make_test_client(auth) as client:
+        res = await register(
+            client, redirect_uris=[RP], grant_types=["authorization_code", JWT_BEARER]
+        )
+        assert res.status_code == 201, res.text
