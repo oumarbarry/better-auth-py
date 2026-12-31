@@ -61,6 +61,7 @@ ADMIN_ERROR_CODES: dict[str, str] = {
     "NO_DATA_TO_UPDATE": "No data to update",
     "YOU_ARE_NOT_ALLOWED_TO_UPDATE_USERS": "You are not allowed to update users",
     "YOU_CANNOT_REMOVE_YOURSELF": "You cannot remove yourself",
+    "USER_ID_CANNOT_BE_UPDATED": "User id cannot be updated",
     "YOU_ARE_NOT_ALLOWED_TO_SET_NON_EXISTENT_VALUE": (
         "You are not allowed to set a non-existent role value"
     ),
@@ -405,6 +406,8 @@ class AdminPlugin(Plugin):
             raise _err(400, "NO_DATA_TO_UPDATE")
         if "password" in data:
             raise _err(400, "PASSWORD_CANNOT_BE_UPDATED_VIA_UPDATE_USER")
+        if "id" in data:  # the primary key, and the identity admin_user_ids checks (3f1719302)
+            raise _err(400, "USER_ID_CANNOT_BE_UPDATED")
 
         user_id = str(body["userId"])
 
@@ -667,8 +670,10 @@ class AdminPlugin(Plugin):
         self._require(
             session, {"session": ["revoke"]}, "YOU_ARE_NOT_ALLOWED_TO_REVOKE_USERS_SESSIONS"
         )
-        await ctx.internal.delete_session(ctx.body()["sessionToken"])
-        return AuthResponse(body={"success": True})
+        token = ctx.body()["sessionToken"]
+        await ctx.internal.delete_session(token)
+        # a vetoed delete leaves the session alive: say so (7e229f009)
+        return AuthResponse(body={"success": await ctx.internal.find_session(token) is None})
 
     async def _revoke_user_sessions(self, ctx: Ctx) -> AuthResponse:
         session = await self._admin_session(ctx)
@@ -686,8 +691,11 @@ class AdminPlugin(Plugin):
             raise _err(400, "YOU_CANNOT_REMOVE_YOURSELF")
         if await ctx.adapter.find_one("user", [Where("id", user_id)]) is None:
             raise _not_found()
+        await ctx.internal.delete_user(user_id, ctx=ctx)  # cascades sessions + accounts
+        if await ctx.adapter.find_one("user", [Where("id", user_id)]) is not None:
+            # a vetoed delete keeps the user and their sessions (7e229f009)
+            raise APIError(400, "FAILED_TO_DELETE_USER", "Failed to delete user")
         await ctx.internal.delete_user_sessions(user_id)
-        await ctx.internal.delete_user(user_id)  # cascades sessions + accounts
         return AuthResponse(body={"success": True})
 
     async def _set_user_password(self, ctx: Ctx) -> AuthResponse:
