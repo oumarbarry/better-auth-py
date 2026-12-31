@@ -1633,3 +1633,35 @@ async def test_a_non_unique_error_echoing_duplicate_is_not_a_duplicate():
     _raise_on_create(a, "oauthResource", _DriverError("null in duplicate-name", pgcode="23502"))
     with pytest.raises(_DriverError):
         await a.create({"identifier": "https://api.example.com/duplicate"})
+
+
+# --- bde96d18d a vetoed authorization code is never handed out ------------------------------
+
+
+async def test_a_vetoed_authorization_code_redirects_with_server_error():
+    from urllib.parse import parse_qs, urlsplit
+
+    from test_oauth_provider_authorize import CONSENT, ORIGIN
+
+    from better_auth.plugins_ext.jwt import JWTPlugin
+    from better_auth.plugins_ext.oauth_provider import OAuthProviderPlugin
+    from conftest import make_auth
+
+    async def veto(verification, ctx=None):
+        return not str(verification.get("value", "")).startswith('{"type":"authorization_code"')
+
+    auth = make_auth(
+        base_url=ORIGIN,
+        plugins=[JWTPlugin(), OAuthProviderPlugin(login_page=LOGIN, consent_page=CONSENT)],
+        database_hooks={"verification": {"create": {"before": veto}}},
+    )
+    await seed_client(auth, skipConsent=True)
+    async with make_client(auth) as client:
+        await sign_up(client)
+        loc = loc_of(await client.get(authorize_url(scope="openid", state="s1")))
+    assert loc.startswith("https://app.example.com/cb?")
+    query = parse_qs(urlsplit(loc).query)
+    assert "code" not in query
+    assert query["error"] == ["server_error"]
+    assert query["error_description"] == ["unable to issue an authorization code"]
+    assert query["state"] == ["s1"]

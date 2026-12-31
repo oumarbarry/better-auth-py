@@ -213,7 +213,7 @@ async def redirect_with_authorization_code(
         },
         separators=(",", ":"),
     )
-    await ctx.internal.create_verification_value(
+    stored = await ctx.internal.create_verification_value(
         {
             "identifier": await store_token(opts.store_tokens, code, "authorization_code"),
             "value": value,
@@ -222,6 +222,18 @@ async def redirect_with_authorization_code(
             "expiresAt": datetime.fromtimestamp(exp, tz=timezone.utc),
         }
     )
+    # A verification.create.before hook can veto the code (TS authorize.ts:1089, bde96d18d).
+    if not stored:
+        return handle_redirect(
+            ctx,
+            format_error_url(
+                query["redirect_uri"],
+                "server_error",
+                "unable to issue an authorization code",
+                query.get("state"),
+                get_issuer(ctx, opts),
+            ),
+        )
 
     params: Pairs = [("code", code)]
     if query.get("state"):
