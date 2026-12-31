@@ -842,6 +842,33 @@ async def test_colliding_generators_retry_then_fail_with_server_error():
     assert DeviceAuthorizationError(400, "x", "y").to_response().status == 400
 
 
+async def test_other_driver_errors_are_not_retried_as_collisions():
+    # TS 23adcb11d: an error with a non-unique driver code is never read from its message.
+    class NotNullError(Exception):
+        pgcode = "23502"
+
+    class FailingAdapter(MemoryAdapter):
+        async def create(self, model, data, **kwargs):
+            if model == "deviceCode":
+                raise NotNullError('null value violates "duplicate key" check')
+            return await super().create(model, data, **kwargs)
+
+    calls: list[int] = []
+
+    def device_code():
+        calls.append(1)
+        return f"code-{len(calls)}"
+
+    auth = make_auth(
+        adapter=FailingAdapter(),
+        plugins=[DeviceAuthorizationPlugin(generate_device_code=device_code)],
+    )
+    async with make_client(auth) as client:
+        res = await client.post("/api/auth/device/code", json={"client_id": "test-client"})
+        assert res.status_code == 500
+    assert len(calls) == 1
+
+
 async def test_verification_normalizes_default_user_codes():
     async with make_client(device_auth()) as client:
         code = await _request_code(client)
