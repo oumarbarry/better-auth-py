@@ -812,3 +812,35 @@ async def test_end_session_refuses_an_insecure_post_logout_redirect_uri():
         )
     assert res.status_code == 400
     assert res.json() == {"error": "invalid_request", "error_description": INSECURE}
+
+
+# --- b0f795a0b an unprefixed client secret gets the standard invalid_client answer --------
+
+
+async def test_unprefixed_secret_is_a_standard_invalid_client():
+    from test_oauth_provider_core import basic, client_for, seed, token
+    from test_oauth_provider_core import provider_auth as core_auth
+
+    auth = core_auth(prefix={"clientSecret": "cs_"})
+    await seed(auth, tokenEndpointAuthMethod="client_secret_basic")
+    await seed(auth, client_id="post-client", tokenEndpointAuthMethod="client_secret_post")
+    async with client_for(auth) as c:
+        res = await token(
+            c,
+            {"authorization": basic("client-1", "cs-secret-value")},
+            grant_type="client_credentials",
+        )
+        assert res.status_code == 401
+        assert res.headers["www-authenticate"].startswith("Basic")
+        assert res.json() == {
+            "error": "invalid_client",
+            "error_description": "invalid client_secret",
+        }
+        res = await token(
+            c,
+            grant_type="client_credentials",
+            client_id="post-client",
+            client_secret="cs-secret-value",
+        )
+        assert res.status_code == 400
+        assert "www-authenticate" not in res.headers

@@ -598,16 +598,15 @@ async def verify_client_secret(
 ) -> bool:
     """Constant-time verify a presented secret against the stored value — TS
     ``verifyStoredClientSecret`` (utils/index.ts:237). Strips ``prefix.clientSecret`` first
-    (never stored); a present-but-mismatched prefix is a hard reject. ``"encrypted"`` decrypts
+    (never stored); a missing prefix fails like a wrong secret (b0f795a0b). ``"encrypted"`` decrypts
     then constant-time compares, swallowing decrypt errors as ``False`` (matching the TS
     try/catch); a custom ``{"decrypt": fn}`` compares without the catch."""
     method = getattr(opts, "store_client_secret", None) or "hashed"
     prefix = _client_secret_prefix(opts)
     if provided and prefix:
-        if provided.startswith(prefix):
-            provided = provided[len(prefix) :]
-        else:
-            raise OAuthError(401, "invalid_client", "invalid client_secret")
+        if not provided.startswith(prefix):
+            return False
+        provided = provided[len(prefix) :]
 
     if method == "hashed":
         if not provided:

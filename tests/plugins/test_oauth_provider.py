@@ -101,12 +101,10 @@ async def test_secret_prefix_stripped_before_verify():
 
 
 async def test_secret_wrong_prefix_rejected():
-    from better_auth.plugins_ext.oauth_provider.utils import OAuthError
-
     opts = OAuthProviderPlugin(prefix={"clientSecret": "ba_"})
     stored = await store_client_secret(opts, "raw-secret")
-    with pytest.raises(OAuthError):
-        await verify_client_secret(opts, stored, "raw-secret")
+    # b0f795a0b: a missing prefix fails like a wrong secret, so callers answer invalid_client.
+    assert await verify_client_secret(opts, stored, "raw-secret") is False
 
 
 def test_basic_to_client_credentials_decodes():
