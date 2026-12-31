@@ -1313,3 +1313,44 @@ async def test_a_failed_refresh_serves_the_set_a_concurrent_refresh_stored(
 
     monkeypatch.setattr(ca, "_load_jwks", failing_load)
     assert await ca._fetch_client_jwks(None, {"jwksUri": JWKS_URI}) == {"keys": ["fresh"]}
+
+
+# --- 929e29f89 a signed query survives one URL decode -------------------------------------
+
+
+def _signed_query_with_plus():
+    import time
+    from urllib.parse import parse_qsl
+
+    from better_auth.plugins_ext.oauth_provider.utils import sign_oauth_query
+
+    for n in range(200):
+        query = sign_oauth_query(
+            [("client_id", f"c{n}")],
+            "s3cret",
+            exp=int(time.time()) + 60,
+            issued_at_ms=int(time.time() * 1000),
+        )
+        sig = dict(parse_qsl(query))["sig"]
+        if "+" in sig and "/" in sig:
+            return query, sig
+    raise AssertionError("no signature with + and / found")
+
+
+@pytest.mark.parametrize("form", ["decoded", "base64url"])
+def test_signed_query_sig_matches_after_one_decode_or_in_base64url(form):
+    from urllib.parse import quote, unquote_plus
+
+    from better_auth.plugins_ext.oauth_provider.utils import verify_oauth_query_params
+
+    query, sig = _signed_query_with_plus()
+    assert verify_oauth_query_params(query, "s3cret")
+    encoded_sig = quote(sig, safe="")
+    if form == "decoded":
+        # A proxy decoded the query once: "+" now reads as a space.
+        tampered = query.replace(encoded_sig, quote(unquote_plus(sig), safe=""))
+    else:
+        tampered = query.replace(encoded_sig, sig.rstrip("=").replace("+", "-").replace("/", "_"))
+    assert tampered != query
+    assert verify_oauth_query_params(tampered, "s3cret")
+    assert not verify_oauth_query_params(tampered.replace("c", "d", 1), "s3cret")

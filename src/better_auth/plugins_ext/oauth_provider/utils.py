@@ -185,9 +185,16 @@ def sign_oauth_query(
     return urlencode(params, quote_via=quote_plus)
 
 
+def _to_base64url(value: str) -> str:
+    """TS ``toBase64Url`` (929e29f89); ``rstrip`` stays linear on a long run of ``=``."""
+    return value.rstrip("=").replace("+", "-").replace("/", "_")
+
+
 def verify_oauth_query_params(oauth_query: str, secret: str | list[str]) -> bool:
     """Verify a signed query — TS ``verifyOAuthQueryParams``: exactly one ``sig``, constant-time
-    match over the canonicalized remainder, and ``exp`` not in the past."""
+    match over the canonicalized remainder, and ``exp`` not in the past. A ``+`` that one URL
+    decode turned into a space is restored, and both sides compare in base64url, so either
+    alphabet matches (929e29f89)."""
     pairs = parse_query(oauth_query)
     sigs = [v for k, v in pairs if k == "sig"]
     exp_raw = next((v for k, v in pairs if k == "exp"), None)
@@ -202,7 +209,13 @@ def verify_oauth_query_params(oauth_query: str, secret: str | list[str]) -> bool
     return (
         len(sigs) == 1
         and bool(sigs[0])
-        and any(constant_time_equal(sigs[0], make_signature(canonical, key)) for key in secrets)
+        and any(
+            constant_time_equal(
+                _to_base64url(sigs[0].replace(" ", "+")),
+                _to_base64url(make_signature(canonical, key)),
+            )
+            for key in secrets
+        )
         and exp_ms >= now_ms
     )
 
