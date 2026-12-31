@@ -71,5 +71,11 @@ auth = BetterAuth(
 - `/passkey/verify-registration` accepts `createSession: true` to sign the
   user in right after the passkey is saved. The response is then the passkey
   row plus `session` and `user`, and the session cookie is set.
+- `registration={"supported_algorithm_ids": [-7, -257]}` picks the COSE
+  algorithms offered for new passkeys, most preferred first, and refuses a
+  new passkey that uses any other one. Without it, new passkeys can use
+  EdDSA (-8), ES256 (-7) or RS256 (-257). ES384 (-35) is not supported yet.
+  An empty list, a repeated id or an unknown id raises `BetterAuthError` at
+  startup.
 - Importing `better_auth.plugins_ext` without the `passkey` extra installed
   raises `ModuleNotFoundError`.

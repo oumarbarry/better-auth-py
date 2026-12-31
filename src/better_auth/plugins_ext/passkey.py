@@ -84,7 +84,7 @@ from ..origin import resolve_trusted_origins
 from ..plugins import Plugin
 from ..schema import Field, Reference, Schema
 from ..session import build_cookie, cookie_name, create_session
-from ..types import APIError, AuthResponse, Ctx
+from ..types import APIError, AuthResponse, BetterAuthError, Ctx
 
 logger = logging.getLogger("better_auth")
 
@@ -95,6 +95,31 @@ _SUPPORTED_ALGS = [
     COSEAlgorithmIdentifier.ECDSA_SHA_256,  # -7
     COSEAlgorithmIdentifier.RSASSA_PKCS1_v1_5_SHA_256,  # -257
 ]
+# What registration.supportedAlgorithmIDs may list (index.ts:39). ponytail: TS also accepts
+# ES384 (-35); py_webauthn cannot verify it, so it is refused here until py_webauthn can.
+_VERIFIABLE_ALGS = [-8, -7, -36, -37, -38, -39, -257, -258, -259, -65535]
+
+
+def _supported_algorithm_ids(ids: list[int] | None) -> list[COSEAlgorithmIdentifier]:
+    """registration.supportedAlgorithmIDs, checked at setup (index.ts:45 assertSupportedAlgorithmIDs):
+    with attestation "none" an algorithm the verifier cannot handle would store passkeys that
+    can never sign in."""
+    if ids is None:
+        return _SUPPORTED_ALGS
+    unsupported = [i for i in ids if i not in _VERIFIABLE_ALGS]
+    if not ids or unsupported:
+        extra = f"; unsupported: {', '.join(map(str, unsupported))}" if unsupported else ""
+        raise BetterAuthError(
+            "passkey: registration.supportedAlgorithmIDs must list one or more of "
+            f"{', '.join(map(str, _VERIFIABLE_ALGS))}{extra}"
+        )
+    if len(set(ids)) != len(ids):
+        raise BetterAuthError(
+            "passkey: registration.supportedAlgorithmIDs must not repeat an algorithm"
+        )
+    return [COSEAlgorithmIdentifier(i) for i in ids]
+
+
 _DEVICE_TYPE_MAP = {"single_device": "singleDevice", "multi_device": "multiDevice"}
 _SELECTION_ENUMS: dict[str, type[Enum]] = {
     "resident_key": ResidentKeyRequirement,
@@ -217,6 +242,7 @@ class PasskeyPlugin(Plugin):
         self.resolve_user: Callable[..., Any] | None = reg.get("resolve_user")
         self.reg_after_verification: Callable[..., Any] | None = reg.get("after_verification")
         self.reg_extensions = reg.get("extensions")
+        self.supported_algs = _supported_algorithm_ids(reg.get("supported_algorithm_ids"))
         auth = authentication or {}
         self.auth_after_verification: Callable[..., Any] | None = auth.get("after_verification")
         self.auth_extensions = auth.get("extensions")
@@ -434,7 +460,7 @@ class PasskeyPlugin(Plugin):
             user_display_name=user.get("displayName") or user["name"] or user["id"],
             authenticator_selection=AuthenticatorSelectionCriteria(**selection),
             exclude_credentials=self._exclude_or_allow(user_passkeys),
-            supported_pub_key_algs=_SUPPORTED_ALGS,
+            supported_pub_key_algs=self.supported_algs,
         )
         wire = options_to_json_dict(options)
         if extensions is not None:
@@ -530,6 +556,7 @@ class PasskeyPlugin(Plugin):
                 expected_origin=origin,
                 expected_rp_id=self._rp_id(ctx),
                 require_user_verification=self._user_verification() == "required",
+                supported_pub_key_algs=self.supported_algs,
             )
             resolved_user = {
                 "id": user_data["id"],
