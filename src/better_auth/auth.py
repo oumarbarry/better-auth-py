@@ -256,6 +256,7 @@ class BetterAuth:
             session_expires_in=self.session_options.expires_in,
             verification_store_identifier=self.verification.store_identifier,
             verification_store_in_database=self.verification.store_in_database,
+            verification_disable_cleanup=self.verification.disable_cleanup,
             validate_user_info=self.user.validate_user_info,
         )
 

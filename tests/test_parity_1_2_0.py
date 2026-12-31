@@ -570,3 +570,40 @@ async def test_a_raising_sign_up_verification_email_is_logged_and_the_sign_up_ke
     assert r.status_code == 200, r.text
     assert "mail server down" in caplog.text
     assert await auth.internal.find_user_by_email(SIGNUP["email"]) is not None
+
+
+# --- expired verification rows are swept, at most once a minute (TS b77e78341) ----------
+
+
+async def test_expired_verification_rows_are_swept_at_most_once_a_minute():
+    from datetime import datetime, timedelta, timezone
+
+    ia = _ia()
+    past = datetime.now(timezone.utc) - timedelta(minutes=1)
+    for identifier in ("a", "b"):
+        await ia.create_verification_value(
+            {"identifier": identifier, "value": "v", "expiresAt": past}
+        )
+    await ia.create_verification_value(
+        {"identifier": "live", "value": "v", "expiresAt": _in_a_minute()}
+    )
+    assert await ia.find_verification_value("live") is not None  # the sweep runs here
+    assert await ia.adapter.count("verification") == 1
+    for identifier in ("a", "b"):
+        await ia.create_verification_value(
+            {"identifier": identifier, "value": "v", "expiresAt": past}
+        )
+    found = await ia.find_verification_value("a")  # within the minute: only "a" goes
+    assert found is not None and found["identifier"] == "a"
+    assert await ia.find_verification_value("a") is None
+    assert {r["identifier"] for r in await ia.adapter.find_many("verification")} == {"b", "live"}
+
+
+async def test_disable_cleanup_keeps_expired_verification_rows():
+    from datetime import datetime, timedelta, timezone
+
+    ia = _ia(verification_disable_cleanup=True)
+    past = datetime.now(timezone.utc) - timedelta(minutes=1)
+    await ia.create_verification_value({"identifier": "a", "value": "v", "expiresAt": past})
+    await ia.find_verification_value("a")
+    assert await ia.adapter.count("verification") == 1

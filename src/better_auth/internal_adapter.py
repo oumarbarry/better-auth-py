@@ -280,14 +280,12 @@ class VerificationOptions:
     """``options.verification`` (TS init-options.ts:1193). ``store_identifier`` is
     ``"plain"``/``"hashed"``/``{"hash": fn}`` or ``{"default": ..., "overrides": {prefix: ...}}``;
     ``store_in_database`` keeps the DB copy alongside a configured secondary store.
-
-    ponytail: no ``disable_cleanup`` field — this port's ``find_verification_value``
-    never ran the expired-row sweep that TS's ``disableCleanup`` toggles, so there is
-    nothing to disable. Add it here (and the sweep in find) together if that lands.
+    ``disable_cleanup`` stops ``find_verification_value`` from deleting expired rows.
     """
 
     store_identifier: Any = None
     store_in_database: bool = False
+    disable_cleanup: bool = False
 
 
 class InternalAdapter:
@@ -303,6 +301,7 @@ class InternalAdapter:
         verification_store_identifier: Any = None,
         verification_store_in_database: bool = False,
         validate_user_info: Callable[..., Any] | None = None,
+        verification_disable_cleanup: bool = False,
     ) -> None:
         self.adapter = adapter
         #: ``options.user.validateUserInfo``: when set, ``create_user`` gates on it
@@ -321,6 +320,11 @@ class InternalAdapter:
         #: ``options.verification.storeInDatabase`` — keep the DB copy even when a
         #: secondary store is configured (default: secondary-only).
         self.verification_store_in_database = verification_store_in_database
+        #: ``options.verification.disableCleanup``
+        self.verification_disable_cleanup = verification_disable_cleanup
+        #: when the next expired-verification sweep may run (epoch ms), shared with
+        #: transaction copies (TS ``nextVerificationCleanupAt``, b77e78341)
+        self._verification_cleanup = {"next": 0.0}
         #: names this adapter (and its transaction copies) in ``_AFTER_QUEUE``
         self._queue_owner: object = self
         #: per-identifier locks serializing consume_verification_value (TS consume lock);
@@ -543,7 +547,9 @@ class InternalAdapter:
                 sessions_in_secondary_storage=self._session_storage is not None,
                 verification_store_identifier=self.verification_store_identifier,
                 verification_store_in_database=self.verification_store_in_database,
+                verification_disable_cleanup=self.verification_disable_cleanup,
             )
+            tx._verification_cleanup = self._verification_cleanup
             tx.hooks = self.hooks
             tx.validate_user_info = self.validate_user_info
             tx._queue_owner = self._queue_owner
@@ -878,7 +884,22 @@ class InternalAdapter:
                 sort_by={"field": "createdAt", "direction": "desc"},
                 limit=1,
             )
-        return rows[0] if rows else None
+        found = rows[0] if rows else None
+        if self.verification_disable_cleanup:
+            return found
+        # TS b77e78341 findVerificationValue: sweep expired rows at most once a minute
+        # (readers check expiresAt themselves); in between, a found expired row takes
+        # every expired row of its identifier with it.
+        now_ms = _now_ms()
+        expired = Where("expiresAt", _now(), "lt")
+        if now_ms >= self._verification_cleanup["next"]:
+            self._verification_cleanup["next"] = now_ms + 60_000
+            await self._delete_many("verification", [expired])
+        elif found and _expires_ms(found["expiresAt"]) < now_ms:
+            await self._delete_many(
+                "verification", [Where("identifier", found["identifier"]), expired]
+            )
+        return found
 
     async def delete_verification_value(self, verification_id: str) -> None:
         await self._delete("verification", [Where("id", verification_id)])

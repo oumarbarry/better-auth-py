@@ -433,7 +433,11 @@ See the [plugin reference](/plugins/) for all 27.
 | `on_api_error` | `None` | `OnAPIError(throw=..., on_error=..., error_url=...)` |
 | `http_client` | `None` | Bring your own `httpx.AsyncClient` for outbound OAuth calls |
 | `trusted_proxy_headers` | `False` | Reads host and protocol from `X-Forwarded-*` headers ([above](#trusted-proxy-headers)) |
-| `verification` | `None` | `VerificationOptions(store_identifier=..., store_in_database=...)` |
+| `verification` | `None` | `VerificationOptions(store_identifier=..., store_in_database=..., disable_cleanup=...)` |
+
+Expired rows of the `verification` table are deleted as lookups run, at most
+once a minute per server process. Pass `disable_cleanup=True` to keep them, for
+example when a scheduled job of your own prunes the table.
 
 ## A realistic production configuration
 
