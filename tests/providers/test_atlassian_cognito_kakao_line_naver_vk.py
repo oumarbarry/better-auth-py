@@ -103,9 +103,62 @@ def test_kakao_authorization_url():
     p = Kakao(client_id="c")
     q = authz_query(p)
     assert q["scope"] == ["account_email profile_image profile_nickname"]
-    assert "code_challenge" not in q  # no PKCE
+    assert q["code_challenge_method"] == ["S256"]  # TS 836b13e6d: PKCE
     assert p.authorization_endpoint == "https://kauth.kakao.com/oauth/authorize"
     assert p.token_endpoint == "https://kauth.kakao.com/oauth/token"
+
+
+async def test_kakao_exchange_sends_the_code_verifier():
+    seen: dict = {}
+
+    def handler(request):
+        seen.update(parse_qs(request.content.decode()))
+        return httpx.Response(200, json={"access_token": "t"})
+
+    await Kakao(client_id="c", client_secret="s").exchange(
+        mock_http(handler), code="code", redirect_uri="http://app/cb", code_verifier="v" * 43
+    )
+    assert seen["code_verifier"] == ["v" * 43]
+
+
+async def test_kakao_id_token_sign_in():
+    # TS de4ccfd08: RS256 tokens from kauth.kakao.com, keys from its JWKS, sub is the
+    # same id as /v2/user/me; the token carries no email verification status.
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    jwk = {**json.loads(RSAAlgorithm.to_jwk(key.public_key())), "kid": "k1", "alg": "RS256"}
+
+    def handler(request):
+        assert str(request.url) == "https://kauth.kakao.com/.well-known/jwks.json"
+        return httpx.Response(200, json={"keys": [jwk]})
+
+    now = int(time.time())
+    claims = {
+        "iss": "https://kauth.kakao.com",
+        "aud": "app-key",
+        "sub": "123456",
+        "iat": now,
+        "exp": now + 600,
+        "nickname": "Kim",
+        "picture": "https://img/k.png",
+        "email": "kim@example.com",
+    }
+    token = jwt.encode(claims, key, algorithm="RS256", headers={"kid": "k1"})
+    p = Kakao(client_id=["other", "app-key"])
+    assert p.supports_id_token
+    verified = await p.verify_id_token(mock_http(handler), token)
+    assert verified is not None
+    info = p.user_info_from_id_token(verified)
+    assert (info.id, info.name, info.email, info.image, info.email_verified) == (
+        "123456",
+        "Kim",
+        "kim@example.com",
+        "https://img/k.png",
+        False,
+    )
+    wrong_issuer = jwt.encode(
+        {**claims, "iss": "https://evil"}, key, algorithm="RS256", headers={"kid": "k1"}
+    )
+    assert await p.verify_id_token(mock_http(handler), wrong_issuer) is None
 
 
 async def test_kakao_profile_mapping_nested_envelope():
