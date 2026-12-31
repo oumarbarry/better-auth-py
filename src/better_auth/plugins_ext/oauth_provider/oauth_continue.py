@@ -54,4 +54,8 @@ async def _post_login(ctx: Ctx, authorize: Any) -> Any:
         and state.get("post_login_cleared_for_session") is not None
         and state.get("post_login_cleared_for_session") == session["session"]["id"]
     )
-    return await authorize(ctx, search_params_to_query(pairs), {"postLogin": post_login_cleared})
+    return await authorize(
+        ctx,
+        search_params_to_query(pairs),
+        {"postLogin": post_login_cleared, "isPostLoginContinuation": True},
+    )

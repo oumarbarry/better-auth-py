@@ -104,7 +104,7 @@ All options are keyword arguments of `OAuthProviderPlugin`.
 | --- | --- | --- | --- |
 | `login_page` | `str \| None` | `None` | Where an unauthenticated `/oauth2/authorize` redirects. |
 | `consent_page` | `str \| None` | `None` | Where consent is collected. |
-| `signup`, `select_account`, `post_login` | `dict \| None` | `None` | Extra screens in the authorize flow. |
+| `signup`, `select_account`, `post_login` | `dict \| None` | `None` | Extra screens in the authorize flow. `post_login["shouldRedirect"]` also receives `isContinuation`: `True` when the user comes back through `/oauth2/continue` with `postLogin`. The client sends that request, so check the session before returning `False`. |
 | `cached_trusted_clients` | `set[str] \| None` | `None` | Client ids cached in memory. They cannot be changed through the client endpoints. |
 | `request_uri_resolver` | `callable \| None` | `None` | Resolves a `request_uri` authorization parameter. |
 | `validate_redirect_uri` | `callable \| None` | `None` | `(redirect_uri, registered_uris, default_result) -> bool` (may be async) that decides whether `/oauth2/authorize` accepts a redirect URI, for example preview deployments with changing hosts. `default_result` is the built-in match. Returning `False` or raising rejects. URIs that browsers and Python could read differently (credentials, backslashes, spaces, control or non-ASCII characters, `https:` without `//` and a host) are refused before it runs. Accept only hosts you control. |

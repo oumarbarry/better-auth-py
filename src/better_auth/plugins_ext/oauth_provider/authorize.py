@@ -698,7 +698,13 @@ async def authorize_endpoint(
     if (
         not settings.get("postLogin")
         and post_login
-        and await _maybe_await(post_login["shouldRedirect"](ctx_common))
+        # TS authorize.ts:887 (0a1a87e38): True when coming back through /oauth2/continue.
+        # The client chooses to send that request, so it proves no selection.
+        and await _maybe_await(
+            post_login["shouldRedirect"](
+                {**ctx_common, "isContinuation": bool(settings.get("isPostLoginContinuation"))}
+            )
+        )
     ):
         if prompt_none:
             return _redirect_prompt_none_error(

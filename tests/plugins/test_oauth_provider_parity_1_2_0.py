@@ -339,3 +339,34 @@ async def test_dpop_htu_is_checked_against_the_public_url_behind_a_proxy():
         assert res.status_code == 400 and res.json()["error"] == "invalid_dpop_proof"
         res = await post_token(c, form, await key.proof("POST", TOKEN_URL))
         assert res.status_code == 200, res.text
+
+
+# --- 0a1a87e38 post_login isContinuation --------------------------------------------------
+
+
+async def test_post_login_should_redirect_learns_it_is_a_continuation():
+    from test_oauth_provider_consent import POSTLOGIN, signed
+    from test_oauth_provider_consent import authorize_url as consent_authorize_url
+    from test_oauth_provider_consent import make_client as consent_client
+    from test_oauth_provider_consent import provider_auth as consent_auth
+    from test_oauth_provider_consent import seed_client as consent_seed
+
+    seen = []
+
+    def should_redirect(info):
+        seen.append(info["isContinuation"])
+        return not info["isContinuation"]
+
+    auth = consent_auth(post_login={"page": POSTLOGIN, "shouldRedirect": should_redirect})
+    await consent_seed(auth, scopes=["openid"], skipConsent=True)
+    async with consent_client(auth) as client:
+        await sign_up(client)
+        res = await client.get(consent_authorize_url(scope="openid"))
+        assert res.headers["location"].startswith(POSTLOGIN)
+        res = await client.post(
+            "/api/auth/oauth2/continue",
+            json={"postLogin": True, "oauth_query": signed(scope="openid")},
+        )
+        assert res.status_code == 200, res.text
+        assert not res.json()["url"].startswith(POSTLOGIN)
+    assert seen == [False, True]
