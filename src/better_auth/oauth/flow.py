@@ -1435,10 +1435,10 @@ async def refresh_token(ctx: Ctx) -> AuthResponse:
 
     try:
         tokens = await _refresh(ctx, provider, account)
-    except OAuthFetchError:
+    except OAuthFetchError as exc:  # TS 02b3578af: keep the cause, server side only
         raise APIError(
             400, "FAILED_TO_REFRESH_ACCESS_TOKEN", "Failed to refresh access token"
-        ) from None
+        ) from exc
 
     new_refresh = _encrypt(ctx, tokens.refresh_token) if tokens.refresh_token else refresh
     # TS v1.7.6 account.ts:909-934 (97903c9cc): ``scope`` is not written, a refresh
@@ -1588,7 +1588,7 @@ async def get_access_token(ctx: Ctx) -> AuthResponse:
         raise APIError(400, "PROVIDER_NOT_SUPPORTED", f"Provider {provider_id} is not supported.")
     try:
         return AuthResponse(body=await _valid_access_token(ctx, account, provider))
-    except OAuthFetchError:
+    except OAuthFetchError as exc:  # TS 02b3578af: keep the cause, server side only
         raise APIError(
             400, "FAILED_TO_GET_ACCESS_TOKEN", "Failed to get a valid access token"
-        ) from None
+        ) from exc
