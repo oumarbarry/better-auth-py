@@ -499,6 +499,14 @@ def _read_string_claim(claims: dict[str, Any], claim: str) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
+def _read_email_claim(claims: dict[str, Any], claim: str) -> str | None:
+    """TS a878f9ab4 ``readEmailClaim``: some IdPs send a list (Azure AD B2C ``emails``);
+    the first non-empty string wins."""
+    value = claims.get(claim)
+    values = value if isinstance(value, list) else [value]
+    return next((v for v in values if isinstance(v, str) and v), None)
+
+
 def _map_claims(
     plugin: SSOPlugin, claims: dict[str, Any], mapping: dict[str, Any], subject: Any
 ) -> dict[str, Any]:
@@ -513,7 +521,7 @@ def _map_claims(
     return {
         **extra,
         "id": subject,
-        "email": _read_string_claim(claims, mapping.get("email") or "email"),
+        "email": _read_email_claim(claims, mapping.get("email") or "email"),
         "emailVerified": email_verified,
         "name": _read_string_claim(claims, mapping.get("name") or "name"),
         "image": _read_string_claim(claims, mapping.get("image") or "picture"),
@@ -748,6 +756,9 @@ async def _fetch_user_info(
         )
     except DiscoveryError as error:
         raise _OIDCRedirect("invalid_provider", error.message) from None
+    except httpx.HTTPError as error:  # TS afd7ae1a2: redirect, not a 500
+        logger.error("Error fetching user info: %s", error)
+        raise _OIDCRedirect("invalid_provider", str(error) or "userinfo_response_error") from None
     if not response.is_success:
         error = _fetch_error(response)
         raise _OIDCRedirect(

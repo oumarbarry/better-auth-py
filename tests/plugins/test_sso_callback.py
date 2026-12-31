@@ -851,3 +851,51 @@ async def test_resolve_user_rolls_back_on_sqlalchemy() -> None:
         assert await auth.adapter.find_many("session") == []
     finally:
         await engine.dispose()
+
+
+# --- v1.7.32 parity -------------------------------------------------------------------
+
+
+async def test_userinfo_network_error_redirects_with_invalid_provider() -> None:
+    # TS afd7ae1a2: a failed UserInfo request redirects instead of a 500
+    jwks, _sign = _rsa_jwks_and_signer()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/userinfo"):
+            raise httpx.ConnectError("connection refused")
+        if request.url.path.endswith("/token"):
+            return httpx.Response(200, json={"access_token": "at-1", "token_type": "bearer"})
+        return httpx.Response(200, json=jwks)
+
+    auth = make_auth(
+        plugins=[SSOPlugin()],
+        trusted_origins=[IDP],
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    async with make_client(auth) as client:
+        await seed_provider(auth, config=oidc_config(userInfoEndpoint=f"{IDP}/userinfo"))
+        state = await seed_state(auth)
+        res = await callback(client, auth, state=state)
+    assert res.status_code in (302, 307), res.text
+    query = parse_qs(urlsplit(res.headers["location"]).query)
+    assert query["error"] == ["invalid_provider"]
+    assert query["error_description"] == ["connection refused"]
+
+
+async def test_an_email_claim_sent_as_a_list_uses_its_first_address() -> None:
+    # TS a878f9ab4: Azure AD B2C sends `emails`
+    jwks, _sign = _rsa_jwks_and_signer()
+    cfg = oidc_config(userInfoEndpoint=f"{IDP}/userinfo", mapping={"email": "emails"})
+    userinfo = {"sub": "b2c-1", "emails": ["", 7, "b2c@corp.example", "other@corp.example"]}
+    auth = make_auth(
+        plugins=[SSOPlugin()],
+        trusted_origins=[IDP],
+        http_client=idp_http(jwks, userinfo=userinfo),
+    )
+    async with make_client(auth) as client:
+        await seed_provider(auth, config=cfg)
+        state = await seed_state(auth)
+        res = await callback(client, auth, state=state)
+    assert res.status_code in (302, 307), res.text
+    assert "error" not in res.headers["location"]
+    assert await auth.adapter.find_one("user", [Where("email", "b2c@corp.example")]) is not None
