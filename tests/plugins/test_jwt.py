@@ -75,12 +75,12 @@ async def test_jwks_lazily_creates_key_and_returns_public_jwk_set():
 
 
 async def test_jwks_entry_field_order_matches_ts():
-    # TS merges {alg, crv, ...JSON.parse(publicKey), kid}: alg, crv (kept in place by the
-    # publicKey spread), kty, x, kid.
+    # TS merges {alg, ...JSON.parse(publicKey), kid} (index.ts:231, e87420a8f).
     auth, _ = jwt_auth()
     async with make_client(auth) as client:
         jwks = await fetch_jwks(client)
-        assert list(jwks["keys"][0].keys()) == ["alg", "crv", "kty", "x", "kid"]
+        public_jwk = json.loads((await auth.adapter.find_many("jwks"))[0]["publicKey"])
+        assert list(jwks["keys"][0].keys()) == ["alg", *public_jwk, "kid"]
 
 
 async def test_jwks_404_when_remote_url_set():
@@ -217,13 +217,16 @@ async def test_jwks_row_storage_shape_and_private_key_codec():
     rows = await auth.adapter.find_many("jwks")
     assert len(rows) == 1
     row = rows[0]
-    # exactly the TS schema.ts columns (+ id PK); NO alg/crv/expiresAt columns persisted
+    # the TS schema.ts columns (+ id PK); no expiresAt without rotation
     assert {k for k, v in row.items() if v is not None} == {
         "id",
         "publicKey",
         "privateKey",
         "createdAt",
+        "alg",
+        "crv",
     }
+    assert (row["alg"], row["crv"]) == ("EdDSA", "Ed25519")
     assert isinstance(row["createdAt"], datetime)
     # publicKey column = JSON.stringify(publicWebKey) — a bare JWK object
     public_jwk = json.loads(row["publicKey"])
@@ -454,9 +457,9 @@ async def test_non_eddsa_alg_generates_stores_signs_and_verifies(
 
 
 def test_rsa_modulus_length_config_is_honoured():
-    # TS keyPairConfig.modulusLength (default 2048) — jose passes it to generateKeyPair.
+    # TS keyPairConfig.modulusLength (default 3072 since 6bb25a576) is passed to generateKeyPair.
     public_jwk, _private, _alg = generate_exported_key_pair({"alg": "RS256"})
-    assert len(b64url_decode_nopad(public_jwk["n"])) == 2048 // 8
+    assert len(b64url_decode_nopad(public_jwk["n"])) == 3072 // 8
     small, _p, _a = generate_exported_key_pair({"alg": "RS256", "modulusLength": 1024})
     assert len(b64url_decode_nopad(small["n"])) == 1024 // 8
 
@@ -668,3 +671,92 @@ def test_session_cookie_cache_warns_when_max_age_outlives_grace(caplog):
     with caplog.at_level("WARNING", logger="better_auth"):
         _cookie_cache_auth(grace_period=60)
     assert "exceeds the JWT plugin JWKS grace period (60s)" in caplog.text
+
+
+# --- per-key algorithm: jwks.alg / jwks.crv (TS 40614505f, e87420a8f, fb4861908, 9e4b5ceb2) ---
+
+
+@pytest.mark.parametrize(
+    ("alg", "crv"), [("EdDSA", "Ed25519"), ("ES256", "P-256"), ("ES512", "P-521"), ("PS256", None)]
+)
+async def test_new_keys_store_their_alg_and_curve(alg, crv):
+    _auth, plugin = jwt_auth(key_pair_config={"alg": alg})
+    row = await plugin._create_jwk()
+    assert (row["alg"], row["crv"]) == (alg, crv)
+
+
+async def _legacy_key(auth, alg: str) -> dict:
+    """A key row as written before the alg/crv columns existed."""
+    public_jwk, private_jwk, _ = generate_exported_key_pair({"alg": alg})
+    return await auth.adapter.create(
+        "jwks",
+        {
+            "publicKey": json.dumps(public_jwk),
+            "privateKey": encode_jwk_private_key(SECRET, private_jwk),
+            "createdAt": utcnow(),
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    ("legacy_alg", "config_alg", "expected"),
+    [
+        ("EdDSA", "ES256", "EdDSA"),
+        ("ES256", "EdDSA", "ES256"),
+        ("RS256", "PS256", "PS256"),  # an RSA key fits both: follows the config when it is RSA
+        ("RS256", "ES256", "RS256"),  # ...and RS256 otherwise
+    ],
+)
+async def test_old_keys_keep_their_own_algorithm(legacy_alg, config_alg, expected):
+    auth, plugin = jwt_auth(key_pair_config={"alg": config_alg})
+    legacy = await _legacy_key(auth, legacy_alg)
+    async with make_client(auth) as client:
+        token = await plugin.sign_jwt(payload={"sub": "u1"})
+        header = pyjwt.get_unverified_header(token)
+        assert (header["alg"], header["kid"]) == (expected, legacy["id"])
+        assert (await plugin.verify_jwt(token))["sub"] == "u1"
+        entry = (await fetch_jwks(client))["keys"][0]
+        assert (entry["kid"], entry["alg"]) == (legacy["id"], expected)
+
+
+async def test_jwks_omits_the_configured_crv_on_rsa_keys():
+    auth, plugin = jwt_auth(key_pair_config={"alg": "EdDSA", "crv": "Ed25519"})
+    await _legacy_key(auth, "RS256")
+    async with make_client(auth) as client:
+        (entry,) = (await fetch_jwks(client))["keys"]
+        assert entry["alg"] == "RS256" and "crv" not in entry
+
+
+async def test_unpinned_signing_prefers_a_key_of_the_configured_algorithm():
+    # TS resolveSigningKey (sign.ts:193): the newest live key of keyPairConfig.alg first, so
+    # a newer key of another algorithm (e.g. minted by a TS app for one audience) is not used.
+    auth, plugin = jwt_auth()
+    primary = await plugin._create_jwk()
+    public_jwk, private_jwk, _ = generate_exported_key_pair({"alg": "ES256"})
+    await auth.adapter.create(
+        "jwks",
+        {
+            "publicKey": json.dumps(public_jwk),
+            "privateKey": encode_jwk_private_key(SECRET, private_jwk),
+            "createdAt": utcnow() + timedelta(seconds=5),
+            "alg": "ES256",
+            "crv": "P-256",
+        },
+    )
+    token = await plugin.sign_jwt(payload={"sub": "u1"})
+    assert pyjwt.get_unverified_header(token)["kid"] == primary["id"]
+
+
+async def test_verify_ignores_a_header_algorithm_other_than_the_keys():
+    # fb4861908: the stored key's algorithm decides, not the token header.
+    auth, plugin = jwt_auth(key_pair_config={"alg": "RS256"})
+    legacy = await _legacy_key(auth, "RS256")
+    from better_auth.plugins_ext.jwt import key_from_jwk
+
+    forged = pyjwt.encode(
+        {"sub": "u1", "aud": BASE, "iss": BASE, "exp": int(time.time()) + 60},
+        key_from_jwk(plugin._decode_private(legacy)),
+        algorithm="PS256",
+        headers={"kid": legacy["id"]},
+    )
+    assert await plugin.verify_jwt(forged) is None

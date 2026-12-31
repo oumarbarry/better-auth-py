@@ -91,13 +91,27 @@ auth's configured `base_url`) to check the `iss` claim too.
 
 | Table | Columns |
 | --- | --- |
-| `jwks` | `id`, `publicKey`, `privateKey`, `createdAt`, `expiresAt` |
+| `jwks` | `id`, `publicKey`, `privateKey`, `createdAt`, `expiresAt`, `alg`, `crv` |
+
+`alg` and `crv` were added in 1.2.0. On an existing database, add them before
+you deploy:
+
+```sql
+ALTER TABLE "jwks" ADD COLUMN "alg" TEXT;
+ALTER TABLE "jwks" ADD COLUMN "crv" TEXT;
+```
 
 ## Notes
 
 - Storage parity: the `privateKey` codec is byte-compatible with TS. A `jwks`
   row written here is readable by a TS app sharing the database and vice versa.
-  `alg`/`crv` are not persisted (TS declares no such columns); they are
-  reconstructed from `key_pair_config` on read.
+- Each key keeps the algorithm it was created with, so changing
+  `key_pair_config` does not break tokens signed with older keys. New tokens
+  use the newest key of the configured algorithm, or the newest key if there
+  is none yet. A key saved before 1.2.0 has no `alg`: its algorithm is read
+  from the key's curve, and an RSA key uses the configured algorithm if it is
+  RS256 or PS256, RS256 otherwise.
+- RSA keys are 3072 bits by default (`modulusLength` in `key_pair_config`
+  changes it). Keys already stored are not changed.
 - Required by [OAuth Provider](./oauth-provider) unless that plugin is
   configured with `disable_jwt_plugin=True`.
