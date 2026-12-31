@@ -239,6 +239,24 @@ class OAuthProviderPlugin(Plugin):
         for sc in (advertised_metadata or {}).get("scopes_supported") or []:
             if sc not in scope_set:
                 raise ValueError(f"advertisedMetadata.scopes_supported {sc} not found in scopes")
+        # TS extensions.ts:180 (dd04a8838). The supported set is fixed here (no extension
+        # adds an auth method), so both checks run at setup.
+        advertised_methods = (advertised_metadata or {}).get(
+            "token_endpoint_auth_methods_supported"
+        )
+        if advertised_methods is not None:
+            name = "advertisedMetadata.token_endpoint_auth_methods_supported"
+            if not advertised_methods:
+                raise ValueError(f"{name} cannot be empty. Omit it to use the derived list.")
+            supported = ("none", "client_secret_basic", "client_secret_post", "private_key_jwt")
+            for i, method in enumerate(advertised_methods):
+                if method in advertised_methods[:i]:
+                    raise ValueError(f"{name} lists {method} more than once")
+            for method in advertised_methods:
+                if method not in supported:
+                    raise ValueError(
+                        f"{name} {method} is not a supported token endpoint auth method"
+                    )
 
         configured_resources = {
             r if isinstance(r, str) else (r.get("identifier") if isinstance(r, dict) else None)

@@ -129,7 +129,7 @@ All options are keyword arguments of `OAuthProviderPlugin`.
 | `custom_id_token_claims`, `custom_access_token_claims`, `custom_user_info_claims` | `callable \| None` | `None` | Extra claims. Custom ID token claims cannot replace protocol claims. |
 | `custom_token_response_fields` | `callable \| None` | `None` | Extra token response fields. |
 | `pairwise_secret` | `str \| None` | `None` | Enables pairwise subject identifiers. At least 32 characters. |
-| `advertised_metadata` | `dict \| None` | `None` | Overrides advertised discovery values (`scopes_supported` must be a subset of `scopes`). |
+| `advertised_metadata` | `dict \| None` | `None` | Overrides advertised discovery values. `scopes_supported` must be a subset of `scopes`. `token_endpoint_auth_methods_supported` replaces the derived list, for example to list `"none"` when public clients are created by an admin rather than through open registration. It changes what discovery says, not what the token endpoint accepts. The revocation list shows `"none"` exactly when this list does. |
 | `store_tokens` | `str \| dict` | `"hashed"` | How access and refresh tokens are stored. |
 | `store_client_secret` | `str \| dict \| None` | `None` (hashed with jwt; encrypted without) | How client secrets are stored. |
 | `prefix`, `generate_client_id`, `generate_client_secret`, `generate_refresh_token`, `generate_opaque_access_token`, `format_refresh_token` | various | `None` | Token and id formats. |

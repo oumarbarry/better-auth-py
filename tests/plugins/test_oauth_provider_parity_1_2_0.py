@@ -941,3 +941,88 @@ async def test_every_userinfo_401_carries_a_challenge():
             'DPoP error="invalid_token", error_description="DPoP-bound access token requires '
             f'the DPoP authorization scheme", {algs}'
         )
+
+
+# --- be0d01c8c / dd04a8838 / dc7e2c3a6 discovery metadata ---------------------------------
+
+AS_METADATA = "/api/auth/.well-known/oauth-authorization-server"
+
+
+async def _discovery(**options):
+    from better_auth.plugins_ext.jwt import JWTPlugin
+    from better_auth.plugins_ext.oauth_provider import OAuthProviderPlugin
+    from conftest import make_auth
+
+    provider = OAuthProviderPlugin(**options)
+    auth = make_auth(base_url="https://auth.example.com", plugins=[JWTPlugin(), provider])
+    return auth, provider
+
+
+async def test_two_extensions_setting_one_discovery_key_warn(caplog):
+    auth, provider = await _discovery()
+    provider.extension_metadata.extend(
+        [lambda _a: {"x_feature": "first"}, lambda _a: {"x_feature": "second", "issuer": "z"}]
+    )
+    async with make_test_client(auth) as client:
+        caplog.clear()
+        doc = (await client.get(AS_METADATA)).json()
+    assert doc["x_feature"] == "first"
+    warnings = [r.getMessage() for r in caplog.records if "x_feature" in r.getMessage()]
+    assert warnings == [
+        # The openid scope makes this route serve the OIDC document (TS oauth.ts:343).
+        'oauth-provider: two extensions contributed the discovery metadata key "x_feature" to '
+        "openid-configuration; keeping the first-registered value."
+    ]
+    assert not [r for r in caplog.records if '"issuer"' in r.getMessage()]
+
+
+async def test_advertised_token_endpoint_auth_methods_override_the_derived_list():
+    auth, _ = await _discovery(
+        advertised_metadata={"token_endpoint_auth_methods_supported": ["none", "private_key_jwt"]}
+    )
+    async with make_test_client(auth) as client:
+        doc = (await client.get(AS_METADATA)).json()
+    assert doc["token_endpoint_auth_methods_supported"] == ["none", "private_key_jwt"]
+    assert doc["revocation_endpoint_auth_methods_supported"] == [
+        "none",
+        "client_secret_basic",
+        "client_secret_post",
+        "private_key_jwt",
+    ]
+    assert "none" not in doc["introspection_endpoint_auth_methods_supported"]
+
+
+async def test_revocation_advertises_none_with_public_clients():
+    auth, _ = await _discovery(
+        allow_dynamic_client_registration=True, allow_unauthenticated_client_registration=True
+    )
+    async with make_test_client(auth) as client:
+        doc = (await client.get(AS_METADATA)).json()
+    assert doc["revocation_endpoint_auth_methods_supported"][0] == "none"
+    assert "none" not in doc["introspection_endpoint_auth_methods_supported"]
+
+
+@pytest.mark.parametrize(
+    ("methods", "message"),
+    [
+        (
+            [],
+            "advertisedMetadata.token_endpoint_auth_methods_supported cannot be empty. "
+            "Omit it to use the derived list.",
+        ),
+        (
+            ["none", "none"],
+            "advertisedMetadata.token_endpoint_auth_methods_supported lists none more than once",
+        ),
+        (
+            ["tls_client_auth"],
+            "advertisedMetadata.token_endpoint_auth_methods_supported tls_client_auth is not a "
+            "supported token endpoint auth method",
+        ),
+    ],
+)
+def test_advertised_token_endpoint_auth_methods_are_checked(methods, message):
+    from better_auth.plugins_ext.oauth_provider import OAuthProviderPlugin
+
+    with pytest.raises(ValueError, match="^" + message.replace(".", r"\.") + "$"):
+        OAuthProviderPlugin(advertised_metadata={"token_endpoint_auth_methods_supported": methods})
