@@ -3,6 +3,12 @@ from urllib.parse import parse_qs, urlsplit
 from better_auth import EmailAndPassword
 from conftest import SIGNUP, make_auth, make_client, sign_up
 
+#: TS password.ts:117-123, 143-166: every request-password-reset reply, sent or not
+REQUESTED = {
+    "status": True,
+    "message": "If this email exists in our system, check your email for the reset link",
+}
+
 
 def reset_auth(**email_password_overrides):
     sent: list[tuple[dict, str, str]] = []
@@ -26,7 +32,7 @@ async def test_full_reset_flow():
             "/api/auth/request-password-reset",
             json={"email": SIGNUP["email"], "redirectTo": "/reset"},
         )
-        assert response.json() == {"status": True}
+        assert response.json() == REQUESTED
         user, url, token = sent[0]
         assert user["email"] == SIGNUP["email"]
         assert token in url
@@ -57,7 +63,7 @@ async def test_unknown_email_gets_constant_response():
         response = await client.post(
             "/api/auth/request-password-reset", json={"email": "ghost@example.com"}
         )
-        assert response.json() == {"status": True}
+        assert response.json() == REQUESTED
         assert sent == []
 
 
@@ -105,7 +111,7 @@ async def test_forget_password_alias():
     async with make_client(auth) as client:
         await sign_up(client)
         response = await client.post("/api/auth/forget-password", json={"email": SIGNUP["email"]})
-        assert response.json() == {"status": True}
+        assert response.json() == REQUESTED
         assert len(sent) == 1
 
 
@@ -205,3 +211,13 @@ async def test_reset_password_for_a_deleted_user():
     assert response.status_code == 400
     assert response.json() == {"code": "USER_NOT_FOUND", "message": "User not found"}
     assert await auth.adapter.find_many("account", [Where("providerId", "credential")]) != []
+
+
+async def test_reset_is_disabled_without_a_sender():
+    # TS password.ts:95-103: code RESET_PASSWORD_DISABLED
+    auth = make_auth(email_and_password=EmailAndPassword(enabled=True))
+    async with make_client(auth) as client:
+        r = await client.post("/api/auth/request-password-reset", json={"email": "a@b.com"})
+    assert r.status_code == 400
+    assert r.json()["code"] == "RESET_PASSWORD_DISABLED"
+    assert r.json()["message"] == "Reset password isn't enabled"

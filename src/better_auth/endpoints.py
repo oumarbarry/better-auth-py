@@ -699,20 +699,27 @@ async def verify_password_handler(ctx: Ctx) -> AuthResponse:
 # --- password reset -------------------------------------------------------------------
 
 
+#: TS password.ts:117-166: the one reply of /request-password-reset, sent or not
+_RESET_REQUESTED = {
+    "status": True,
+    "message": "If this email exists in our system, check your email for the reset link",
+}
+
+
 async def request_password_reset(ctx: Ctx) -> AuthResponse:
     _require_email_password_enabled(ctx)
     cfg = ctx.auth.email_and_password
     body = ctx.body()
     require_fields(body, "email")
     if cfg.send_reset_password is None:
-        raise APIError(400, "RESET_PASSWORD_NOT_ENABLED", "Reset password isn't enabled")
+        raise APIError(400, "RESET_PASSWORD_DISABLED", "Reset password isn't enabled")
 
     redirect_to = body.get("redirectTo") or "/"
     ctx.auth.ensure_trusted_url(redirect_to)  # before the lookup: a refusal names nobody
     user = await ctx.internal.find_user_by_email(body["email"])
     if user is None:
         # constant response — no user enumeration
-        return AuthResponse(body={"status": True})
+        return AuthResponse(body={**_RESET_REQUESTED})
 
     token = generate_random_string(32)
     verification = await ctx.internal.create_verification_value(  # password.ts:127
@@ -725,13 +732,13 @@ async def request_password_reset(ctx: Ctx) -> AuthResponse:
     if verification is None:
         # TS bde96d18d: a vetoed token is not sent; the reply matches an unknown email's
         logger.warning("Reset Password: a verification hook vetoed the reset token")
-        return AuthResponse(body={"status": True})
+        return AuthResponse(body={**_RESET_REQUESTED})
     url = (
         f"{ctx.auth.base_url}{ctx.auth.base_path}/reset-password/{token}"
         f"?callbackURL={quote(redirect_to, safe='')}"
     )
     await cfg.send_reset_password(user, url, token)
-    return AuthResponse(body={"status": True})
+    return AuthResponse(body={**_RESET_REQUESTED})
 
 
 def _set_query_params(url: str, params: dict[str, str]) -> str:
