@@ -94,7 +94,7 @@ All options are keyword arguments of `OAuthProviderPlugin`.
 | `client_registration_require_pkce` | `bool` | `True` | `False` lets confidential registered clients skip PKCE. |
 | `client_registration_default_application_type` | `str` | `"web"` | `application_type` given to a dynamic registration that omits it: `"web"`, `"native"`, or `"infer"` (native when a redirect URI uses a custom scheme or `http` on `localhost`, `127.0.0.1` or `[::1]`, web otherwise). Helps native MCP clients such as Cursor. A value the client sends is kept. |
 | `client_registration_client_secret_expiration` | `int \| str \| datetime \| None` | `None` | Kept for compatibility with TypeScript, where it has no effect: the `oauthClient` table has no column for a secret expiry, so dynamically registered secrets never expire and `client_secret_expires_at` is `0`. |
-| `client_privileges` | `callable \| None` | `None` | Gate for client management actions. |
+| `client_privileges` | `callable \| None` | `None` | Gate for client management actions. Receives `{"headers", "action", "session", "user", "clientId"}`. `clientId` is the requested client for actions on an existing one and `None` otherwise; it does not prove ownership. |
 | `client_reference` | `callable \| None` | `None` | `(session) -> reference id` stored on created clients (for example an organization id). |
 | `allow_public_client_prelogin` | `bool` | `False` | Enable `/oauth2/public-client-prelogin`. |
 
@@ -117,7 +117,7 @@ All options are keyword arguments of `OAuthProviderPlugin`.
 | `enforce_per_client_resources` | `bool \| None` | `True` when unset | A requested resource must be linked to the client. |
 | `resource_seed_mode` | `str \| None` | `"insertOnly"` | How `resources` is written to the `oauthResource` table: `"insertOnly"`, `"merge"` (writes the fields present in the config) or `"overwrite"`. |
 | `cached_resources` | `set[str] \| None` | `None` | Resource identifiers kept in memory. |
-| `identifier_validator` | `callable \| None` | `None` | `(identifier) -> bool` that replaces the default RFC 8707 check (absolute URI, no fragment). |
+| `identifier_validator` | `callable \| None` | `None` | `(identifier) -> bool` that replaces the default RFC 8707 check (absolute URI, no fragment, not `javascript:`, `data:` or `vbscript:`). |
 | `resource_privileges` | `callable \| None` | `None` | Gate for the admin resource methods. Receives `{"headers", "action", "session", "user", "resourceId"}`. Without it, any signed-in user may manage resources. |
 
 ### Claims, storage and generators
@@ -161,7 +161,10 @@ server-side `admin_create_client` method. The body uses RFC 7591 names:
 `/oauth2/register` also accepts `subject_type`, `resources` and
 `skip_consent`. The admin method also accepts `client_credentials_scopes`,
 `client_secret_expires_at`, `skip_consent`, `enable_end_session`,
-`require_pkce`, `subject_type` and `metadata`. Unknown fields are dropped.
+`require_pkce`, `subject_type`, `metadata` and `resources` (each one must
+exist and pass `resource_privileges` for the `link` action). The admin
+update method also accepts `disabled`, to pause or resume a client. Unknown
+fields are dropped.
 
 Redirect URI rules:
 

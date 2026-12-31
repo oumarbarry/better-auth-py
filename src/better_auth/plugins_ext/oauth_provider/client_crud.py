@@ -61,6 +61,7 @@ _ADMIN_UPDATE_FIELDS = (
     "skip_consent",
     "enable_end_session",
     "dpop_bound_access_tokens",
+    "disabled",
     "metadata",
 )
 
@@ -104,7 +105,8 @@ async def _assert_ownership(
 def _reject_trusted(opts: Any, client_id: str) -> None:
     trusted = getattr(opts, "cached_trusted_clients", None)
     if trusted and client_id in trusted:
-        raise OAuthError(500, "invalid_client", "trusted clients must be updated manually")
+        # TS assertNotTrustedClient (e34b82827): a refused change is a 400.
+        raise OAuthError(400, "invalid_client", "trusted clients must be updated manually")
 
 
 def _strip_secret(client: dict[str, Any]) -> dict[str, Any]:
@@ -121,9 +123,9 @@ def _strip_secret(client: dict[str, Any]) -> dict[str, Any]:
 async def get_client_endpoint(ctx: Ctx, opts: Any) -> dict[str, Any]:
     """GET /oauth2/get-client (owner) — strips client_secret."""
     session = await ctx.get_session()
-    await assert_client_privileges(ctx, session, opts, "read")
-    assert session is not None
     client_id = ctx.request.query.get("client_id")
+    await assert_client_privileges(ctx, session, opts, "read", client_id)
+    assert session is not None
     client = await get_client(ctx, opts, client_id) if client_id else None
     if not client:
         raise _not_found()
@@ -208,10 +210,10 @@ async def update_client_endpoint(ctx: Ctx, opts: Any, *, admin: bool = False) ->
     TS ``updateClientEndpoint`` (oauthClient/endpoints.ts:212). An admin may set another
     owner's ``client_credentials_scopes`` alone behind ``configure-client-credentials-scopes``."""
     session = await ctx.get_session()
-    await assert_client_privileges(ctx, session, opts, "update")
-    assert session is not None
     body = ctx.body()
     client_id = body["client_id"]
+    await assert_client_privileges(ctx, session, opts, "update", client_id)
+    assert session is not None
     _reject_trusted(opts, client_id)
     client = await get_client(ctx, opts, client_id)
     if not client:
@@ -227,7 +229,9 @@ async def update_client_endpoint(ctx: Ctx, opts: Any, *, admin: bool = False) ->
     if not owns and not cross_owner:
         raise APIError(401, "UNAUTHORIZED", "Not authorized")
     if cross_owner:
-        await assert_client_privileges(ctx, session, opts, "configure-client-credentials-scopes")
+        await assert_client_privileges(
+            ctx, session, opts, "configure-client-credentials-scopes", client_id
+        )
     if not updates and raw_scopes is None:
         return _update_response(client, admin)
 
@@ -240,7 +244,7 @@ async def update_client_endpoint(ctx: Ctx, opts: Any, *, admin: bool = False) ->
         validate_client_credentials_scopes(scopes, final_grants, final_method, opts)
         if scopes and not cross_owner:
             await assert_client_privileges(
-                ctx, session, opts, "configure-client-credentials-scopes"
+                ctx, session, opts, "configure-client-credentials-scopes", client_id
             )
 
     await check_oauth_client({**schema_to_oauth(client), **updates}, opts, ctx=ctx)
@@ -275,9 +279,9 @@ async def rotate_client_secret_endpoint(ctx: Ctx, opts: Any) -> AuthResponse:
     """POST /oauth2/client/rotate-secret (owner): confidential secret-based clients only,
     returns the new prefixed secret with ``no-store`` (TS endpoints.ts:397, 2196ea65e)."""
     session = await ctx.get_session()
-    await assert_client_privileges(ctx, session, opts, "rotate")
-    assert session is not None
     client_id = ctx.body()["client_id"]
+    await assert_client_privileges(ctx, session, opts, "rotate", client_id)
+    assert session is not None
     _reject_trusted(opts, client_id)
     client = await get_client(ctx, opts, client_id)
     if not client:
@@ -309,9 +313,9 @@ async def rotate_client_secret_endpoint(ctx: Ctx, opts: Any) -> AuthResponse:
 async def delete_client_endpoint(ctx: Ctx, opts: Any) -> AuthResponse:
     """POST /oauth2/delete-client (owner)."""
     session = await ctx.get_session()
-    await assert_client_privileges(ctx, session, opts, "delete")
-    assert session is not None
     client_id = ctx.body()["client_id"]
+    await assert_client_privileges(ctx, session, opts, "delete", client_id)
+    assert session is not None
     _reject_trusted(opts, client_id)
     client = await get_client(ctx, opts, client_id)
     if not client:

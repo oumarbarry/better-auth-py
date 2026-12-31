@@ -446,7 +446,7 @@ async def test_trusted_clients_immutable_via_crud():
             "/api/auth/oauth2/update-client",
             json={"client_id": "trusted-1", "update": {"client_name": "x"}},
         )
-        assert res.status_code == 500
+        assert res.status_code == 400  # e34b82827
         assert res.json()["error"] == "invalid_client"
 
 

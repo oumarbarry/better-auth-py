@@ -14,10 +14,11 @@ from test_oauth_provider_authorize import (
     provider_auth,
     seed_client,
 )
+from test_oauth_provider_clients import RP, admin_ctx, plugin_of, register
 from test_oauth_provider_clients import provider_auth as clients_auth
-from test_oauth_provider_clients import register
 from test_oauth_provider_clients import row as client_row
 
+from better_auth.types import APIError
 from conftest import make_client as make_test_client
 from conftest import sign_up
 
@@ -188,3 +189,122 @@ async def test_default_application_type_leaves_managed_clients_alone():
         await sign_up(client)
         res = await client.post("/api/auth/oauth2/create-client", json={"redirect_uris": [CURSOR]})
         assert res.status_code == 400
+
+
+# --- 1a9be41d1 / 847acd02b / e34b82827 admin client management -------------------------
+
+
+async def test_admin_update_can_disable_a_client_and_privileges_see_the_client_id():
+    seen = []
+
+    def privileges(context):
+        seen.append((context["action"], context.get("clientId")))
+        return True
+
+    auth = clients_auth(client_privileges=privileges)
+    async with make_test_client(auth) as client:
+        await sign_up(client)
+        created = (
+            await client.post("/api/auth/oauth2/create-client", json={"redirect_uris": [RP]})
+        ).json()
+        client_id = created["client_id"]
+        update = {"client_id": client_id, "update": {"disabled": True}}
+        updated = await plugin_of(auth).admin_update_client(
+            await admin_ctx(auth, client, update, "/admin/oauth2/update-client")
+        )
+        assert dict(updated)["disabled"] is True
+        assert (await client_row(auth, client_id))["disabled"] is True
+        # The owner endpoint still ignores disabled.
+        res = await client.post(
+            "/api/auth/oauth2/update-client",
+            json={"client_id": client_id, "update": {"disabled": False}},
+        )
+        assert res.status_code == 200
+        assert (await client_row(auth, client_id))["disabled"] is True
+        await client.get(f"/api/auth/oauth2/get-client?client_id={client_id}")
+        await client.post("/api/auth/oauth2/client/rotate-secret", json={"client_id": client_id})
+        await client.post("/api/auth/oauth2/delete-client", json={"client_id": client_id})
+    assert ("create", None) in seen
+    for action in ("update", "read", "rotate", "delete"):
+        assert (action, client_id) in seen
+
+
+async def test_trusted_client_changes_answer_400():
+    auth = clients_auth(cached_trusted_clients={"trusted"})
+    async with make_test_client(auth) as client:
+        await sign_up(client)
+        for path, body in (
+            ("/api/auth/oauth2/update-client", {"client_id": "trusted", "update": {}}),
+            ("/api/auth/oauth2/client/rotate-secret", {"client_id": "trusted"}),
+            ("/api/auth/oauth2/delete-client", {"client_id": "trusted"}),
+        ):
+            res = await client.post(path, json=body)
+            assert res.status_code == 400, path
+            assert res.json() == {
+                "error": "invalid_client",
+                "error_description": "trusted clients must be updated manually",
+            }
+
+
+# --- 38f3bb34a resources on admin create, stricter identifiers ---------------------------
+
+
+async def test_admin_create_links_resources_behind_the_link_privilege():
+    from better_auth.adapters.base import Where
+
+    seen = []
+
+    def resource_privileges(context):
+        seen.append((context["action"], context["resourceId"]))
+        return context["resourceId"] != "https://api.example.com/locked"
+
+    auth = clients_auth(
+        resources=["https://api.example.com/a", "https://api.example.com/locked"],
+        resource_privileges=resource_privileges,
+    )
+    async with make_test_client(auth) as client:
+        await sign_up(client)
+        await client.get("/api/auth/.well-known/oauth-authorization-server")  # seed resources
+        body = {"redirect_uris": [RP], "resources": ["https://api.example.com/a"] * 2}
+        created = await plugin_of(auth).admin_create_client(await admin_ctx(auth, client, body))
+        assert created.status == 201, created.body
+        assert created.body["resources"] == ["https://api.example.com/a"]
+        links = await auth.adapter.find_many(
+            "oauthClientResource", [Where("clientId", created.body["client_id"])]
+        )
+        assert [link["resourceId"] for link in links] == ["https://api.example.com/a"]
+        assert seen == [("link", "https://api.example.com/a")]
+
+        locked = {"redirect_uris": [RP], "resources": ["https://api.example.com/locked"]}
+        with pytest.raises(APIError) as refused:
+            await plugin_of(auth).admin_create_client(await admin_ctx(auth, client, locked))
+        assert refused.value.status == 401
+        unknown = {"redirect_uris": [RP], "resources": ["https://api.example.com/none"]}
+        missing = await plugin_of(auth).admin_create_client(await admin_ctx(auth, client, unknown))
+        assert missing.status == 400 and missing.body["error"] == "invalid_target"
+        # The owner endpoint drops resources.
+        res = await client.post(
+            "/api/auth/oauth2/create-client",
+            json={"redirect_uris": [RP], "resources": ["https://api.example.com/a"]},
+        )
+        assert res.status_code == 201 and "resources" not in res.json()
+
+
+@pytest.mark.parametrize(
+    ("identifier", "reason"),
+    [
+        ("https://api.example.com/x#", "resource must not contain a fragment"),
+        ("javascript:alert(1)", "resource cannot use javascript:, data:, or vbscript: scheme"),
+        ("data:text/plain,x", "resource cannot use javascript:, data:, or vbscript: scheme"),
+    ],
+)
+async def test_resource_identifiers_reject_empty_fragments_and_script_schemes(identifier, reason):
+    from test_oauth_provider_resources_admin import admin
+
+    a = await admin()
+    response = await a.create({"identifier": identifier})
+    assert response.status == 400
+    assert response.body == {
+        "error": "invalid_target",
+        "error_description": f"resource identifier {identifier} is invalid: {reason}",
+    }

@@ -25,6 +25,7 @@ from ...session import utcnow
 from ...types import APIError, AuthResponse, Ctx
 from ..jwt import to_exp_jwt
 from ..sso.host import is_public_routable_host
+from .resource_crud import assert_resource_privileges
 from .resources import get_resource, resource_uri_issue
 from .utils import (
     OAuthError,
@@ -83,6 +84,7 @@ _ADMIN_FIELDS = (
     "require_pkce",
     "subject_type",
     "metadata",
+    "resources",
 )
 
 
@@ -194,7 +196,11 @@ async def _maybe_await(value: Any) -> Any:
 
 
 async def assert_client_privileges(
-    ctx: Ctx, session: dict[str, Any] | None, opts: Any, action: str
+    ctx: Ctx,
+    session: dict[str, Any] | None,
+    opts: Any,
+    action: str,
+    client_id: str | None = None,
 ) -> None:
     """The single authorization helper for every client mutation, TS
     ``assertClientPrivileges``. UNAUTHORIZED without a session, BAD_REQUEST without headers,
@@ -215,6 +221,9 @@ async def assert_client_privileges(
                     "action": action,
                     "session": session.get("session"),
                     "user": session.get("user"),
+                    # The requested client_id on an existing client (TS 847acd02b); it does
+                    # not prove ownership.
+                    "clientId": client_id,
                 }
             )
         )
@@ -815,12 +824,16 @@ async def authorize_initial_access_token(
 # --- creation chokepoint (register.ts:760 persistOAuthClientRegistration) -------------
 
 
-async def _resolve_registration_resources(ctx: Ctx, opts: Any, requested: list[str]) -> list[str]:
+async def _resolve_registration_resources(
+    ctx: Ctx, opts: Any, requested: list[str], *, dynamic: bool
+) -> list[str]:
     """TS ``resolveClientRegistrationResources``: defaults plus explicitly requested
-    resources from the allowlist, each an existing enabled ``oauthResource``."""
+    resources, each an existing enabled ``oauthResource``. Dynamic requests must come from the
+    registration allowlist (``assertDynamicRegistrationResourcesAllowed``); admin requests
+    were checked against the ``link`` privilege (38f3bb34a)."""
     defaults = list(getattr(opts, "client_registration_default_resources", None) or [])
     allowed = {*defaults, *(getattr(opts, "client_registration_allowed_resources", None) or [])}
-    for identifier in requested:
+    for identifier in requested if dynamic else []:
         if identifier not in allowed:
             raise OAuthError(
                 400,
@@ -911,7 +924,7 @@ async def persist_client_registration(
     )
     schema["clientCredentialsScopes"] = client_credentials_scopes or []
     resources = await _resolve_registration_resources(
-        ctx, opts, (requested_resources or []) if source == "dynamic" else []
+        ctx, opts, requested_resources or [], dynamic=source == "dynamic"
     )
     created_at = _epoch_to_dt(iat)
 
@@ -976,11 +989,22 @@ async def create_client_endpoint(ctx: Ctx, opts: Any, *, admin: bool = False) ->
     )
     if client_credentials_scopes:
         await assert_client_privileges(ctx, session, opts, "configure-client-credentials-scopes")
+    # TS register.ts:1273 (38f3bb34a): only the admin variant links resources.
+    requested_resources = body.pop("resources", None) if admin else None
+    if requested_resources is not None:
+        if not isinstance(requested_resources, list):
+            raise OAuthError(400, "invalid_request", "resources must be a array")
+        for index, identifier in enumerate(requested_resources):
+            if issue := resource_uri_issue(identifier):
+                raise OAuthError(400, "invalid_request", f"resources.{index}: {issue}")
+        for identifier in dict.fromkeys(requested_resources):
+            await assert_resource_privileges(ctx, session, opts, "link", identifier)
     response = await persist_client_registration(
         ctx,
         opts,
         metadata=body,
         source="managed",
+        requested_resources=requested_resources,
         user_id=None if reference_id else session["session"]["userId"],
         reference_id=reference_id,
         client_credentials_scopes=client_credentials_scopes,

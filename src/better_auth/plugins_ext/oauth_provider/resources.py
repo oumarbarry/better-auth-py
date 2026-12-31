@@ -75,10 +75,9 @@ async def check_identifier(opts: Any, identifier: Any) -> str | None:
         if not await _await(validator(identifier)):
             return f"resource identifier {identifier} failed validation"
         return None
-    if not isinstance(identifier, str) or not _is_absolute_uri(identifier):
-        return f"resource identifier {identifier} must be an absolute URI (RFC 8707 §2)"
-    if urlsplit(identifier).fragment:
-        return f"resource identifier {identifier} must not contain a URI fragment (RFC 8707 §2)"
+    # TS resources.ts:97 (38f3bb34a): the ResourceUriSchema rule and message.
+    if issue := resource_uri_issue(identifier):
+        return f"resource identifier {identifier} is invalid: {issue}"
     return None
 
 
