@@ -150,6 +150,7 @@ class OAuthProviderPlugin(Plugin):
         client_registration_allowed_scopes: list[str] | None = None,
         client_registration_client_secret_expiration: Any = None,
         client_registration_require_pkce: bool = True,
+        client_registration_default_application_type: str = "web",
         client_registration_default_resources: list[str] | None = None,
         client_registration_allowed_resources: list[str] | None = None,
         validate_initial_access_token: Any = None,
@@ -290,6 +291,11 @@ class OAuthProviderPlugin(Plugin):
         )
         # Confidential DCR clients skip PKCE when False (TS types:810, a8200b297).
         self.client_registration_require_pkce = client_registration_require_pkce
+        # application_type for DCR bodies that omit it: "web", "native" or "infer" (TS types
+        # clientRegistrationDefaultApplicationType, 62146108c).
+        self.client_registration_default_application_type = (
+            client_registration_default_application_type
+        )
         # Resources linked to, or requestable by, every DCR client (TS types:583-592).
         self.client_registration_default_resources = client_registration_default_resources
         self.client_registration_allowed_resources = client_registration_allowed_resources

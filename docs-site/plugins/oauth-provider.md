@@ -92,6 +92,7 @@ All options are keyword arguments of `OAuthProviderPlugin`.
 | `client_registration_default_resources` | `list[str] \| None` | `None` | Resources linked to every registered client. Every value must be in `resources`. |
 | `client_registration_allowed_resources` | `list[str] \| None` | `None` | Extra resources a registered client may request. Every value must be in `resources`. |
 | `client_registration_require_pkce` | `bool` | `True` | `False` lets confidential registered clients skip PKCE. |
+| `client_registration_default_application_type` | `str` | `"web"` | `application_type` given to a dynamic registration that omits it: `"web"`, `"native"`, or `"infer"` (native when a redirect URI uses a custom scheme or `http` on `localhost`, `127.0.0.1` or `[::1]`, web otherwise). Helps native MCP clients such as Cursor. A value the client sends is kept. |
 | `client_registration_client_secret_expiration` | `int \| str \| datetime \| None` | `None` | Kept for compatibility with TypeScript, where it has no effect: the `oauthClient` table has no column for a secret expiry, so dynamically registered secrets never expire and `client_secret_expires_at` is `0`. |
 | `client_privileges` | `callable \| None` | `None` | Gate for client management actions. |
 | `client_reference` | `callable \| None` | `None` | `(session) -> reference id` stored on created clients (for example an organization id). |
@@ -166,8 +167,10 @@ Redirect URI rules:
 
 - `web` clients need HTTPS on a host that is not loopback.
 - `native` clients may use HTTPS on a public host, HTTP on `localhost`,
-  `127.0.0.1` or `[::1]` (any port), or a reverse-domain private scheme such
-  as `com.example.app:/callback`.
+  `127.0.0.1` or `[::1]` (any port), a reverse-domain private scheme such
+  as `com.example.app:/callback`, or a custom scheme with a host and a path
+  such as `cursor://anysphere.cursor-mcp/oauth/callback`. Pairwise clients
+  cannot use that last form.
 - A redirect URI never carries credentials or a fragment.
 
 Clients stored by 1.0 keep working until they are updated.

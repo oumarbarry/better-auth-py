@@ -14,6 +14,12 @@ from test_oauth_provider_authorize import (
     provider_auth,
     seed_client,
 )
+from test_oauth_provider_clients import provider_auth as clients_auth
+from test_oauth_provider_clients import register
+from test_oauth_provider_clients import row as client_row
+
+from conftest import make_client as make_test_client
+from conftest import sign_up
 
 # --- 683ac1ddc validateRedirectUri ---------------------------------------------------
 
@@ -108,3 +114,77 @@ async def test_validate_redirect_uri_never_sees_ambiguous_uris(uri):
         loc = loc_of(await client.get(bad))
         assert not loc.startswith("https://evil.com") and "/error" in loc
     assert calls == []
+
+
+# --- 62146108c / 2fa7e2f8b native custom schemes and default application type ---------
+
+CURSOR = "cursor://anysphere.cursor-mcp/oauth/callback"
+
+
+@pytest.mark.parametrize(
+    ("uri", "ok"),
+    [
+        (CURSOR, True),
+        ("myapp://host:8080/cb", True),
+        ("myapp://host", False),
+        ("myapp://host?x=1", False),
+        ("ws://host/cb", False),
+        ("blob://host/cb", False),
+        ("javascript://host/cb", False),
+    ],
+)
+async def test_native_accepts_host_bearing_custom_schemes(uri, ok):
+    auth = clients_auth()
+    async with make_test_client(auth) as client:
+        await sign_up(client)
+        res = await register(client, redirect_uris=[uri], application_type="native")
+        assert (res.status_code == 201) is ok, res.text
+        if not ok:
+            assert res.json()["error"] == "invalid_redirect_uri"
+
+
+async def test_pairwise_refuses_host_bearing_custom_schemes():
+    auth = clients_auth(pairwise_secret="s" * 32)
+    async with make_test_client(auth) as client:
+        await sign_up(client)
+        res = await register(
+            client, redirect_uris=[CURSOR], application_type="native", subject_type="pairwise"
+        )
+        assert res.status_code == 400
+        assert res.json()["error"] == "invalid_client_metadata"
+
+
+@pytest.mark.parametrize(
+    ("default", "uris", "expected"),
+    [
+        (None, [CURSOR], None),
+        ("native", [CURSOR], "native"),
+        ("infer", [CURSOR, "https://rp.example.com/cb"], "native"),
+        ("infer", ["http://127.0.0.1:3000/cb"], "native"),
+        ("infer", ["https://rp.example.com/cb"], "web"),
+        ("infer", ["http://localhost/cb", "https://localhost/cb"], None),
+    ],
+)
+async def test_default_application_type_for_dynamic_registration(default, uris, expected):
+    kwargs = {"client_registration_default_application_type": default} if default else {}
+    auth = clients_auth(**kwargs)
+    async with make_test_client(auth) as client:
+        await sign_up(client)
+        res = await register(client, redirect_uris=uris)
+        if expected is None:
+            assert res.status_code == 400
+            assert res.json()["error"] == "invalid_redirect_uri"
+        else:
+            assert res.status_code == 201, res.text
+            assert (await client_row(auth, res.json()["client_id"]))["applicationType"] == expected
+        # A sent application_type is never overridden.
+        res = await register(client, redirect_uris=[CURSOR], application_type="web")
+        assert res.status_code == 400
+
+
+async def test_default_application_type_leaves_managed_clients_alone():
+    auth = clients_auth(client_registration_default_application_type="native")
+    async with make_test_client(auth) as client:
+        await sign_up(client)
+        res = await client.post("/api/auth/oauth2/create-client", json={"redirect_uris": [CURSOR]})
+        assert res.status_code == 400

@@ -456,12 +456,57 @@ def resolve_registration_scopes(opts: Any) -> list[str]:
 
 # --- redirect URI policy (register.ts:102-260) ---------------------------------------
 
-_FORBIDDEN_NATIVE_SCHEMES = frozenset({"file", "ftp", "mailto", "javascript", "data", "vbscript"})
+# TS core redirect-uri.ts NON_PRIVATE_USE_SCHEMES (62146108c).
+_NON_PRIVATE_USE_SCHEMES = frozenset(
+    {
+        "http",
+        "https",
+        "ws",
+        "wss",
+        "file",
+        "ftp",
+        "mailto",
+        "javascript",
+        "data",
+        "vbscript",
+        "blob",
+        "about",
+        "view-source",
+    }
+)
 _REVERSE_DOMAIN_SCHEME = re.compile(
     r"^[a-z](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$", re.IGNORECASE
 )
 _RAW_HTTP_AUTHORITY = re.compile(r"^http://([^/?#]*)", re.IGNORECASE)
 _ALLOWED_NATIVE_HTTP_HOSTS = ("localhost", "127.0.0.1", "[::1]")
+
+
+def _is_custom_scheme_with_host(uri: str) -> bool:
+    """TS ``isCustomSchemeWithHost`` (register.ts:100)."""
+    try:
+        parts = urlsplit(uri)
+    except ValueError:
+        return False
+    return parts.scheme.lower() not in ("http", "https") and bool(parts.netloc)
+
+
+def default_application_type(opts: Any, client: dict[str, Any]) -> str:
+    """TS ``resolveDynamicRegistrationDefaultApplicationType`` (register.ts:125): ``"infer"``
+    picks native when a redirect URI uses a non-http(s) scheme or http on an exact loopback
+    host, since a web client can register neither."""
+    configured = getattr(opts, "client_registration_default_application_type", None) or "web"
+    if configured != "infer":
+        return configured
+    for uri in client.get("redirect_uris") or []:
+        try:
+            scheme = urlsplit(uri).scheme.lower()
+        except ValueError:
+            continue
+        if (scheme and scheme not in ("http", "https")) or (
+            _raw_http_hostname(uri) in _ALLOWED_NATIVE_HTTP_HOSTS
+        ):
+            return "native"
+    return "web"
 
 
 def _invalid_redirect_uri(description: str) -> OAuthError:
@@ -540,11 +585,18 @@ def _validate_redirect_uri(uri: str, application_type: str) -> None:
         and not rest.startswith("//")
         and bool(_REVERSE_DOMAIN_SCHEME.match(parsed.scheme))
     )
-    if scheme in _FORBIDDEN_NATIVE_SCHEMES or not reverse_domain:
+    # TS isHostBearingPrivateUseRedirectUri (core redirect-uri.ts, 62146108c): a non-reserved
+    # custom scheme with a host and a path, such as cursor://anysphere.cursor-mcp/callback.
+    host_bearing = (
+        scheme not in _NON_PRIVATE_USE_SCHEMES
+        and bool(parsed.netloc)
+        and parsed.path.startswith("/")
+    )
+    if not (reverse_domain or host_bearing):
         raise _invalid_redirect_uri(
-            "native private-use redirect URI schemes must be well-formed reverse-domain names, "
-            "omit the naming authority, and must not use a reserved scheme: "
-            f"{uri}"
+            "native private-use redirect URI schemes must not use a reserved scheme; they must "
+            "be an authority-free reverse-domain URI or a custom-scheme URI with a host and a "
+            f"path: {uri}"
         )
 
 
@@ -567,6 +619,8 @@ async def check_oauth_client(
 
     ponytail: the ``clientMetadataDocument`` source (the CIMD plugin's grant intersection
     and same-origin ``jwks_uri``, bb8d7c454) is not ported with that plugin."""
+    if registration_source == "dynamic" and not client.get("application_type"):
+        client = {**client, "application_type": default_application_type(opts, client)}
     client = apply_registration_defaults(client)
     auth_method = client["token_endpoint_auth_method"]
     if auth_method not in SUPPORTED_AUTH_METHODS:
@@ -609,6 +663,11 @@ async def check_oauth_client(
         if subject_type == "pairwise" and not getattr(opts, "pairwise_secret", None):
             raise _invalid_metadata(
                 "pairwise subject_type requires server pairwiseSecret configuration"
+            )
+        # TS register.ts:502: any app can claim a custom scheme, so its host names no sector.
+        if subject_type == "pairwise" and any(map(_is_custom_scheme_with_host, redirect_uris)):
+            raise _invalid_metadata(
+                "pairwise clients cannot use custom-scheme redirect URIs that include a host"
             )
         if subject_type == "pairwise" and len({urlsplit(u).netloc for u in redirect_uris}) > 1:
             raise _invalid_metadata(
@@ -798,6 +857,8 @@ async def persist_client_registration(
             opts, "scopes", None
         )
         metadata = {**metadata, "scope": " ".join(default_scopes or [])}
+    if source == "dynamic" and not metadata.get("application_type"):
+        metadata = {**metadata, "application_type": default_application_type(opts, metadata)}
     body = apply_registration_defaults(metadata)
     auth_method = body["token_endpoint_auth_method"]
     is_public = auth_method == "none"
