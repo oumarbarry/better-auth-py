@@ -14,44 +14,11 @@ from typing import Any
 from urllib.parse import unquote
 
 from ...adapters.base import NO_LIMIT, Where
+from ...adapters.errors import is_unique_violation
 from ...session import utcnow
 from ...types import APIError, AuthResponse, Ctx
 from .resources import JWS_ALGORITHMS, assert_identifier_valid, invalidate_resource_cache
 from .utils import OAuthError
-
-#: TS core db/errors.ts UNIQUE_VIOLATION_CODES (1e05684af), plus SQLite's extended codes.
-_UNIQUE_VIOLATION_CODES = {
-    "11000", "11001", "1062", "2067", "23505", "2601", "2627", "1555",
-    "ER_DUP_ENTRY", "ER_DUP_ENTRY_WITH_KEY_NAME", "ER_DUP_UNIQUE", "P2002",
-    "SQLITE_CONSTRAINT_PRIMARYKEY", "SQLITE_CONSTRAINT_ROWID", "SQLITE_CONSTRAINT_UNIQUE",
-}  # fmt: skip
-_UNIQUE_VIOLATION_MESSAGE = re.compile(
-    r"unique(?: key)? constraint|duplicate (?:entry|key)|e11000", re.IGNORECASE
-)
-_CODE_ATTRS = ("code", "errcode", "errno", "number", "pgcode", "sqlstate", "sqlite_errorname")
-
-
-def _is_unique_violation(error: BaseException) -> bool:
-    """TS ``isUniqueViolation``: a driver code names the failure. ORM wrappers are followed
-    through ``orig`` (SQLAlchemy) and ``__cause__``, since their message can carry the query
-    parameters. Wording decides only for an error without any code, so a message echoing
-    user input ("duplicate") is not read as a unique violation."""
-    seen: set[int] = set()
-    current: BaseException | None = error
-    while current is not None and id(current) not in seen:
-        seen.add(id(current))
-        codes = [getattr(current, a, None) for a in _CODE_ATTRS]
-        if any(str(c) in _UNIQUE_VIOLATION_CODES for c in codes if c is not None):
-            return True
-        inner = getattr(current, "orig", None) or current.__cause__
-        if isinstance(inner, BaseException):
-            current = inner
-            continue
-        if any(c is not None for c in codes):
-            return False
-        return bool(_UNIQUE_VIOLATION_MESSAGE.search(str(current)))
-    return False
-
 
 _MAX_SAFE_INT = 2**53 - 1
 
@@ -262,7 +229,7 @@ async def create_resource_endpoint(ctx: Ctx, opts: Any) -> AuthResponse:
     try:
         created = await ctx.adapter.create("oauthResource", _resource_row(data, _now()))
     except Exception as exc:
-        if _is_unique_violation(exc):
+        if is_unique_violation(exc):
             raise duplicate from exc
         raise
     if not created:
@@ -348,7 +315,7 @@ async def link_client_resource_endpoint(
             {"clientId": client_id, "resourceId": resource_id, "createdAt": _now()},
         )
     except Exception as exc:
-        if _is_unique_violation(exc):
+        if is_unique_violation(exc):
             return already
         raise
     return {"linked": True}
