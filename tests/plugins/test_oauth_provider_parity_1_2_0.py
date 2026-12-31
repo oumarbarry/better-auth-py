@@ -1026,3 +1026,42 @@ def test_advertised_token_endpoint_auth_methods_are_checked(methods, message):
 
     with pytest.raises(ValueError, match="^" + message.replace(".", r"\.") + "$"):
         OAuthProviderPlugin(advertised_metadata={"token_endpoint_auth_methods_supported": methods})
+
+
+# --- 75c0821fa DPoP proofs recorded in secondary storage ----------------------------------
+
+
+async def test_dpop_proofs_are_recorded_in_secondary_storage():
+    from test_oauth_provider_dpop_tokens import TOKEN_URL as DPOP_TOKEN_URL
+    from test_oauth_provider_dpop_tokens import USERINFO_URL, Key, code_form, post_token
+    from test_oauth_provider_token import CONSENT, LOGIN, ORIGIN, seed
+    from test_oauth_provider_token import make_client as token_client
+
+    from better_auth.plugins_ext.jwt import JWTPlugin
+    from better_auth.plugins_ext.oauth_provider import OAuthProviderPlugin
+    from better_auth.secondary_storage import MemorySecondaryStorage
+    from conftest import make_auth
+
+    storage = MemorySecondaryStorage()
+    auth = make_auth(
+        base_url=ORIGIN,
+        secondary_storage=storage,
+        plugins=[JWTPlugin(), OAuthProviderPlugin(login_page=LOGIN, consent_page=CONSENT)],
+    )
+    await seed(auth)
+    key = Key()
+    async with token_client(auth) as c:
+        await sign_up(c)
+        form = await code_form(c)
+        res = await post_token(c, form, await key.proof("POST", DPOP_TOKEN_URL))
+        assert res.status_code == 200, res.text
+        access = res.json()["access_token"]
+        headers = {
+            "authorization": f"DPoP {access}",
+            "dpop": await key.proof("GET", USERINFO_URL, access),
+        }
+        assert (await c.get(USERINFO_URL, headers=headers)).status_code == 200
+        replay = await c.get(USERINFO_URL, headers=headers)
+    assert replay.status_code == 401
+    assert replay.json()["error"] == "invalid_dpop_proof"
+    assert len([k for k in storage._store if k.startswith("dpop-proof:")]) == 2

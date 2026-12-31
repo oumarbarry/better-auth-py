@@ -129,10 +129,30 @@ class _DatabaseDpopReplayStore:
         )
 
 
+class _SecondaryStorageDpopReplayStore:
+    def __init__(self, storage: Any) -> None:
+        self._storage = storage
+
+    async def reserve(self, *, key: str, expires_at: datetime, now: datetime) -> bool:
+        # ``increment`` is atomic, so exactly one caller sees the first count.
+        ttl = max(1, math.ceil((expires_at - now).total_seconds()))
+        return await self._storage.increment(f"dpop-proof:{key}", ttl) == 1
+
+
 def create_dpop_replay_store(reservations: DpopReplayReservations) -> DpopReplayStore:
-    """TS ``createDpopReplayStore`` (dpop.ts:103): cross-instance replay protection on the
-    verification table, row identifier ``dpop-proof:<key>``, value ``<key>``. A
-    secondary-storage-only deployment raises (fails closed)."""
+    """TS ``createDpopReplayStore`` (dpop.ts:131, 75c0821fa): cross-instance replay
+    protection. Proofs go to secondary storage (key ``dpop-proof:<key>``) when verification
+    values live there, otherwise to the verification table (identifier ``dpop-proof:<key>``,
+    value ``<key>``). Pass the internal adapter, which carries both settings."""
+    storage = getattr(reservations, "secondary_storage", None)
+    # ponytail: TS requires an atomic increment; a store without one keeps the database
+    # path, which raises on a secondary-storage-only deployment (fail closed).
+    if (
+        storage is not None
+        and not getattr(reservations, "verification_store_in_database", True)
+        and callable(getattr(storage, "increment", None))
+    ):
+        return _SecondaryStorageDpopReplayStore(storage)
     return _DatabaseDpopReplayStore(reservations)
 
 

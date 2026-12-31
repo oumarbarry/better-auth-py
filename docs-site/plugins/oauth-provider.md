@@ -199,7 +199,9 @@ Clients stored by 1.0 keep working until they are updated.
   access token a `cnf.jkt` claim. UserInfo and introspection check the
   binding. A client or resource can require it. The proof's `htu` must be
   the public URL built from `base_url`, so it still matches behind a proxy
-  that rewrites the host.
+  that rewrites the host. Each proof works once: its `jti` is recorded in
+  secondary storage when verification values live there, otherwise in the
+  `verification` table.
 - Refresh tokens rotate on every use. With `refresh_token_reuse_interval`,
   the previous token sent again within the interval returns the cached
   response, for the same client, scopes, resources and DPoP key.
