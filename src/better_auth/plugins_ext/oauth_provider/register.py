@@ -1023,7 +1023,7 @@ async def create_client_endpoint(ctx: Ctx, opts: Any, *, admin: bool = False) ->
             if issue := resource_uri_issue(identifier):
                 raise OAuthError(400, "invalid_request", f"resources.{index}: {issue}")
         for identifier in dict.fromkeys(requested_resources):
-            await assert_resource_privileges(ctx, session, opts, "link", identifier)
+            await assert_resource_privileges(ctx, session, opts, "link", str(identifier))
     response = await persist_client_registration(
         ctx,
         opts,

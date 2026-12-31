@@ -18,7 +18,7 @@ from test_oauth_provider_clients import RP, admin_ctx, plugin_of, register
 from test_oauth_provider_clients import provider_auth as clients_auth
 from test_oauth_provider_clients import row as client_row
 
-from better_auth.types import APIError
+from better_auth.types import APIError, AuthResponse
 from conftest import make_client as make_test_client
 from conftest import sign_up
 
@@ -212,7 +212,8 @@ async def test_admin_update_can_disable_a_client_and_privileges_see_the_client_i
         updated = await plugin_of(auth).admin_update_client(
             await admin_ctx(auth, client, update, "/admin/oauth2/update-client")
         )
-        assert dict(updated)["disabled"] is True
+        assert not isinstance(updated, AuthResponse)
+        assert updated["disabled"] is True
         assert (await client_row(auth, client_id))["disabled"] is True
         # The owner endpoint still ignores disabled.
         res = await client.post(
@@ -1179,3 +1180,136 @@ async def test_a_decoder_failure_is_still_a_server_error():
         async with token_client(auth) as c:
             res = await introspect(c, token="x", client_id="client-1", client_secret=SECRET)
             assert res.status_code == 500
+
+
+# --- 7db8d0b56 / ddec4d7c4 shared jwks_uri fetches -----------------------------------------
+
+JWKS_URI = "https://rp.example.com/jwks"
+
+
+@pytest.fixture
+def jwks_module(monkeypatch):
+    from better_auth.plugins_ext.oauth_provider import client_assertion as ca
+
+    monkeypatch.setattr(ca, "_jwks_cache", {})
+    monkeypatch.setattr(ca, "_jwks_fetches", {})
+    return ca
+
+
+def _fake_fetcher(monkeypatch, ca, results):
+    """Each call takes the next (gate, outcome); an Exception outcome is raised."""
+    import asyncio
+
+    calls = []
+
+    async def fetch(uri):
+        index = len(calls)
+        calls.append(uri)
+        gate, outcome = results[index]
+        if gate is not None:
+            await gate.wait()
+        await asyncio.sleep(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(ca, "_fetch_jwks_from_uri", fetch)
+    return calls
+
+
+async def test_concurrent_callers_share_one_jwks_fetch(monkeypatch, jwks_module):
+    import asyncio
+
+    ca = jwks_module
+    gate = asyncio.Event()
+    calls = _fake_fetcher(monkeypatch, ca, [(gate, {"keys": ["a"]})])
+    tasks = [asyncio.ensure_future(ca._load_jwks("k", JWKS_URI)) for _ in range(3)]
+    await asyncio.sleep(0)
+    gate.set()
+    assert await asyncio.gather(*tasks) == [{"keys": ["a"]}] * 3
+    assert len(calls) == 1
+    assert ca._jwks_fetches == {}
+
+
+async def test_a_joined_failure_gets_its_own_fetch(monkeypatch, jwks_module):
+    import asyncio
+
+    ca = jwks_module
+    gate = asyncio.Event()
+    calls = _fake_fetcher(monkeypatch, ca, [(gate, RuntimeError("down")), (None, {"keys": ["b"]})])
+    starter = asyncio.ensure_future(ca._load_jwks("k", JWKS_URI))
+    await asyncio.sleep(0)
+    joiner = asyncio.ensure_future(ca._load_jwks("k", JWKS_URI))
+    await asyncio.sleep(0)
+    gate.set()
+    with pytest.raises(RuntimeError):
+        await starter
+    assert await joiner == {"keys": ["b"]}
+    assert len(calls) == 2
+
+
+async def test_the_newest_fetch_wins_and_older_ones_answer_with_it(monkeypatch, jwks_module):
+    import asyncio
+
+    ca = jwks_module
+    old_gate = asyncio.Event()
+    _fake_fetcher(monkeypatch, ca, [(old_gate, {"keys": ["old"]}), (None, {"keys": ["new"]})])
+    older = asyncio.ensure_future(ca._load_jwks("k", JWKS_URI))
+    await asyncio.sleep(0)
+    newer = await ca._load_jwks("k", JWKS_URI, lambda _f: False)  # a refetch that cannot join
+    old_gate.set()
+    assert newer == {"keys": ["new"]}
+    assert await older == {"keys": ["new"]}
+    assert ca._jwks_cache["k"][0] == {"keys": ["new"]}
+
+
+async def test_a_refetch_joins_only_a_fetch_started_after_the_request(monkeypatch, jwks_module):
+    import asyncio
+
+    ca = jwks_module
+    gate = asyncio.Event()
+    calls = _fake_fetcher(monkeypatch, ca, [(gate, {"keys": ["pre"]}), (None, {"keys": ["post"]})])
+    early = asyncio.ensure_future(ca._load_jwks("k", JWKS_URI))
+    await asyncio.sleep(0)
+    requested = ca._peek_sequence()
+    client = {"jwksUri": JWKS_URI}
+    monkeypatch.setattr(ca, "_cache_key", lambda _c: "k")
+    refreshed = await ca._refetch_client_jwks(client, requested)
+    gate.set()
+    await early
+    assert refreshed == {"keys": ["post"]}
+    assert len(calls) == 2
+
+
+def test_the_jwks_cache_evicts_the_least_recently_used_set(monkeypatch, jwks_module):
+    ca = jwks_module
+    monkeypatch.setattr(ca, "_JWKS_CACHE_MAX_ENTRIES", 2)
+    ca._cache_set("a", {"keys": ["a"]}, 0, 0)
+    ca._cache_set("b", {"keys": ["b"]}, 0, 1)
+    ca._cache_read("a")
+    ca._cache_set("c", {"keys": ["c"]}, 0, 2)
+    assert list(ca._jwks_cache) == ["a", "c"]
+
+
+async def test_a_failed_refresh_serves_the_set_a_concurrent_refresh_stored(
+    monkeypatch, jwks_module
+):
+    import asyncio
+    import time
+
+    ca = jwks_module
+    key = ca._cache_key({"jwksUri": JWKS_URI})
+    ca._cache_set(key, {"keys": ["expired"]}, time.time() - 3 * ca._JWKS_CACHE_TTL_S, 0)
+
+    async def no_ssrf(_ctx, _uri):
+        return None
+
+    monkeypatch.setattr(ca, "_validate_jwks_uri", no_ssrf)
+
+    async def failing_load(cache_key, _uri, *_):
+        await asyncio.sleep(0)
+        ca._cache_set(cache_key, {"keys": ["fresh"]}, time.time(), 5)  # stored meanwhile
+        raise RuntimeError("down")
+
+    monkeypatch.setattr(ca, "_load_jwks", failing_load)
+    assert await ca._fetch_client_jwks(None, {"jwksUri": JWKS_URI}) == {"keys": ["fresh"]}

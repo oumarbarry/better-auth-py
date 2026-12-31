@@ -9,6 +9,7 @@ of ``private_key_jwt:{clientId}:{jti}``: a replay collides on the key on every r
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import math
@@ -53,7 +54,7 @@ _JSON_CONTENT_TYPE = re.compile(r"^application/(?:[-\w.]+\+)?json\s*(?:;|$)", re
 #: ``{cache key: (jwks, fetched_at)}`` shared per process.
 #: ponytail: one module-level cache (TS keys it per provider options object); fine while one
 #: provider runs per process, key by plugin instance if several ever share one.
-_jwks_cache: dict[str, tuple[dict[str, Any], float]] = {}
+_jwks_cache: dict[str, tuple[dict[str, Any], float, int]] = {}  # set, fetched_at, sequence
 
 
 def _invalid_client(description: str, status: int = 400) -> OAuthError:
@@ -183,11 +184,107 @@ async def _fetch_jwks_from_uri(jwks_uri: str) -> dict[str, Any] | None:
     return result["jwks"] if result["valid"] else None
 
 
-def _cache_set(key: str, jwks: dict[str, Any], now: float) -> None:
+def _cache_read(key: str) -> tuple[dict[str, Any], float, int] | None:
+    """Re-inserting on read keeps the least recently used set first in line for eviction
+    (TS ``readJwksCache``, 7db8d0b56)."""
+    entry = _jwks_cache.pop(key, None)
+    if entry is not None:
+        _jwks_cache[key] = entry
+    return entry
+
+
+def _cache_set(key: str, jwks: dict[str, Any], fetched_at: float, sequence: int) -> dict[str, Any]:
+    """Store a fetched set unless a fetch that started later already stored one; returns the
+    set to answer with (TS ``setJwksCache``)."""
+    current = _jwks_cache.get(key)
+    if current and current[2] > sequence:
+        return current[0]
     _jwks_cache.pop(key, None)
-    _jwks_cache[key] = (jwks, now)
+    _jwks_cache[key] = (jwks, fetched_at, sequence)
     if len(_jwks_cache) > _JWKS_CACHE_MAX_ENTRIES:
         _jwks_cache.pop(next(iter(_jwks_cache)))
+    return jwks
+
+
+class _JwksFetch:
+    def __init__(self, task: asyncio.Task[Any], started_at: float, sequence: int) -> None:
+        self.task = task
+        self.started_at = started_at
+        self.sequence = sequence
+
+    def is_live(self, now: float) -> bool:
+        # A fetch past its timeout is dead; one from another event loop cannot be awaited.
+        return (
+            now - self.started_at < _JWKS_FETCH_TIMEOUT_S
+            and self.task.get_loop() is asyncio.get_running_loop()
+        )
+
+
+#: Fetch in flight per cache key, kept apart so a failure never evicts a set.
+_jwks_fetches: dict[str, _JwksFetch] = {}
+_jwks_next_sequence = [0]
+
+
+def _peek_sequence() -> int:
+    """The sequence the next fetch takes (TS ``cache.nextSequence``)."""
+    return _jwks_next_sequence[0]
+
+
+def _take_sequence() -> int:
+    sequence = _jwks_next_sequence[0]
+    _jwks_next_sequence[0] += 1
+    return sequence
+
+
+async def _load_jwks(
+    key: str, jwks_uri: str, can_join: Callable[[_JwksFetch], bool] = lambda _f: True
+) -> dict[str, Any] | None:
+    """TS ``loadJwks`` (7db8d0b56): one request per ``jwks_uri`` shared between callers. A
+    caller joins a fetch in flight only when ``can_join`` accepts it and bounds its own wait.
+    If the joined fetch fails or returns an invalid set, it makes one fetch of its own."""
+
+    def start(joinable: Callable[[_JwksFetch], bool]) -> tuple[_JwksFetch, bool]:
+        now = time.time()
+        for stale_key, fetch in list(_jwks_fetches.items()):
+            if not fetch.is_live(now):
+                del _jwks_fetches[stale_key]
+        current = _jwks_fetches.get(key)
+        if current and joinable(current):
+            return current, True
+        started_at, sequence = time.time(), _take_sequence()
+
+        async def run() -> dict[str, Any] | None:
+            jwks = await _fetch_jwks_from_uri(jwks_uri)
+            # A newer fetch may have stored its set while this one ran: answer with that.
+            return None if jwks is None else _cache_set(key, jwks, started_at, sequence)
+
+        fetch = _JwksFetch(asyncio.ensure_future(run()), started_at, sequence)
+
+        def done(task: asyncio.Task[Any]) -> None:
+            if not task.cancelled():
+                task.exception()  # retrieved here, so a timed-out waiter leaves no warning
+            if _jwks_fetches.get(key) is fetch:
+                del _jwks_fetches[key]
+
+        fetch.task.add_done_callback(done)
+        _jwks_fetches[key] = fetch
+        return fetch, False
+
+    async def settle(fetch: _JwksFetch) -> dict[str, Any] | None:
+        remaining = max(0.0, fetch.started_at + _JWKS_FETCH_TIMEOUT_S - time.time())
+        # shield: one caller giving up never cancels the request others wait on.
+        return await asyncio.wait_for(asyncio.shield(fetch.task), remaining)
+
+    first, joined = start(can_join)
+    try:
+        result = await settle(first)
+        if result is not None or not joined:
+            return result
+    except Exception:
+        if not joined:
+            raise
+    retry, _ = start(lambda f: f is not first and can_join(f))
+    return await settle(retry)
 
 
 def _cache_key(client: dict[str, Any]) -> str:
@@ -216,34 +313,40 @@ async def _fetch_client_jwks(ctx: Ctx, client: dict[str, Any]) -> dict[str, Any]
         raise _invalid_client("client has no JWKS configured")
     await _validate_jwks_uri(ctx, jwks_uri)
 
-    now = time.time()
     key = _cache_key(client)
-    cached = _jwks_cache.get(key)
-    if cached and now - cached[1] < _JWKS_CACHE_TTL_S:
+    cached = _cache_read(key)
+    if cached and time.time() - cached[1] < _JWKS_CACHE_TTL_S:
         return cached[0]
     try:
-        jwks = await _fetch_jwks_from_uri(jwks_uri)
+        jwks = await _load_jwks(key, jwks_uri)
     except Exception:
-        if cached and now - cached[1] < _JWKS_CACHE_TTL_S * 2:
-            return cached[0]
+        # A concurrent refresh may have replaced or evicted the set while we waited
+        # (TS ddec4d7c4).
+        current = _cache_read(key)
+        if current and time.time() - current[1] < _JWKS_CACHE_TTL_S * 2:
+            return current[0]
         raise _invalid_client("failed to fetch client JWKS") from None
     if jwks is None:
         raise _invalid_client("failed to fetch client JWKS")
-    _cache_set(key, jwks, now)
     return jwks
 
 
-async def _refetch_client_jwks(client: dict[str, Any]) -> dict[str, Any] | None:
-    """TS ``refetchClientJwks``: bypass the cache once after a key miss (client key rotation)."""
+async def _refetch_client_jwks(
+    client: dict[str, Any], requested_sequence: int
+) -> dict[str, Any] | None:
+    """TS ``refetchClientJwks``: bypass the cache once after a key miss (client key rotation).
+    Only a fetch that started after the assertion arrived is shared: an earlier one may
+    predate the key the assertion names."""
     if not client.get("jwksUri"):
         return None
     try:
-        jwks = await _fetch_jwks_from_uri(client["jwksUri"])
+        return await _load_jwks(
+            _cache_key(client),
+            client["jwksUri"],
+            lambda fetch: fetch.sequence >= requested_sequence,
+        )
     except Exception:
         return None
-    if jwks is not None:
-        _cache_set(_cache_key(client), jwks, time.time())
-    return jwks
 
 
 class _NoMatchingKey(Exception):
@@ -371,6 +474,7 @@ async def verify_client_assertion(
     ``endpoint_audience_only`` drops the issuer audience, so an assertion minted for another
     endpoint cannot be redirected to one that changes credentials. ``assert_client`` runs on
     the looked-up client before any key fetch or jti use (fe550a9c5)."""
+    requested_sequence = _peek_sequence()
     if client_assertion_type != CLIENT_ASSERTION_TYPE:
         raise _invalid_client("unsupported client_assertion_type")
     try:
@@ -432,7 +536,7 @@ async def verify_client_assertion(
     try:
         payload = _verify_with_jwks(client_assertion, jwks, header, options)
     except _NoMatchingKey:
-        refreshed = await _refetch_client_jwks(client)
+        refreshed = await _refetch_client_jwks(client, requested_sequence)
         if refreshed is None:
             raise failed from None
         try:
