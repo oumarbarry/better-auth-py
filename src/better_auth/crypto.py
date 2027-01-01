@@ -23,6 +23,7 @@ from urllib.parse import quote, unquote, urlencode
 
 import jwt
 from nacl import bindings as sodium
+from nacl.exceptions import CryptoError
 
 # better-auth scrypt config (@better-auth/utils/password)
 _SCRYPT_N = 16384
@@ -127,14 +128,33 @@ def sign_value(secret: str, value: str) -> str:
     return quote(f"{value}.{_signature(secret, value)}", safe="")
 
 
-def unsign_value(secret: str, signed: str) -> str | None:
+def unsign_value(secret: str | Sequence[str], signed: str) -> str | None:
+    """The value inside a signed cookie, or None. ``secret`` may list every secret that
+    could have signed it (``BetterAuth.verification_secrets``), so values signed before
+    a rotation keep verifying."""
     decoded = unquote(signed)
     value, _, signature = decoded.rpartition(".")
     if not value or len(signature) != 44 or not signature.endswith("="):
         return None
-    if not same_text(signature, _signature(secret, value)):
+    secrets = [secret] if isinstance(secret, str) else secret
+    if not any(same_text(signature, _signature(key, value)) for key in secrets):
         return None
     return value
+
+
+def verification_secrets(secret: str, config: SecretLike) -> list[str]:
+    """Every secret a signed value may carry: ``secret`` (what this port signs with)
+    first, then the current version, the other versions and the legacy secret.
+
+    Ahead of TS: its ``getVerificationSecrets`` (d503c9fd9) was reverted before 1.7.31.
+    """
+    out = [secret]
+    if isinstance(config, SecretConfig):
+        current = config.keys.get(config.current_version)
+        for key in (current, *config.keys.values(), config.legacy_secret):
+            if key and key not in out:
+                out.append(key)
+    return out
 
 
 ENVELOPE_PREFIX = "$ba$"  # TS crypto/index.ts formatEnvelope; key-rotation envelope "$ba$<v>$<hex>"
@@ -228,8 +248,17 @@ def symmetric_decrypt(
                     f"Secret version {version} not found in keys (key may have been retired)"
                 )
             return _raw_decrypt(key, ciphertext)
-        if secret.legacy_secret:
-            return _raw_decrypt(secret.legacy_secret, payload)
+        # A bare-hex payload carries no version: it may predate the rotation (legacy)
+        # or have been written by this port, which encrypts with the plain ``secret``.
+        # The cipher authenticates, so a wrong key fails rather than decrypting garbage.
+        candidates = [secret.legacy_secret, *secret.keys.values()]
+        for key in dict.fromkeys(k for k in candidates if k):
+            try:
+                return _raw_decrypt(key, payload)
+            except CryptoError:
+                continue
+        if secret.legacy_secret or secret.keys:
+            raise CryptoError("Decryption failed with every configured secret")
         raise ValueError(
             "Cannot decrypt legacy bare-hex payload: no legacy secret available. "
             "Set BETTER_AUTH_SECRET for backwards compatibility."
@@ -257,12 +286,13 @@ def parse_secrets_env(env_value: str | None) -> list[tuple[int, str]] | None:
     if not env_value:
         return None
     out: list[tuple[int, str]] = []
-    for raw in env_value.split(","):
+    # TS 4cdcb1c00: errors name the entry's position, never its text (it holds a secret)
+    for position, raw in enumerate(env_value.split(","), 1):
         item = raw.strip()
         colon = item.find(":")
         if colon == -1:
             raise ValueError(
-                f'Invalid BETTER_AUTH_SECRETS entry: "{item}". '
+                f"Invalid BETTER_AUTH_SECRETS entry at position {position}. "
                 'Expected format: "<version>:<secret>"'
             )
         version_str = item[:colon]
@@ -272,7 +302,7 @@ def parse_secrets_env(env_value: str | None) -> list[tuple[int, str]] | None:
             version = -1
         if version < 0 or str(version) != version_str.strip():
             raise ValueError(
-                f'Invalid version in BETTER_AUTH_SECRETS: "{version_str}". '
+                f"Invalid version in BETTER_AUTH_SECRETS entry at position {position}. "
                 "Version must be a non-negative integer."
             )
         value = item[colon + 1 :].strip()
@@ -386,26 +416,33 @@ def sign_email_verification_token(
     return jwt.encode(payload, secret, algorithm="HS256")
 
 
-def decode_email_verification_token(secret: str, token: str) -> dict[str, Any]:
+def decode_email_verification_token(secret: str | Sequence[str], token: str) -> dict[str, Any]:
     """Verify + decode an email-verification JWT (HS256 only, matching TS's
     ``jwtVerify(token, secret, {algorithms:["HS256"]})``). Raises
     ``jwt.ExpiredSignatureError`` / ``jwt.InvalidTokenError`` on failure — callers
     map those to ``TOKEN_EXPIRED`` / ``INVALID_TOKEN``.
     """
-    return jwt.decode(token, secret, algorithms=["HS256"])
+    secrets = [secret] if isinstance(secret, str) else list(secret)
+    for key in secrets[:-1]:
+        try:
+            return jwt.decode(token, key, algorithms=["HS256"])
+        except jwt.InvalidSignatureError:
+            continue
+    return jwt.decode(token, secrets[-1], algorithms=["HS256"])
 
 
 # --- TOTP / HOTP (@better-auth/utils createOTP; RFC 4226 / 6238) ---------------------------
 
 
-def generate_hotp(secret: str, counter: int, digits: int = 6, hash: str = "SHA-1") -> str:
+def generate_hotp(secret: str | bytes, counter: int, digits: int = 6, hash: str = "SHA-1") -> str:
     """RFC-4226 HOTP, byte-parity with ``@better-auth/utils`` ``createOTP().hotp``. The HMAC key is
     the UTF-8 bytes of the ``secret`` STRING (no base32 decode); ``counter`` is 8-byte big-endian;
     default hash SHA-1. ``digits`` is 1-8 (default 6)."""
     if digits < 1 or digits > 8:
         raise ValueError("Digits must be between 1 and 8")
     algo = hash.replace("-", "").lower()
-    mac = hmac.new(secret.encode(), counter.to_bytes(8, "big"), algo).digest()
+    key = secret.encode() if isinstance(secret, str) else secret  # bytes: an imported key
+    mac = hmac.new(key, counter.to_bytes(8, "big"), algo).digest()
     offset = mac[-1] & 0x0F
     truncated = (
         (mac[offset] & 0x7F) << 24
@@ -417,7 +454,7 @@ def generate_hotp(secret: str, counter: int, digits: int = 6, hash: str = "SHA-1
 
 
 def generate_totp(
-    secret: str, *, digits: int = 6, period: int = 30, now: float | None = None
+    secret: str | bytes, *, digits: int = 6, period: int = 30, now: float | None = None
 ) -> str:
     """RFC-6238 TOTP. ``now`` is UNIX seconds (injectable); counter = ``floor(now/period)``,
     matching TS ``createOTP().totp`` (``floor(Date.now()/(period*1000))``)."""
@@ -428,7 +465,7 @@ def generate_totp(
 def verify_totp(
     otp: str,
     *,
-    secret: str,
+    secret: str | bytes,
     digits: int = 6,
     period: int = 30,
     window: int = 1,
@@ -436,12 +473,32 @@ def verify_totp(
 ) -> bool:
     """Check ``otp`` against counters ``floor(now/period) ± window`` with a constant-time compare
     (TS ``verifyTOTP``, default window 1). The full window is always evaluated — no early exit."""
+    return bool(
+        totp_steps(otp, secret=secret, digits=digits, period=period, window=window, now=now)
+    )
+
+
+def totp_steps(
+    otp: str,
+    *,
+    secret: str | bytes,
+    digits: int = 6,
+    period: int = 30,
+    window: int = 1,
+    now: float | None = None,
+) -> list[int]:
+    """Every time step in the window whose code equals ``otp``; empty means a wrong code.
+
+    All candidates are compared so timing does not tell which step matched. Two steps
+    rarely share a code; returning both lets a caller spend both, so the code cannot
+    verify again under the other step once the window moves.
+    """
     seconds = time.time() if now is None else now
     counter = math.floor(seconds / period)
-    matched = False
+    matched: list[int] = []
     for i in range(-window, window + 1):
-        candidate = generate_hotp(secret, counter + i, digits=digits)
-        matched = _constant_time_equal(otp, candidate) or matched
+        if _constant_time_equal(otp, generate_hotp(secret, counter + i, digits=digits)):
+            matched.append(counter + i)
     return matched
 
 
@@ -455,12 +512,15 @@ def _constant_time_equal(a: str, b: str) -> bool:
     return difference == 0
 
 
-def otpauth_url(secret: str, issuer: str, account: str, digits: int = 6, period: int = 30) -> str:
+def otpauth_url(
+    secret: str | bytes, issuer: str, account: str, digits: int = 6, period: int = 30
+) -> str:
     """``otpauth://totp/…`` provisioning URI, byte-parity with TS ``createOTP().url``. The secret is
     exposed as base32 (RFC 4648, no padding) of its UTF-8 bytes; query params are ordered secret,
     issuer, digits, period (TS ``URLSearchParams``)."""
     label = f"{quote(issuer, safe='')}:{quote(account, safe='')}"
-    b32 = base64.b32encode(secret.encode()).rstrip(b"=").decode()
+    key = secret.encode() if isinstance(secret, str) else secret
+    b32 = base64.b32encode(key).rstrip(b"=").decode()
     params = urlencode(
         [("secret", b32), ("issuer", issuer), ("digits", str(digits)), ("period", str(period))]
     )
@@ -498,7 +558,7 @@ def encode_jwk_private_key(secret: str, private_jwk: dict[str, str]) -> str:
     return json.dumps(symmetric_encrypt(secret, json.dumps(private_jwk)))
 
 
-def decode_jwk_private_key(secret: str, stored: str) -> dict[str, str]:
+def decode_jwk_private_key(secret: SecretLike, stored: str) -> dict[str, str]:
     """Inverse of :func:`encode_jwk_private_key` (TS on read: ``JSON.parse`` → ``symmetricDecrypt``
     → ``JSON.parse``)."""
     return json.loads(symmetric_decrypt(secret, json.loads(stored)))

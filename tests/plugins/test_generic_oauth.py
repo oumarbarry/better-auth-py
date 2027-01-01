@@ -802,3 +802,78 @@ async def test_access_token_beside_an_id_token_brings_in_no_profile():
         )
         assert r.status_code == 401
         assert seen == [""]
+
+
+# --- headers on JWKS and refresh, HubSpot token path (TS 91052614c, c3a94c546, 1391673e2) ---
+
+
+@pytest.mark.parametrize(
+    ("jwks_uri", "sent"), [(f"{IDP}/jwks", True), ("https://keys.example.net/jwks", False)]
+)
+async def test_discovery_headers_reach_a_same_origin_jwks_only(jwks_uri: str, sent: bool):
+    doc = discovery_doc(jwks_uri=jwks_uri, id_token_signing_alg_values_supported=["RS256"])
+    seen: list[httpx.Request] = []
+    state: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("openid-configuration"):
+            return httpx.Response(200, json=doc)
+        if path == "/token":
+            token = signed_id_token(nonce=state["nonce"])
+            return httpx.Response(200, json={"access_token": "at", "id_token": token})
+        if path == "/jwks":
+            seen.append(request)
+            return httpx.Response(200, json={"keys": [JWK]})
+        return httpx.Response(404)
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    auth = plugin_auth(
+        cfg(discovery_url=DISCOVERY, discovery_headers={"Epic-Client-ID": "e"}), http_client=http
+    )
+    async with make_client(auth) as client:
+        q = query_of(await sign_in(client))
+        state["nonce"] = q["nonce"][0]
+        cb = await client.get(f"/api/auth/callback/acme?code=c&state={q['state'][0]}")
+    assert cb.headers["location"] == "http://testserver/dashboard"
+    assert ("epic-client-id" in seen[0].headers) is sent
+
+
+async def test_authorization_headers_are_sent_on_refresh():
+    record: list[httpx.Request] = []
+    auth = plugin_auth(
+        cfg(authentication="basic", authorization_headers={"X-Qonto": "t", "Authorization": "x"}),
+        http_client=idp_http(
+            record=record,
+            token={"access_token": "at", "refresh_token": "rt"},
+            userinfo={**PROFILE, "id": "u1"},
+        ),
+    )
+    async with make_client(auth) as client:
+        started = await sign_in(client)
+        await client.get(f"/api/auth/callback/acme?code=c&state={query_of(started)['state'][0]}")
+        account = await auth.adapter.find_one("account", [Where("providerId", "acme")])
+        assert account is not None
+        r = await client.post("/api/auth/refresh-token", json={"accountId": account["id"]})
+        assert r.status_code == 200, r.text
+    exchange, refresh = [r for r in record if r.url.path == "/token"]
+    for request in (exchange, refresh):
+        assert request.headers["x-qonto"] == "t"
+        # client authentication replaces a same-name header instead of joining it
+        assert request.headers.get_list("authorization") == [request.headers["authorization"]]
+        assert request.headers["authorization"].startswith("Basic ")
+
+
+async def test_hubspot_token_is_one_path_segment():
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json={"user_id": 1, "user": "a@b.c"})
+
+    getter: Any = hubspot(client_id="c").get_user_info
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        assert await getter.fetch(OAuthTokens(access_token="a/b?c#d"), http) is not None
+        assert seen[0].url.raw_path == b"/oauth/v1/access-tokens/a%2Fb%3Fc%23d"
+        assert await getter.fetch(OAuthTokens(), http) is None
+    assert len(seen) == 1  # no request without a token

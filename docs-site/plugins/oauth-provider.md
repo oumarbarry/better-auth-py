@@ -62,7 +62,9 @@ All options are keyword arguments of `OAuthProviderPlugin`.
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
 | `scopes` | `list[str] \| None` | `["openid", "profile", "email", "offline_access"]` | Supported scopes advertised in discovery. |
+| `require_openid` | `bool` | `False` | Every `/oauth2/authorize` request must include the `openid` scope. A request without it, even one with no `scope` at all, goes back to the `redirect_uri` with `invalid_scope`. Device authorization is not affected. Needs `openid` in `scopes`. |
 | `code_expires_in` | `int` | `600` | Authorization-code lifetime (seconds). |
+| `signed_query_expires_in` | `int \| None` | `None` | Seconds the signed authorize query sent to your login and consent pages stays valid. Each redirect to one of those pages signs a new query. Defaults to `code_expires_in`. Keep it as short as your sign-in allows: with `prompt=login`, any sign-in after the query was signed counts as the new login. |
 | `access_token_expires_in` | `int` | `3600` | Access-token lifetime. |
 | `m2m_access_token_expires_in` | `int` | `3600` | Client-credentials token lifetime. |
 | `id_token_expires_in` | `int` | `36000` | Id-token lifetime. |
@@ -78,6 +80,8 @@ All options are keyword arguments of `OAuthProviderPlugin`.
 | --- | --- | --- | --- |
 | `bind_client_auth_method` | `bool` | `True` | A client must use its registered `token_endpoint_auth_method`. `False` lets `client_secret_basic` and `client_secret_post` stand in for each other. |
 | `assertion_max_lifetime` | `int` | `300` | Maximum seconds between now and a `private_key_jwt` assertion's `exp` or `iat`. |
+| `assertion_clock_tolerance` | `float` | `0` | Seconds of clock difference accepted on a `private_key_jwt` assertion's `exp`, `nbf` and `iat`. Set it when a client's clock drifts and its assertions fail with `client assertion signature verification failed`. Values above `60` count as `60`, negative ones as `0`. |
+| `allow_client_key_rotation` | `bool` | `False` | Enables `POST /oauth2/client/rotate-keys`: a `private_key_jwt` client with inline `jwks` sends `client_assertion`, `client_assertion_type` and a new `jwks`. The assertion must be signed with a current key, have the rotation URL as `aud`, and is accepted once. Keys left out of the new set stop working at once. No user session is needed. Clients with a `jwks_uri` rotate their keys there. |
 | `dpop` | `dict \| None` | `None` | DPoP proof settings: `proofMaxAgeSeconds` (default `300`) and `signingAlgorithms` (default `EdDSA`, `ES256`, `ES512`, `PS256`, `RS256`). |
 
 ### Client registration
@@ -92,8 +96,9 @@ All options are keyword arguments of `OAuthProviderPlugin`.
 | `client_registration_default_resources` | `list[str] \| None` | `None` | Resources linked to every registered client. Every value must be in `resources`. |
 | `client_registration_allowed_resources` | `list[str] \| None` | `None` | Extra resources a registered client may request. Every value must be in `resources`. |
 | `client_registration_require_pkce` | `bool` | `True` | `False` lets confidential registered clients skip PKCE. |
-| `client_registration_client_secret_expiration` | `int \| str \| datetime \| None` | `None` | Expiry of dynamically registered client secrets. A duration string (`"30d"`) is added to the issue time. A number or `datetime` is the expiry time itself. |
-| `client_privileges` | `callable \| None` | `None` | Gate for client management actions. |
+| `client_registration_default_application_type` | `str` | `"web"` | `application_type` given to a dynamic registration that omits it: `"web"`, `"native"`, or `"infer"` (native when a redirect URI uses a custom scheme or `http` on `localhost`, `127.0.0.1` or `[::1]`, web otherwise). Helps native MCP clients such as Cursor. A value the client sends is kept. |
+| `client_registration_client_secret_expiration` | `int \| str \| datetime \| None` | `None` | Kept for compatibility with TypeScript, where it has no effect: the `oauthClient` table has no column for a secret expiry, so dynamically registered secrets never expire and `client_secret_expires_at` is `0`. |
+| `client_privileges` | `callable \| None` | `None` | Gate for client management actions. Receives `{"headers", "action", "session", "user", "clientId"}`. `clientId` is the requested client for actions on an existing one and `None` otherwise; it does not prove ownership. |
 | `client_reference` | `callable \| None` | `None` | `(session) -> reference id` stored on created clients (for example an organization id). |
 | `allow_public_client_prelogin` | `bool` | `False` | Enable `/oauth2/public-client-prelogin`. |
 
@@ -103,9 +108,11 @@ All options are keyword arguments of `OAuthProviderPlugin`.
 | --- | --- | --- | --- |
 | `login_page` | `str \| None` | `None` | Where an unauthenticated `/oauth2/authorize` redirects. |
 | `consent_page` | `str \| None` | `None` | Where consent is collected. |
-| `signup`, `select_account`, `post_login` | `dict \| None` | `None` | Extra screens in the authorize flow. |
+| `signup`, `select_account`, `post_login` | `dict \| None` | `None` | Extra screens in the authorize flow. `post_login["shouldRedirect"]` also receives `isContinuation`: `True` when the user comes back through `/oauth2/continue` with `postLogin`. The client sends that request, so check the session before returning `False`. |
 | `cached_trusted_clients` | `set[str] \| None` | `None` | Client ids cached in memory. They cannot be changed through the client endpoints. |
 | `request_uri_resolver` | `callable \| None` | `None` | Resolves a `request_uri` authorization parameter. |
+| `allow_insecure_redirect_uri` | `callable \| None` | `None` | `(url) -> bool` that admits an `http:` redirect or post-logout redirect URI the default rules refuse, for a deployment served over plain HTTP on a private network, or a web client on `localhost` in development. `url` is the `urllib.parse.urlsplit` result. Applies to registration, client updates, `/oauth2/authorize` and `/oauth2/end-session`. Raising refuses, and URIs with credentials or that browsers could read differently are always refused. A web client on loopback must use the registered port. Plain HTTP exposes codes to anyone on the network path: accept only hosts you control. |
+| `validate_redirect_uri` | `callable \| None` | `None` | `(redirect_uri, registered_uris, default_result) -> bool` (may be async) that decides whether `/oauth2/authorize` accepts a redirect URI, for example preview deployments with changing hosts. `default_result` is the built-in match. Returning `False` or raising rejects. URIs that browsers and Python could read differently (credentials, backslashes, spaces, control or non-ASCII characters, `https:` without `//` and a host) are refused before it runs. Accept only hosts you control. |
 
 ### Protected resources
 
@@ -115,7 +122,7 @@ All options are keyword arguments of `OAuthProviderPlugin`.
 | `enforce_per_client_resources` | `bool \| None` | `True` when unset | A requested resource must be linked to the client. |
 | `resource_seed_mode` | `str \| None` | `"insertOnly"` | How `resources` is written to the `oauthResource` table: `"insertOnly"`, `"merge"` (writes the fields present in the config) or `"overwrite"`. |
 | `cached_resources` | `set[str] \| None` | `None` | Resource identifiers kept in memory. |
-| `identifier_validator` | `callable \| None` | `None` | `(identifier) -> bool` that replaces the default RFC 8707 check (absolute URI, no fragment). |
+| `identifier_validator` | `callable \| None` | `None` | `(identifier) -> bool` that replaces the default RFC 8707 check (absolute URI, no fragment, not `javascript:`, `data:` or `vbscript:`). |
 | `resource_privileges` | `callable \| None` | `None` | Gate for the admin resource methods. Receives `{"headers", "action", "session", "user", "resourceId"}`. Without it, any signed-in user may manage resources. |
 
 ### Claims, storage and generators
@@ -125,12 +132,12 @@ All options are keyword arguments of `OAuthProviderPlugin`.
 | `custom_id_token_claims`, `custom_access_token_claims`, `custom_user_info_claims` | `callable \| None` | `None` | Extra claims. Custom ID token claims cannot replace protocol claims. |
 | `custom_token_response_fields` | `callable \| None` | `None` | Extra token response fields. |
 | `pairwise_secret` | `str \| None` | `None` | Enables pairwise subject identifiers. At least 32 characters. |
-| `advertised_metadata` | `dict \| None` | `None` | Overrides advertised discovery values (`scopes_supported` must be a subset of `scopes`). |
+| `advertised_metadata` | `dict \| None` | `None` | Overrides advertised discovery values. `scopes_supported` must be a subset of `scopes`. `token_endpoint_auth_methods_supported` replaces the derived list, for example to list `"none"` when public clients are created by an admin rather than through open registration. It changes what discovery says, not what the token endpoint accepts. The revocation list shows `"none"` exactly when this list does. |
 | `store_tokens` | `str \| dict` | `"hashed"` | How access and refresh tokens are stored. |
 | `store_client_secret` | `str \| dict \| None` | `None` (hashed with jwt; encrypted without) | How client secrets are stored. |
-| `prefix`, `generate_client_id`, `generate_client_secret`, `generate_refresh_token`, `generate_opaque_access_token`, `format_refresh_token` | various | `None` | Token and id formats. |
+| `prefix`, `generate_client_id`, `generate_client_secret`, `generate_refresh_token`, `generate_opaque_access_token`, `format_refresh_token` | various | `None` | Token and id formats. Introspection and revocation also pass values that are not refresh tokens to `format_refresh_token["decrypt"]`: raise a PyJWT error (`jwt.InvalidTokenError`) for a value it cannot decode, and the endpoint treats it as an unknown token. Any other error, `PyJWKClientError` included, is a server error. |
 | `disable_jwt_plugin` | `bool` | `False` | Run without the JWT plugin (see [Enable](#enable)). |
-| `rate_limit` | `dict \| None` | `None` | Per-endpoint `{"window", "max"}` or `False`, keyed by `register`, `authorize`, `token`, `introspect`, `revoke`, `userinfo`. |
+| `rate_limit` | `dict \| None` | `None` | Per-endpoint `{"window", "max"}` or `False`, keyed by `register`, `authorize`, `token`, `introspect`, `revoke`, `rotateClientKeys`, `userinfo`. |
 
 ### Deprecated
 
@@ -157,17 +164,28 @@ server-side `admin_create_client` method. The body uses RFC 7591 names:
 | `client_name`, `client_uri`, `logo_uri`, `contacts`, `tos_uri`, `policy_uri`, `software_id`, `software_version`, `software_statement` | Display and software metadata. |
 
 `/oauth2/register` also accepts `subject_type`, `resources` and
-`skip_consent`. The admin method also accepts `client_credentials_scopes`,
+`skip_consent`. It keeps the requested `grant_types` this server supports
+and drops the rest (the response lists what was kept); it refuses the
+request only when none is supported. Client creation and updates still
+refuse an unsupported grant. The admin method also accepts `client_credentials_scopes`,
 `client_secret_expires_at`, `skip_consent`, `enable_end_session`,
-`require_pkce`, `subject_type` and `metadata`. Unknown fields are dropped.
+`require_pkce`, `subject_type`, `metadata` and `resources` (each one must
+exist and pass `resource_privileges` for the `link` action). The admin
+update method also accepts `disabled`, to pause or resume a client. Unknown
+fields are dropped.
 
 Redirect URI rules:
 
 - `web` clients need HTTPS on a host that is not loopback.
 - `native` clients may use HTTPS on a public host, HTTP on `localhost`,
-  `127.0.0.1` or `[::1]` (any port), or a reverse-domain private scheme such
-  as `com.example.app:/callback`.
+  `127.0.0.1` or `[::1]` (any port), a reverse-domain private scheme such
+  as `com.example.app:/callback`, or a custom scheme with a host and a path
+  such as `cursor://anysphere.cursor-mcp/oauth/callback`. Pairwise clients
+  cannot use that last form.
 - A redirect URI never carries credentials or a fragment.
+- `post_logout_redirect_uris` follow the same HTTPS rule (HTTP on loopback
+  hosts), and a refused one answers `invalid_redirect_uri`.
+- `allow_insecure_redirect_uri` can admit other `http:` URIs.
 
 Clients stored by 1.0 keep working until they are updated.
 
@@ -182,7 +200,11 @@ Clients stored by 1.0 keep working until they are updated.
 - DPoP (RFC 9449): a `DPoP` proof header at the token endpoint binds the
   tokens to the client key. The response has `token_type: DPoP` and the
   access token a `cnf.jkt` claim. UserInfo and introspection check the
-  binding. A client or resource can require it.
+  binding. A client or resource can require it. The proof's `htu` must be
+  the public URL built from `base_url`, so it still matches behind a proxy
+  that rewrites the host. Each proof works once: its `jti` is recorded in
+  secondary storage when verification values live there, otherwise in the
+  `verification` table.
 - Refresh tokens rotate on every use. With `refresh_token_reuse_interval`,
   the previous token sent again within the interval returns the cached
   response, for the same client, scopes, resources and DPoP key.
@@ -191,6 +213,9 @@ Clients stored by 1.0 keep working until they are updated.
 - Reusing an authorization code revokes the tokens already issued for it.
 
 ## Authorize endpoint
+
+The issuer is `base_url` plus `base_path` as configured, `http:` included:
+it must match the `iss` of issued tokens.
 
 `/oauth2/authorize` takes the request as a GET query or a form POST. It
 supports the OIDC `claims` parameter and enforces `max_age`. An invalid
@@ -280,7 +305,7 @@ plugins = [
 
 ## Endpoints
 
-25 routes under `/oauth2/`:
+26 routes under `/oauth2/`:
 
 | Method | Path |
 | --- | --- |
@@ -292,6 +317,7 @@ plugins = [
 | GET | `/oauth2/get-clients` |
 | POST | `/oauth2/update-client` |
 | POST | `/oauth2/client/rotate-secret` |
+| POST | `/oauth2/client/rotate-keys` |
 | POST | `/oauth2/delete-client` |
 | GET/POST | `/oauth2/authorize` |
 | POST | `/oauth2/token` |

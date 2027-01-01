@@ -220,7 +220,9 @@ class UsernamePlugin(Plugin):
         if isinstance(username, str) and username:
             if not skip:
                 current_user_id: str | None = None
-                if is_update:
+                if is_update and ctx is not None and ctx.request.path == "/admin/update-user":
+                    current_user_id = body.get("userId")  # the target, not the admin (bb3c77a87)
+                elif is_update:
                     session = await ctx.get_session() if ctx is not None else None
                     current_user_id = (session["user"]["id"] if session else None) or data.get("id")
                 if ctx is not None:
@@ -344,17 +346,10 @@ class UsernamePlugin(Plugin):
         password = body["password"]
         if not isinstance(body["username"], str) or not isinstance(password, str):
             raise APIError(400, "INVALID_BODY", "'username' and 'password' must be strings")
-        username = (
-            self._normalize(body["username"])
-            if self._vo("username") == "pre-normalization"
-            else body["username"]
-        )
-        if len(username) < self.min_username_length:
-            raise APIError(422, "USERNAME_TOO_SHORT", ERROR_CODES["USERNAME_TOO_SHORT"])
-        if len(username) > self.max_username_length:
-            raise APIError(422, "USERNAME_TOO_LONG", ERROR_CODES["USERNAME_TOO_LONG"])
-        if not await _maybe_await(self._run_validator(username)):
-            raise APIError(422, "INVALID_USERNAME", ERROR_CODES["INVALID_USERNAME"])
+        username = body["username"]
+        # the same value sign-up validates (6e7fa279a)
+        if (err := await self._validate_value(username)) is not None:
+            raise APIError(422, err[1], err[2])
         assert_password_not_too_long(ctx.auth, password)  # username/index.ts:459
 
         user = await ctx.adapter.find_one("user", [Where("username", self._normalize(username))])
@@ -424,11 +419,7 @@ class UsernamePlugin(Plugin):
         username = body.get("username")
         if not username:
             raise APIError(422, "INVALID_USERNAME", ERROR_CODES["INVALID_USERNAME"])
-        if len(username) < self.min_username_length:
-            raise APIError(422, "USERNAME_TOO_SHORT", ERROR_CODES["USERNAME_TOO_SHORT"])
-        if len(username) > self.max_username_length:
-            raise APIError(422, "USERNAME_TOO_LONG", ERROR_CODES["USERNAME_TOO_LONG"])
-        if not await _maybe_await(self._run_validator(username)):
-            raise APIError(422, "INVALID_USERNAME", ERROR_CODES["INVALID_USERNAME"])
+        if (err := await self._validate_value(username)) is not None:
+            raise APIError(422, err[1], err[2])
         user = await ctx.adapter.find_one("user", [Where("username", self._normalize(username))])
         return {"available": user is None}

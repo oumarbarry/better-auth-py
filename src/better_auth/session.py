@@ -73,15 +73,23 @@ def read_token(auth: BetterAuth, request: AuthRequest) -> str | None:
     (bearer is a plugin in better-auth TS; built in here for API-first apps).
 
     The cookie value must carry a valid signature; a bearer header may be either the
-    signed value or the raw session token returned by sign-in/sign-up.
+    signed value or the raw session token returned by sign-in/sign-up, unless
+    ``BearerPlugin(require_signature=True)`` is installed. That check lives here, not in
+    the plugin's hook, because framework integrations load the session without hooks.
     """
     raw = request.cookies().get(cookie_name(auth))
     if raw is not None:
-        return unsign_value(auth.secret, raw)
+        return unsign_value(auth.verification_secrets, raw)
     authorization = request.headers.get("authorization", "")
     if authorization.lower().startswith("bearer "):
         bearer = authorization[7:].strip()
-        return unsign_value(auth.secret, bearer) or bearer
+        signed = unsign_value(auth.verification_secrets, bearer)
+        if signed is not None:
+            return signed
+        strict = any(
+            getattr(p, "require_signature", False) for p in auth.plugins if p.id == "bearer"
+        )
+        return None if strict else bearer
     return None
 
 
@@ -92,8 +100,12 @@ async def create_session(
     remember_me: bool = True,
     user: dict[str, Any] | None = None,
     ctx: Ctx | None = None,
+    created_at: datetime | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
     """Create a DB session and return ``(session, set_cookie_values)``.
+
+    ``created_at`` keeps the age of a session being replaced, so the replacement is no
+    fresher for ``session.freshAge`` (TS internal-adapter.ts 6b883aca5).
 
     When the cookie cache is enabled, also emits the signed ``session_data`` cache
     cookie (reading the user when not given) so the next ``/get-session`` can skip the DB.
@@ -112,7 +124,7 @@ async def create_session(
         "expiresAt": now + timedelta(seconds=expires_in),
         "ipAddress": get_request_ip(request, auth.ip_address) or "",
         "userAgent": request.headers.get("user-agent", ""),
-        "createdAt": now,
+        "createdAt": created_at or now,
         "updatedAt": now,
     }
     created = await auth.internal.create("session", session, ctx=ctx)  # runs databaseHooks
@@ -162,6 +174,9 @@ async def set_session_cookies(
     token cookie plus the cookie cache rebuilt from the current session and user."""
     from .cookie_cache import set_cookie_cache_async
 
+    # An API key is checked on every request; a cookie would outlive the key (TS 9ec7f6cf1).
+    if request.session_outside_store:
+        return []
     cookies = [refresh_session_cookie(auth, request, session["token"])]
     dont_remember = cookie_name(auth, "dont_remember") in request.cookies()
     cache_cookie = await set_cookie_cache_async(auth, session, user, dont_remember)

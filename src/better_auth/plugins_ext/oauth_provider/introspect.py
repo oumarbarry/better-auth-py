@@ -35,17 +35,20 @@ from .token import (
     NO_STORE_HEADERS,
     authenticate_client,
     confirmation_token_type,
-    decode_refresh_token,
+    decode_refresh_token_for_lookup,
     no_store,
     validate_client_credentials,
 )
 from .utils import (
+    BASIC_CHALLENGE,
     JwsAccessTokenClaimInvalid,
     JwsAccessTokenExpired,
     JwsAccessTokenInvalid,
     OAuthError,
+    challenge_headers,
     get_jwt_plugin,
     parse_client_metadata,
+    resolve_refresh_token_session,
     resolve_subject_identifier,
     resolved_issuer,
     store_token,
@@ -270,9 +273,9 @@ async def _validate_refresh_token(
     if refresh.get("revoked"):
         return dict(_INACTIVE)
 
-    session_id = refresh.get("sessionId")
-    if session_id and not await _session_alive(ctx, session_id):
-        session_id = None
+    session_id, ended = await resolve_refresh_token_session(ctx, refresh)
+    if ended:
+        return dict(_INACTIVE)
 
     user = None
     if refresh.get("userId"):
@@ -333,12 +336,9 @@ def invalid_access_token_error() -> OAuthError:
         401,
         "invalid_token",
         _INVALID_ACCESS_TOKEN,
-        headers=[
-            (
-                "WWW-Authenticate",
-                f'Bearer error="invalid_token", error_description="{_INVALID_ACCESS_TOKEN}"',
-            )
-        ],
+        headers=challenge_headers(
+            f'Bearer error="invalid_token", error_description="{_INVALID_ACCESS_TOKEN}"'
+        ),
     )
 
 
@@ -353,7 +353,9 @@ async def _resolve_introspection_sub(
     if not payload.get("active") or not payload.get("sub"):
         return payload
     issuer_id = payload.get("client_id") or payload.get("azp")
-    if not issuer_id:
+    # A client_credentials token names its client as the subject, and a client has no
+    # pairwise identifier: only a user subject is re-derived (TS 260b86979).
+    if not issuer_id or payload["sub"] == issuer_id:
         return payload
     issuing = client if issuer_id == client["clientId"] else await get_client(ctx, opts, issuer_id)
     if not issuing:
@@ -387,7 +389,12 @@ async def _introspect(ctx: Ctx, opts: Any, body: dict[str, Any]) -> dict[str, An
 
     creds = await authenticate_client(ctx, opts, body, "/oauth2/introspect")
     if not creds["client_id"] or (not creds["client_secret"] and not creds["pre_verified"]):
-        raise OAuthError(401, "invalid_client", "missing required credentials")
+        raise OAuthError(  # TS d04ea262d, f62411e87
+            401,
+            "invalid_client",
+            "missing required credentials",
+            headers=challenge_headers(BASIC_CHALLENGE),
+        )
 
     if token and isinstance(token, str):
         token = strip_access_token_authorization_scheme(token)
@@ -414,7 +421,7 @@ async def _introspect(ctx: Ctx, opts: Any, body: dict[str, Any]) -> dict[str, An
 
         if token_type_hint in (None, "refresh_token"):
             try:
-                decoded = await decode_refresh_token(opts, token)
+                decoded = await decode_refresh_token_for_lookup(opts, token)
                 payload = await _validate_refresh_token(
                     ctx, opts, decoded["token"], client["clientId"]
                 )

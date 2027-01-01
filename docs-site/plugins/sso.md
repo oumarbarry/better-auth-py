@@ -169,7 +169,21 @@ wording, for example `error=account not linked`. Provider problems use
 | `oidc_endpoint_redirect` | A configured OIDC endpoint answered with a redirect. Server-side fetches never follow redirects: configure the final URL. |
 
 When both an ID token and UserInfo are available, the ID token is always
-verified and its `sub` must match the UserInfo subject.
+verified and its `sub` must match the UserInfo subject. A UserInfo request that
+fails on the network also redirects with `error=invalid_provider`.
+
+Registration refuses a provider whose `issuer` differs from the discovery
+document's `issuer` with `issuer_mismatch`, even by a trailing slash, because
+every sign-in would fail the ID token check later. A provider registered before
+1.2 with such a mismatch must be updated to the exact issuer.
+
+When a `verification` create `before` hook refuses the domain verification
+token, `/sso/register` and `/sso/request-domain-verification` fail with
+`FAILED_TO_CREATE_VERIFICATION` (500), and a failed registration leaves no
+provider behind.
+
+The email claim may be a list, as Azure AD B2C sends in `emails`: the first
+non-empty address is used.
 
 ## Schema
 

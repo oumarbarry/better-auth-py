@@ -28,12 +28,13 @@ from .config import (
     UserOptions,
 )
 from .cookie_cache import CookieCacheSigner
-from .crypto import hash_password, resolve_secret_config
+from .crypto import hash_password, resolve_secret_config, verification_secrets
 from .endpoints import ROUTES
 from .internal_adapter import InternalAdapter, VerificationOptions
 from .oauth import PROVIDER_REGISTRY, OAuthProvider
 from .origin import (
     _REQUEST_ORIGINS,
+    _get_origin,
     check_origin,
     matches_origin_pattern,
     resolve_trusted_origins,
@@ -255,6 +256,7 @@ class BetterAuth:
             session_expires_in=self.session_options.expires_in,
             verification_store_identifier=self.verification.store_identifier,
             verification_store_in_database=self.verification.store_in_database,
+            verification_disable_cleanup=self.verification.disable_cleanup,
             validate_user_info=self.user.validate_user_info,
         )
 
@@ -278,6 +280,11 @@ class BetterAuth:
             plugin.init(self)
 
     # --- helpers ----------------------------------------------------------------------
+
+    @property
+    def verification_secrets(self) -> list[str]:
+        """What a signed value is checked against: ``secret`` and every rotated one."""
+        return verification_secrets(self.secret, self.secret_config)
 
     @property
     def base_url(self) -> str:
@@ -372,6 +379,26 @@ class BetterAuth:
         return any(
             matches_origin_pattern(url, o, allow_relative=True)
             for o in self._sync_trusted_origins()
+        )
+
+    def is_configured_origin(self, url: str) -> bool:
+        """Whether ``url``'s origin is written exactly in the configuration: the static
+        base URL, a dynamic base URL's allowed hosts, or a static ``trusted_origins``
+        entry. Wildcards and origins a callable resolves per request do not count. For
+        gates where trust unlocks more than a redirect, such as SSO fetches to private
+        hosts (TS 62671c175 ``isConfiguredTrustedOrigin``)."""
+        origin = _get_origin(url)
+        if origin is None:
+            return False
+        configured = list(self._dynamic_origins)
+        if self._base_url:
+            configured.append(self._base_url)
+        if not callable(self._trusted_origins):
+            configured.extend(self._trusted_origins)
+        return any(
+            (_get_origin(entry) or "").lower() == origin.lower()
+            for entry in configured
+            if "*" not in entry and "?" not in entry
         )
 
     def ensure_trusted_url(self, url: str) -> None:
@@ -500,6 +527,11 @@ class BetterAuth:
         return response
 
     async def _run_before_hooks(self, ctx: Ctx) -> AuthResponse | None:
+        for hook in (h for p in self.plugins for h in p.hooks().before):
+            if hook.credential_normalizer and hook.matcher(ctx):
+                short = await hook.handler(ctx)
+                if isinstance(short, AuthResponse):
+                    return short
         user_before = self.hooks.get("before")
         if user_before is not None:
             short = await user_before(ctx)
@@ -510,7 +542,7 @@ class BetterAuth:
             if short is not None:
                 return short
             for hook in plugin.hooks().before:
-                if hook.matcher(ctx):
+                if not hook.credential_normalizer and hook.matcher(ctx):
                     short = await hook.handler(ctx)
                     if isinstance(short, AuthResponse):
                         return short

@@ -8,6 +8,7 @@ options (item 6) and transactions (item 8).
 from __future__ import annotations
 
 import asyncio
+import os
 
 import pytest
 from sqlalchemy.ext.asyncio import create_async_engine
@@ -44,9 +45,18 @@ async def _make(kind: str, advanced: AdvancedDatabase | None = None):
         adapter = (MemoryAdapter if kind == "memory" else FallbackAdapter)(advanced=advanced)
         adapter.init(_SCHEMA)
         return adapter, None
-    engine = create_async_engine("sqlite+aiosqlite://", poolclass=StaticPool)
+    # BETTER_AUTH_TEST_SQL_URL runs the SQL cases on a real server, for example
+    # mysql+aiomysql://root:test@127.0.0.1:33306/ba (tables are dropped after each test)
+    url = os.environ.get("BETTER_AUTH_TEST_SQL_URL")
+    engine = (
+        create_async_engine(url)
+        if url
+        else create_async_engine("sqlite+aiosqlite://", poolclass=StaticPool)
+    )
     adapter = SQLAlchemyAdapter(engine, advanced=advanced)
     adapter.init(_SCHEMA)
+    async with engine.begin() as conn:
+        await conn.run_sync(adapter.metadata.drop_all)
     await adapter.create_tables()
     return adapter, engine
 
@@ -93,7 +103,21 @@ async def test_update_bumps_updated_at(adapter):
     assert updated["updatedAt"] >= original
 
 
-# --- contract expansion (item 2) ---------------------------------------------
+async def test_fields_outside_the_schema_are_dropped(adapter):
+    # TS v1.7.6 factory.ts:212 transformInput copies schema fields only, so a key with
+    # no column never reaches the database (SQL would refuse it).
+    row = await _user(adapter, notAColumn="x")
+    assert "notAColumn" not in row
+    updated = await adapter.update(
+        "user", [Where("id", row["id"])], {"name": "Grace", "notAColumn": "y"}
+    )
+    assert updated is not None and updated["name"] == "Grace" and "notAColumn" not in updated
+    assert await adapter.update_many("user", [Where("id", row["id"])], {"notAColumn": "z"}) == 1
+    stored = await adapter.find_one("user", [Where("id", row["id"])])
+    assert stored is not None and "notAColumn" not in stored
+
+
+# --- contract expansion (item 2)---------------------------------------------
 
 
 async def test_count(adapter):
@@ -170,6 +194,19 @@ async def test_operator_starts_with_ends_with(adapter):
     assert [r["email"] for r in ends] == ["bob@example.org"]
 
 
+@pytest.mark.parametrize("mode", ["sensitive", "insensitive"])
+@pytest.mark.parametrize(
+    ("op", "pattern"),
+    [("contains", "%"), ("contains", "_"), ("starts_with", "a_"), ("ends_with", "\\x")],
+)
+async def test_like_operators_match_wildcards_literally(adapter, mode, op, pattern):
+    # LIKE treats % and _ as wildcards and \ as an escape: a search must not.
+    await _user(adapter, email="ab@example.com", name="abx")
+    await _user(adapter, email="a_@example.com", name="a_%\\x")
+    rows = await adapter.find_many("user", [Where("name", pattern, op, mode=mode)])
+    assert [r["name"] for r in rows] == ["a_%\\x"]
+
+
 async def test_connector_or(adapter):
     await _user(adapter, email="a@example.com", name="A")
     await _user(adapter, email="b@example.com", name="B")
@@ -182,6 +219,23 @@ async def test_connector_or(adapter):
         ],
     )
     assert {r["name"] for r in rows} == {"A", "B"}
+
+
+async def test_mixed_and_or_applies_as_and_group_and_or_group(adapter):
+    # TS 5ba8bb2c3: every AND clause must match, and at least one OR clause. A
+    # left-to-right fold ((keep AND A) OR B) leaked B, whose image is "drop".
+    await _user(adapter, email="a@example.com", name="A", image="keep")
+    await _user(adapter, email="b@example.com", name="B", image="drop")
+    await _user(adapter, email="c@example.com", name="C", image="keep")
+    where = [
+        Where("image", "keep"),
+        Where("name", "A", connector="OR"),
+        Where("name", "B", connector="OR"),
+    ]
+    assert [r["name"] for r in await adapter.find_many("user", where)] == ["A"]
+    assert await adapter.count("user", where) == 1
+    # OR first, AND last: same meaning, whatever the order
+    assert [r["name"] for r in await adapter.find_many("user", where[1:] + where[:1])] == ["A"]
 
 
 async def test_mode_insensitive(adapter):
@@ -252,16 +306,18 @@ async def test_increment_one_set_only_and_mixed(adapter):
 
 async def test_concurrent_increments_lose_nothing(adapter):
     # TS v1.7.6 atomic-fallback.ts:178: the counter value is part of the CAS guard, so
-    # interleaved increments retry instead of overwriting each other.
+    # interleaved increments retry instead of overwriting each other. Ten callers outrun
+    # the fallback's five attempts, so a SQL dialect without RETURNING needs its own path
+    # (TS kysely-adapter.ts:931, MySQL locks the row with SELECT ... FOR UPDATE).
     await adapter.create("counter", {"key": "k", "count": 0})
     await asyncio.gather(
         *(
             adapter.increment_one("counter", [Where("key", "k")], increment={"count": 1})
-            for _ in range(4)
+            for _ in range(10)
         )
     )
     row = await adapter.find_one("counter", [Where("key", "k")])
-    assert row is not None and row["count"] == 4
+    assert row is not None and row["count"] == 10
 
 
 async def test_concurrent_consumers_get_one_row(adapter):
@@ -482,3 +538,14 @@ async def test_memory_committed_transaction_merges_with_concurrent_writes():
     assert emails == {"kept@example.com", "tx@example.com", "concurrent@example.com"}
     row = await adapter.find_one("user", [Where("id", kept["id"])])
     assert row is not None and row["name"] == "new"
+
+
+async def test_delete_removes_one_matching_row(adapter):
+    # MySQL refused the old ``DELETE ... WHERE id IN (SELECT ... LIMIT 1)`` (1235)
+    a = await _user(adapter, email="a@example.com", name="Same")
+    b = await _user(adapter, email="b@example.com", name="Same")
+    await adapter.delete("user", [Where("name", "Same")])
+    left = await adapter.find_many("user", [Where("name", "Same")])
+    assert len(left) == 1 and left[0]["id"] in (a["id"], b["id"])
+    await adapter.delete("user", [Where("id", left[0]["id"])])
+    assert await adapter.find_many("user", [Where("name", "Same")]) == []

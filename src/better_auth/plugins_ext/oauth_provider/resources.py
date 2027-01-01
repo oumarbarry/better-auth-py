@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
-from ...adapters.base import Where
+from ...adapters.base import NO_LIMIT, Where
 from ...session import utcnow
 from ...types import Ctx
 from .utils import OAuthError
@@ -75,10 +75,9 @@ async def check_identifier(opts: Any, identifier: Any) -> str | None:
         if not await _await(validator(identifier)):
             return f"resource identifier {identifier} failed validation"
         return None
-    if not isinstance(identifier, str) or not _is_absolute_uri(identifier):
-        return f"resource identifier {identifier} must be an absolute URI (RFC 8707 §2)"
-    if urlsplit(identifier).fragment:
-        return f"resource identifier {identifier} must not contain a URI fragment (RFC 8707 §2)"
+    # TS resources.ts:97 (38f3bb34a): the ResourceUriSchema rule and message.
+    if issue := resource_uri_issue(identifier):
+        return f"resource identifier {identifier} is invalid: {issue}"
     return None
 
 
@@ -318,9 +317,14 @@ async def _assert_client_linked_to_resources(
     ctx: Ctx, client_id: str, resources: list[dict[str, Any]]
 ) -> None:
     """TS ``assertClientLinkedToResources`` (resources.ts:530)."""
-    links = await ctx.adapter.find_many("oauthClientResource", [Where("clientId", client_id)])
+    identifiers = [r["identifier"] for r in resources]
+    links = await ctx.adapter.find_many(
+        "oauthClientResource",
+        [Where("clientId", client_id), Where("resourceId", identifiers, operator="in")],
+        limit=NO_LIMIT,
+    )
     linked = {link.get("resourceId") for link in links or []}
-    unlinked = [r["identifier"] for r in resources if r["identifier"] not in linked]
+    unlinked = [i for i in identifiers if i not in linked]
     if unlinked:
         raise OAuthError(
             400,
@@ -353,7 +357,9 @@ async def get_resource_custom_claims(ctx: Ctx, resource_identifiers: list[str]) 
     if not resource_identifiers:
         return {}
     rows = await ctx.adapter.find_many(
-        "oauthResource", [Where("identifier", list(resource_identifiers), operator="in")]
+        "oauthResource",
+        [Where("identifier", list(resource_identifiers), operator="in")],
+        limit=len(resource_identifiers),
     )
     by_id = {row["identifier"]: row for row in rows}
     merged: dict[str, Any] = {}

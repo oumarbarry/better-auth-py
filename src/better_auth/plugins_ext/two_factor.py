@@ -26,12 +26,15 @@ the HTTP router (a POST to their path 404s), mirroring TS ``createAuthEndpoint.s
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import hmac
 import inspect
 import json
 import logging
-from datetime import datetime, timedelta
+import math
+import time
+from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from ..adapters.base import Where
@@ -45,15 +48,16 @@ from ..crypto import (
     sign_value,
     symmetric_decrypt,
     symmetric_encrypt,
+    totp_steps,
     unsign_value,
     verify_password,
-    verify_totp,
 )
 from ..endpoints import assert_password_not_too_long, require_fields
 from ..plugins import HookSet, Plugin, PluginHook, RateLimitRule
 from ..schema import Field, Reference, Schema
 from ..session import build_cookie, clear_cookie, cookie_name, create_session, get_session, utcnow
-from ..types import APIError, AuthResponse, Ctx
+from ..types import APIError, AuthResponse, BetterAuthError, Ctx
+from ._verification import verification_failed
 
 if TYPE_CHECKING:
     from ..auth import BetterAuth
@@ -93,6 +97,8 @@ ERROR_CODES: dict[str, str] = {
         "Please try again later."
     ),
     "INVALID_TWO_FACTOR_COOKIE": "Invalid two factor cookie",
+    # ours (maintainer decision 29/12): see ``allow_unverified_email``
+    "EMAIL_NOT_VERIFIED": "Verify your email before enabling two-factor authentication",
 }
 #: TS naming alias.
 TWO_FACTOR_ERROR_CODES = ERROR_CODES
@@ -220,6 +226,26 @@ class _Challenge:
 
         return _Attempt(record_failure, restore)
 
+    async def _consume(self) -> dict[str, Any]:
+        # The 2FA challenge is single-use and time-bounded: burn it atomically before
+        # completing so a stale replay or a concurrent second use cannot each succeed.
+        # The consume returns None for an expired/already-consumed row.
+        assert self.identifier is not None  # sign-in challenge always has an identifier
+        consumed = await self.plugin.auth.internal.consume_verification_value(self.identifier)
+        if not consumed or consumed["value"] != self.user["id"]:
+            # ponytail: the consumed row is deleted, so the cookie is now inert; we skip an
+            # active clear because APIError responses don't carry cookies in this port.
+            raise _err(401, "INVALID_TWO_FACTOR_COOKIE")
+        return consumed
+
+    async def complete(self) -> list[str]:
+        """Burn a sign-in challenge without minting a session; return the cookies to set
+        (TS ``completeChallenge``, 234a09f63). Re-verification has nothing to burn."""
+        if not self.is_sign_in:
+            return []
+        await self._consume()
+        return [clear_cookie(self.plugin.auth, TWO_FACTOR_COOKIE_NAME)]
+
     async def valid(
         self, ctx: Ctx, *, trust_device: bool = False, extra_cookies: list[str] | None = None
     ) -> AuthResponse:
@@ -236,15 +262,7 @@ class _Challenge:
                 resp.set_cookie(cookie)
             return resp
 
-        # The 2FA challenge is single-use and time-bounded: burn it atomically before
-        # issuing a session so a stale replay or a concurrent second use cannot each mint
-        # one. The consume returns None for an expired/already-consumed row.
-        assert self.identifier is not None  # sign-in challenge always has an identifier
-        consumed = await auth.internal.consume_verification_value(self.identifier)
-        if not consumed or consumed["value"] != self.user["id"]:
-            # ponytail: the consumed row is deleted, so the cookie is now inert; we skip an
-            # active clear because APIError responses don't carry cookies in this port.
-            raise _err(401, "INVALID_TWO_FACTOR_COOKIE")
+        consumed = await self._consume()
         session, cookies = await create_session(
             auth,
             consumed["value"],
@@ -259,8 +277,9 @@ class _Challenge:
         for cookie in cookies:
             resp.set_cookie(cookie)
         resp.set_cookie(clear_cookie(auth, TWO_FACTOR_COOKIE_NAME))
-        if trust_device:
-            resp.set_cookie(await self.plugin._make_trust_cookie(self.user["id"]))
+        trust = await self.plugin._make_trust_cookie(self.user["id"]) if trust_device else None
+        if trust is not None:  # a vetoed trust record leaves the device untrusted
+            resp.set_cookie(trust)
             resp.set_cookie(clear_cookie(auth, "dont_remember"))
         return resp
 
@@ -293,6 +312,7 @@ class TwoFactorPlugin(Plugin):
         backup_code_options: dict[str, Any] | None = None,
         skip_verification_on_enable: bool = False,
         allow_passwordless: bool = False,
+        allow_unverified_email: bool = False,
         two_factor_cookie_max_age: int = 600,
         trust_device_max_age: int = TRUST_DEVICE_COOKIE_MAX_AGE,
         account_lockout: dict[str, Any] | None = None,
@@ -301,6 +321,11 @@ class TwoFactorPlugin(Plugin):
         self.table = two_factor_table
         self.skip_verification_on_enable = skip_verification_on_enable
         self.allow_passwordless = allow_passwordless
+        #: ours: enabling is refused while the email is unverified, so someone who signed
+        #: up with another person's address cannot lock the real owner out with a second
+        #: factor. Proving the email removes a second factor set before (internal_adapter
+        #: ``_strip_unproven_access``).
+        self.allow_unverified_email = allow_unverified_email
         self.two_factor_cookie_max_age = two_factor_cookie_max_age
         self.trust_device_max_age = trust_device_max_age
         self.account_lockout = account_lockout or {}
@@ -359,6 +384,12 @@ class TwoFactorPlugin(Plugin):
 
     def init(self, auth: BetterAuth) -> None:
         self._auth = auth
+        # a second factor set up before the email was proven goes when it is
+        auth.internal.unproven_credentials.append((self.table, "userId"))
+
+    def _assert_email_verified(self, user: dict[str, Any]) -> None:
+        if not self.allow_unverified_email and not user.get("emailVerified"):
+            raise _err(403, "EMAIL_NOT_VERIFIED")
 
     def routes(self) -> list[tuple[str, str, Any]]:
         return [
@@ -393,6 +424,16 @@ class TwoFactorPlugin(Plugin):
         if not await _password_valid(self.auth, user_id, password):
             raise APIError(400, "INVALID_PASSWORD", "Invalid password")
 
+    def _decrypt_totp_secret(self, stored: str) -> str | bytes:
+        """TS ``decryptTOTPSecret`` (totp/index.ts:66): a secret imported from another provider
+        is stored as ``base32:<secret>`` and used as its decoded bytes; generated secrets
+        never contain ``:``."""
+        secret = symmetric_decrypt(self.auth.secret_config, stored)
+        if not secret.startswith("base32:"):
+            return secret
+        encoded = secret[len("base32:") :].upper()
+        return base64.b32decode(encoded + "=" * (-len(encoded) % 8))
+
     async def _session(self, ctx: Ctx) -> dict[str, Any]:
         result, _cookies = await get_session(self.auth, ctx.request)
         if result is None or not result.get("session"):
@@ -422,7 +463,7 @@ class TwoFactorPlugin(Plugin):
     async def _decode_backup_codes(self, stored: str) -> list[str] | None:
         store = self._backup_store
         if store == "encrypted":
-            decrypted = symmetric_decrypt(self.auth.secret, stored)
+            decrypted = symmetric_decrypt(self.auth.secret_config, stored)
         elif isinstance(store, dict) and "decrypt" in store:
             decrypted = await _maybe_await(store["decrypt"](stored))
         else:
@@ -457,7 +498,7 @@ class TwoFactorPlugin(Plugin):
             plain = await _maybe_await(store["decrypt"](stored))
             return hmac.compare_digest(plain.encode(), provided.encode())
         if store == "encrypted":
-            plain = symmetric_decrypt(self.auth.secret, stored)
+            plain = symmetric_decrypt(self.auth.secret_config, stored)
             return hmac.compare_digest(plain.encode(), provided.encode())
         return hmac.compare_digest(stored.encode(), provided.encode())
 
@@ -515,7 +556,7 @@ class TwoFactorPlugin(Plugin):
 
     async def _verify_two_factor(self, ctx: Ctx) -> _Challenge:
         auth = self.auth
-        result = await ctx.get_authoritative_session()
+        result = await ctx.get_authoritative_session(allow_outside_store=True)
         if result is not None and result.get("session"):
             user = result["user"]
             key = f"{user['id']}!{result['session']['id']}"
@@ -531,11 +572,13 @@ class TwoFactorPlugin(Plugin):
             )
         # sign-in challenge: read the signed two_factor cookie (its value is the identifier)
         raw = ctx.request.cookies().get(cookie_name(auth, TWO_FACTOR_COOKIE_NAME))
-        identifier = unsign_value(auth.secret, raw) if raw else None
+        identifier = unsign_value(auth.verification_secrets, raw) if raw else None
         if not identifier:
             raise _err(401, "INVALID_TWO_FACTOR_COOKIE")
         verification = await auth.internal.find_verification_value(identifier)
-        if not verification:
+        # TS verify-two-factor.ts (d34e6b130): an expired challenge row is no challenge.
+        expires = _as_datetime(verification["expiresAt"]) if verification else None
+        if not verification or expires is None or expires <= utcnow():
             raise _err(401, "INVALID_TWO_FACTOR_COOKIE")
         user = await auth.adapter.find_one("user", [Where("id", verification["value"])])
         if not user:
@@ -556,8 +599,9 @@ class TwoFactorPlugin(Plugin):
 
     async def _route_enable(self, ctx: Ctx) -> AuthResponse:
         # Enabling replaces the session, so a cached cookie must not outlive a revocation.
-        result = await ctx.require_authoritative_session()
+        result = await ctx.require_authoritative_session(allow_outside_store=True)
         user = result["user"]
+        self._assert_email_verified(user)
         body = ctx.body()
         await self._require_password(user["id"], body.get("password"), self.allow_passwordless)
         # TS two-factor/index.ts:72 `method: z.enum(["otp", "totp"]).default("totp")`.
@@ -572,10 +616,7 @@ class TwoFactorPlugin(Plugin):
         async def enable_user() -> list[str]:
             updated = await self.auth.internal.update_user(user["id"], {"twoFactorEnabled": True})
             assert updated is not None
-            _new_session, cookies = await create_session(
-                self.auth, updated["id"], ctx.request, remember_me=True, user=updated, ctx=ctx
-            )
-            await self.auth.internal.delete_session(result["session"]["token"])
+            _new_session, cookies = await self._replace_session(ctx, result["session"], updated)
             return cookies
 
         cookies: list[str] = []
@@ -617,7 +658,7 @@ class TwoFactorPlugin(Plugin):
     async def _route_disable(self, ctx: Ctx) -> AuthResponse:
         # Sensitive: a DB-backed (cache-bypassing) session so a replayed cookie-cache
         # payload cannot authorize it.
-        result = await ctx.require_authoritative_session()
+        result = await ctx.require_authoritative_session(allow_outside_store=True)
         user = result["user"]
         body = ctx.body()
         await self._require_password(user["id"], body.get("password"), self.allow_passwordless)
@@ -625,17 +666,14 @@ class TwoFactorPlugin(Plugin):
         updated = await self.auth.internal.update_user(user["id"], {"twoFactorEnabled": False})
         assert updated is not None
         await self.auth.adapter.delete_many(self.table, [Where("userId", updated["id"])])
-        _new_session, cookies = await create_session(
-            self.auth, updated["id"], ctx.request, remember_me=True, user=updated, ctx=ctx
-        )
-        await self.auth.internal.delete_session(result["session"]["token"])
+        _new_session, cookies = await self._replace_session(ctx, result["session"], updated)
 
         resp = AuthResponse(body={"status": True})
         for cookie in cookies:
             resp.set_cookie(cookie)
         # revoke the trust-device record + cookie
         raw = ctx.request.cookies().get(cookie_name(self.auth, TRUST_DEVICE_COOKIE_NAME))
-        trust = unsign_value(self.auth.secret, raw) if raw else None
+        trust = unsign_value(self.auth.verification_secrets, raw) if raw else None
         if trust:
             _token, _sep, trust_id = trust.partition("!")
             if trust_id:
@@ -653,7 +691,7 @@ class TwoFactorPlugin(Plugin):
         tf = await self.auth.adapter.find_one(self.table, [Where("userId", user["id"])])
         if not tf:
             raise _err(400, "TOTP_NOT_ENABLED")
-        secret = symmetric_decrypt(self.auth.secret, tf["secret"])
+        secret = self._decrypt_totp_secret(tf["secret"])
         await self._require_password(
             user["id"], ctx.body().get("password"), self._totp_allow_passwordless
         )
@@ -665,6 +703,72 @@ class TwoFactorPlugin(Plugin):
             period=self._totp_period,
         )
         return AuthResponse(body={"totpURI": uri})
+
+    async def _replace_session(
+        self, ctx: Ctx, old: dict[str, Any], user: dict[str, Any]
+    ) -> tuple[dict[str, Any], list[str]]:
+        """A new session in place of ``old`` after 2FA changes, keeping its createdAt. A
+        session built from an API key has no row to replace and must not turn into one
+        (TS 9ec7f6cf1)."""
+        if ctx._session_outside_store:
+            return old, []
+        session, cookies = await create_session(
+            self.auth,
+            user["id"],
+            ctx.request,
+            remember_me=True,
+            user=user,
+            ctx=ctx,
+            created_at=_as_datetime(old.get("createdAt")),
+        )
+        await self.auth.internal.delete_session(old["token"])
+        return session, cookies
+
+    async def _claim_totp_step(self, two_factor_id: str, user_id: str, step: int) -> bool:
+        """Record that a TOTP step was used; False when it already was, so each code
+        verifies once (RFC 6238 section 5.2). Mirrors TS be9ef8506 ``claimTOTPStep``.
+
+        Secondary-only verification storage counts the step with ``increment``. Database
+        storage reserves a row whose primary key derives from the step, so a concurrent
+        duplicate is refused; with ``generate_id`` "serial", False or a callable the id
+        column type is unknown, so a plain row is written and only a later request sees it.
+        """
+        internal = self.auth.internal
+        identifier = f"totp-used:{two_factor_id}:{step}"
+        # One period past the window covers servers whose clock runs a little behind.
+        expires_at = datetime.fromtimestamp((step + 3) * self._totp_period, timezone.utc)
+        storage = internal.secondary_storage
+        if storage is not None and not internal.verification_store_in_database:
+            ttl = max(1, math.ceil(expires_at.timestamp() - time.time()))
+            increment = getattr(storage, "increment", None)
+            if increment is not None:
+                return await increment(identifier, ttl) == 1
+        # The paths below check then write. The lock makes that atomic in this process;
+        # across processes only the reservation's primary key or ``increment`` is.
+        async with internal._verification_consume_lock(identifier):
+            if storage is not None and not internal.verification_store_in_database:
+                # ponytail: one process only; storages should implement increment.
+                if await storage.get(identifier) is not None:
+                    return False
+                await storage.set(identifier, "1", ttl)
+                return True
+            existing = await internal.find_verification_value(identifier)
+            if existing:
+                expires = _as_datetime(existing.get("expiresAt"))
+                if expires is None or expires > utcnow():
+                    return False
+            generate_id = self.auth.adapter.advanced.generate_id
+            if generate_id is True or generate_id == "uuid":
+                return await internal.reserve_verification_value(identifier, user_id, expires_at)
+            created = await internal.create_verification_value(
+                {"identifier": identifier, "value": user_id, "expiresAt": expires_at}
+            )
+        if not created:
+            raise BetterAuthError(
+                "A verification create hook cancelled the record of a used TOTP code, "
+                "so the code cannot be accepted."
+            )
+        return True
 
     async def _route_verify_totp(self, ctx: Ctx) -> AuthResponse:
         if self._totp_disable:
@@ -689,10 +793,15 @@ class TwoFactorPlugin(Plugin):
             else None
         )
         try:
-            decrypted = symmetric_decrypt(self.auth.secret, tf["secret"])
-            status = verify_totp(
+            decrypted = self._decrypt_totp_secret(tf["secret"])
+            steps = totp_steps(
                 body["code"], secret=decrypted, digits=self._totp_digits, period=self._totp_period
             )
+            # A code whose step was already used fails like a wrong code. Ahead of TS: its
+            # fix (be9ef8506) was reverted before 1.7.31 shipped; same storage keys.
+            status = bool(steps)
+            for step in steps:
+                status = await self._claim_totp_step(tf["id"], user["id"], step) and status
         except Exception:
             if attempt:
                 await attempt.restore()
@@ -709,15 +818,13 @@ class TwoFactorPlugin(Plugin):
         # Enrollment mode: row exists but isn't verified yet.
         if tf.get("verified") is not True:
             if not user.get("twoFactorEnabled"):
+                self._assert_email_verified(user)
                 active = challenge.session["session"]
                 updated = await self.auth.internal.update_user(
                     user["id"], {"twoFactorEnabled": True}
                 )
                 assert updated is not None
-                new_session, cookies = await create_session(
-                    self.auth, user["id"], ctx.request, remember_me=True, user=updated, ctx=ctx
-                )
-                await self.auth.internal.delete_session(active["token"])
+                new_session, cookies = await self._replace_session(ctx, active, updated)
                 # Mark verified only after all session ops succeed (retry-safe).
                 await self.auth.adapter.update(
                     self.table, [Where("id", tf["id"])], {"verified": True}
@@ -743,13 +850,14 @@ class TwoFactorPlugin(Plugin):
         challenge = await self._verify_two_factor(ctx)
         code = generate_random_string(self._otp_digits, "0123456789")
         stored = await self._store_otp(code)
-        await self.auth.internal.create_verification_value(
+        if not await self.auth.internal.create_verification_value(
             {
                 "value": f"{stored}:0",
                 "identifier": f"2fa-otp-{challenge.key}",
                 "expiresAt": utcnow() + timedelta(seconds=self._otp_period_seconds),
             }
-        )
+        ):
+            raise verification_failed()  # bde96d18d
         await _maybe_await(self._otp_send({"user": challenge.user, "otp": code}, ctx))
         return AuthResponse(body={"status": True})
 
@@ -783,6 +891,7 @@ class TwoFactorPlugin(Plugin):
             if tf:
                 await self._reset_failures(tf)
             if not challenge.user.get("twoFactorEnabled"):
+                self._assert_email_verified(challenge.user)
                 active = challenge.session["session"]
                 if not active:
                     raise APIError(400, "FAILED_TO_CREATE_SESSION", "failed to create session")
@@ -790,15 +899,7 @@ class TwoFactorPlugin(Plugin):
                     challenge.user["id"], {"twoFactorEnabled": True}
                 )
                 assert updated is not None
-                new_session, cookies = await create_session(
-                    self.auth,
-                    challenge.user["id"],
-                    ctx.request,
-                    remember_me=True,
-                    user=updated,
-                    ctx=ctx,
-                )
-                await self.auth.internal.delete_session(active["token"])
+                new_session, cookies = await self._replace_session(ctx, active, updated)
                 resp = AuthResponse(
                     body={
                         "token": new_session["token"],
@@ -810,12 +911,9 @@ class TwoFactorPlugin(Plugin):
                 return resp
             return await challenge.valid(ctx, trust_device=bool(body.get("trustDevice")))
         # Wrong code within budget: re-arm the row with the incremented counter + same expiry.
-        await self.auth.internal.create_verification_value(
-            {
-                "value": f"{stored_otp}:{attempts + 1}",
-                "identifier": otp_identifier,
-                "expiresAt": consumed["expiresAt"],
-            }
+        # yields to a code resent while this guess was checked (61bfa16c5)
+        await self.auth.internal.restore_verification_value(
+            otp_identifier, f"{stored_otp}:{attempts + 1}", consumed
         )
         if tf:
             await self._record_failure(tf)
@@ -871,16 +969,21 @@ class TwoFactorPlugin(Plugin):
             await self._reset_failures(tf)
         if not body.get("disableSession"):
             return await challenge.valid(ctx, trust_device=bool(body.get("trustDevice")))
+        cookies = await challenge.complete()
         session = challenge.session["session"]
-        return AuthResponse(
+        resp = AuthResponse(
             body={
                 "token": session["token"] if session else None,
                 "user": self.auth.parse_user_output(user),
             }
         )
+        for cookie in cookies:
+            resp.set_cookie(cookie)
+        return resp
 
     async def _route_generate_backup_codes(self, ctx: Ctx) -> AuthResponse:
-        result = await self._session(ctx)
+        # a cached session can predate enrollment: read the stored user (d079059d5)
+        result = await ctx.require_authoritative_session(allow_outside_store=True)
         user = result["user"]
         if not user.get("twoFactorEnabled"):
             raise _err(400, "TWO_FACTOR_NOT_ENABLED")
@@ -917,18 +1020,20 @@ class TwoFactorPlugin(Plugin):
 
     # --- trust device / sign-in gate --------------------------------------------------
 
-    async def _make_trust_cookie(self, user_id: str) -> str:
+    async def _make_trust_cookie(self, user_id: str) -> str | None:
+        """None when a ``verification.create.before`` hook vetoed the record (bde96d18d)."""
         auth = self.auth
         max_age = self.trust_device_max_age
         trust_id = f"trust-device-{generate_random_string(32)}"
         token = sign_hmac_b64url(auth.secret, f"{user_id}!{trust_id}")
-        await auth.internal.create_verification_value(
+        if not await auth.internal.create_verification_value(
             {
                 "value": user_id,
                 "identifier": trust_id,
                 "expiresAt": utcnow() + timedelta(seconds=max_age),
             }
-        )
+        ):
+            return None
         return build_cookie(
             auth,
             sign_value(auth.secret, f"{token}!{trust_id}"),
@@ -985,12 +1090,15 @@ class TwoFactorPlugin(Plugin):
         if not self._sign_in_matcher(ctx) or not user.get("twoFactorEnabled"):
             return False, None
         raw = ctx.request.cookies().get(cookie_name(auth, TRUST_DEVICE_COOKIE_NAME))
-        trust_cookie = unsign_value(auth.secret, raw) if raw else None
+        trust_cookie = unsign_value(auth.verification_secrets, raw) if raw else None
         token, _sep, trust_id = (trust_cookie or "").partition("!")
         if not token or not trust_id:
             return True, trust_cookie
-        expected = sign_hmac_b64url(auth.secret, f"{user['id']}!{trust_id}")
-        if not hmac.compare_digest(token.encode(), expected.encode()):
+        signed = f"{user['id']}!{trust_id}"
+        if not any(
+            hmac.compare_digest(token.encode(), sign_hmac_b64url(key, signed).encode())
+            for key in auth.verification_secrets
+        ):
             return True, trust_cookie
         record = await auth.internal.find_verification_value(trust_id)
         expires = _as_datetime(record["expiresAt"]) if record else None
@@ -1015,7 +1123,8 @@ class TwoFactorPlugin(Plugin):
         if not required:  # trusted device: rotate its record and let the sign-in proceed
             trust_id = trust_cookie.partition("!")[2]
             await auth.internal.delete_verification_by_identifier(trust_id)
-            ctx.response.set_cookie(await self._make_trust_cookie(user["id"]))
+            trust = await self._make_trust_cookie(user["id"])
+            ctx.response.set_cookie(trust or clear_cookie(auth, TRUST_DEVICE_COOKIE_NAME))
             return None
         if trust_cookie:
             ctx.response.set_cookie(clear_cookie(auth, TRUST_DEVICE_COOKIE_NAME))
@@ -1028,12 +1137,17 @@ class TwoFactorPlugin(Plugin):
         max_age = self.two_factor_cookie_max_age
         identifier = f"2fa-{generate_random_string(20)}"
         expires_at = utcnow() + timedelta(seconds=max_age)
-        await auth.internal.create_verification_value(
+        if not await auth.internal.create_verification_value(
             {"value": user["id"], "identifier": identifier, "expiresAt": expires_at}
-        )
-        await auth.internal.create_verification_value(
+        ):
+            raise verification_failed()  # bde96d18d: no challenge that can never verify
+        tf = await auth.adapter.find_one(self.table, [Where("userId", user["id"])])
+        counter = await auth.internal.create_verification_value(
             {"value": "0", "identifier": f"2fa-attempts-{identifier}", "expiresAt": expires_at}
         )
+        if not counter and tf:  # index.ts:615
+            await auth.internal.delete_verification_by_identifier(identifier)
+            raise verification_failed()
 
         self._scrub_session_cookies(ctx.response)
         ctx.response.set_cookie(
@@ -1041,10 +1155,8 @@ class TwoFactorPlugin(Plugin):
         )
 
         methods: list[str] = []
-        if not self._totp_disable:
-            tf = await auth.adapter.find_one(self.table, [Where("userId", user["id"])])
-            if tf and tf.get("verified") is not False:
-                methods.append("totp")
+        if not self._totp_disable and tf and tf.get("verified") is not False:
+            methods.append("totp")
         if self._otp_send:
             methods.append("otp")
 

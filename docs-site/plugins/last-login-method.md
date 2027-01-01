@@ -51,6 +51,7 @@ Only when `store_in_database=True`:
   | --- | --- |
   | `/sign-in/email`, `/sign-up/email` | `"email"` |
   | OAuth callback (`/callback/{provider}`, including proxied sign-ins) | the provider id, e.g. `"github"` |
+  | Google One Tap (`/one-tap/callback`) | `"google"` |
   | Sign-In with Ethereum | `"siwe"` |
   | `/passkey/verify-authentication` | `"passkey"` |
   | `/magic-link/verify` | `"magic-link"` |

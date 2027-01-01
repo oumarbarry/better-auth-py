@@ -449,6 +449,7 @@ async def test_facebook_opaque_token_resolves_identity_from_access_token():
     assert r.json()["user"]["image"] == "http://avatar"
     [account] = await auth.adapter.find_many("account")
     assert account["accountId"] == "g-9"  # accountSubject: `"sub" in profile ? sub : id`
+    assert account["accessToken"] == "real-access"  # checked by debug_token and /me
 
 
 @pytest.mark.parametrize(

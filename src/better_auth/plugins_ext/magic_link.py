@@ -34,6 +34,7 @@ from ..origin import is_trusted_origin
 from ..plugins import Plugin, RateLimitRule
 from ..session import create_session
 from ..types import APIError, AuthResponse, Ctx
+from ._verification import verification_failed
 
 logger = logging.getLogger("better_auth")
 
@@ -179,13 +180,15 @@ class MagicLinkPlugin(Plugin):
         if body.get("name") is not None:
             value["name"] = body["name"]
         now = datetime.now(timezone.utc)
-        await ctx.internal.create_verification_value(
+        stored = await ctx.internal.create_verification_value(
             {
                 "identifier": _identifier(stored_token),
                 "value": json.dumps(value, separators=(",", ":")),
                 "expiresAt": now + timedelta(seconds=self.expires_in),
             }
         )
+        if stored is None:  # a hook vetoed the link: never send it (bde96d18d)
+            raise verification_failed()
 
         base = f"{ctx.auth.base_url}{ctx.auth.base_path}/magic-link/verify"
         params: dict[str, str] = {"token": token, "callbackURL": body.get("callbackURL") or "/"}

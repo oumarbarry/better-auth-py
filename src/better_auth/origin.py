@@ -10,6 +10,7 @@ TS error codes.
 
 from __future__ import annotations
 
+import functools
 import inspect
 import ipaddress
 import re
@@ -70,26 +71,57 @@ def _is_allowed_ipv4_host(pattern_authority: str, authority: str) -> bool:
     return True
 
 
-def _wildcard_to_regex(pattern: str) -> re.Pattern[str]:
-    """Glob → regex, mirroring wildcard-match with the default ``/`` separator:
-    ``**`` spans separators, ``*`` matches a run of non-separator chars, ``?`` one."""
-    out = ["^"]
+@functools.lru_cache(maxsize=256)
+def _wildcard_tokens(pattern: str) -> tuple[str, ...]:
+    tokens: list[str] = []
     i = 0
     while i < len(pattern):
-        char = pattern[i]
-        if char == "*":
-            if i + 1 < len(pattern) and pattern[i + 1] == "*":
-                out.append(".*")
-                i += 2
-                continue
-            out.append(r"[^/\\]*")
-        elif char == "?":
-            out.append(r"[^/\\]")
-        else:
-            out.append(re.escape(char))
+        if pattern.startswith("**", i):
+            tokens.append("**")
+            i += 2
+            continue
+        tokens.append(pattern[i] if pattern[i] in "*?" else "=" + pattern[i])
         i += 1
-    out.append(r"\Z")
-    return re.compile("".join(out))
+    return tuple(tokens)
+
+
+def wildcard_match(pattern: str, text: str) -> bool:
+    """Glob match, mirroring wildcard-match with the default ``/`` separator: ``**``
+    spans separators, ``*`` matches a run of non-separator chars, ``?`` one.
+
+    Simulates every pattern position at once, so the cost is len(text) x len(pattern)
+    whatever the pattern; a regex backtracks exponentially on ``*a*a*a…b``. Ahead of
+    TS: its linear matcher (e2f590ad1) was reverted before 1.7.31.
+    """
+    tokens = _wildcard_tokens(pattern)
+
+    def closure(states: set[int]) -> set[int]:
+        # A star may match nothing, so its position also stands for the next one.
+        todo = list(states)
+        while todo:
+            i = todo.pop()
+            if i < len(tokens) and tokens[i] in ("*", "**") and i + 1 not in states:
+                states.add(i + 1)
+                todo.append(i + 1)
+        return states
+
+    states = closure({0})
+    for char in text:
+        separator = char in "/\\"
+        following: set[int] = set()
+        for i in states:
+            if i == len(tokens):
+                continue
+            token = tokens[i]
+            # ``**`` was ``.*``, which stops at a newline; keep that.
+            if (token == "**" and char != "\n") or (token == "*" and not separator):
+                following.add(i)
+            elif (token == "?" and not separator) or token == "=" + char:
+                following.add(i + 1)
+        if not following:
+            return False
+        states = closure(following)
+    return len(tokens) in states
 
 
 def _normalize_path(path: str) -> str:
@@ -156,11 +188,7 @@ def matches_origin_pattern(url: str, pattern: str, allow_relative: bool = False)
     wildcard = "*" in pattern or "?" in pattern
     if wildcard and "://" not in pattern:
         host = _get_host(url)
-        return bool(
-            host
-            and _wildcard_to_regex(pattern).match(host)
-            and _is_allowed_ipv4_host(pattern, host)
-        )
+        return bool(host and wildcard_match(pattern, host) and _is_allowed_ipv4_host(pattern, host))
 
     protocol = _get_protocol(url)
     if protocol in ("http:", "https:") or protocol is None:
@@ -169,7 +197,7 @@ def matches_origin_pattern(url: str, pattern: str, allow_relative: bool = False)
             return origin is not None and pattern == origin
         return bool(
             origin
-            and _wildcard_to_regex(pattern).match(origin)
+            and wildcard_match(pattern, origin)
             and _is_allowed_ipv4_host(pattern.split("://", 1)[1], origin.split("://", 1)[1])
         )
     # Custom schemes: same scheme, the exact authority when the pattern pins one, and
@@ -182,13 +210,11 @@ def matches_origin_pattern(url: str, pattern: str, allow_relative: bool = False)
         if "@" in parsed[1]:
             return False
         if parsed_pattern[1] and not (
-            _wildcard_to_regex(parsed_pattern[1]).match(parsed[1])
+            wildcard_match(parsed_pattern[1], parsed[1])
             and _is_allowed_ipv4_host(parsed_pattern[1], parsed[1])
         ):
             return False
-        return not parsed_pattern[2] or bool(
-            _wildcard_to_regex(parsed_pattern[2]).match(parsed[2] or "/")
-        )
+        return not parsed_pattern[2] or bool(wildcard_match(parsed_pattern[2], parsed[2] or "/"))
     if parsed_pattern[1] and parsed[1] != parsed_pattern[1]:
         return False
     if not parsed_pattern[2]:

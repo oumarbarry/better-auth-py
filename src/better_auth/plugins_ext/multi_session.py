@@ -29,7 +29,7 @@ from ..crypto import sign_value, unsign_value
 from ..endpoints import require_fields
 from ..plugins import HookSet, Plugin, PluginHook, Route
 from ..session import build_cookie, clear_cookie, cookie_name, refresh_session_cookie, utcnow
-from ..types import APIError, AuthResponse, Ctx
+from ..types import APIError, AuthResponse, Ctx, no_store_headers
 
 #: TS `MULTI_SESSION_ERROR_CODES` (error-codes.ts).
 ERROR_CODES: dict[str, str] = {"INVALID_SESSION_TOKEN": "Invalid session token"}
@@ -106,11 +106,11 @@ class MultiSessionPlugin(Plugin):
         for key, raw in request_cookies.items():
             if not _is_multi_session_cookie(key):
                 continue
-            token = unsign_value(ctx.auth.secret, raw)
+            token = unsign_value(ctx.auth.verification_secrets, raw)
             if token:
                 tokens.append(token)
         if not tokens:
-            return AuthResponse(body=[])
+            return AuthResponse(body=[], headers=no_store_headers())
 
         now = utcnow()
         seen_users: set[str] = set()
@@ -129,7 +129,8 @@ class MultiSessionPlugin(Plugin):
                     "user": ctx.auth.parse_user_output(item["user"]),
                 }
             )
-        return AuthResponse(body=body)
+        # ours: every device's session token, kept out of caches like TS 352503768
+        return AuthResponse(body=body, headers=no_store_headers())
 
     async def set_active_session(self, ctx: Ctx) -> AuthResponse:
         """POST /multi-session/set-active — switch the main session cookie to the
@@ -138,7 +139,7 @@ class MultiSessionPlugin(Plugin):
         require_fields(body, "sessionToken")
         multi_base = _multi_base(body["sessionToken"])
         raw = ctx.request.cookies().get(cookie_name(ctx.auth, multi_base))
-        token = unsign_value(ctx.auth.secret, raw) if raw is not None else None
+        token = unsign_value(ctx.auth.verification_secrets, raw) if raw is not None else None
         if token is None:
             raise _err(401, "INVALID_SESSION_TOKEN")
 
@@ -174,7 +175,7 @@ class MultiSessionPlugin(Plugin):
         require_fields(body, "sessionToken")
         multi_base = _multi_base(body["sessionToken"])
         raw = ctx.request.cookies().get(cookie_name(ctx.auth, multi_base))
-        token = unsign_value(ctx.auth.secret, raw) if raw is not None else None
+        token = unsign_value(ctx.auth.verification_secrets, raw) if raw is not None else None
         if token is None:
             raise _err(401, "INVALID_SESSION_TOKEN")
 
@@ -193,7 +194,7 @@ class MultiSessionPlugin(Plugin):
         for key, raw_value in request_cookies.items():
             if not _is_multi_session_cookie(key):
                 continue
-            candidate = unsign_value(ctx.auth.secret, raw_value)
+            candidate = unsign_value(ctx.auth.verification_secrets, raw_value)
             if not candidate:
                 continue
             item = await ctx.internal.find_session(candidate)
@@ -236,7 +237,7 @@ class MultiSessionPlugin(Plugin):
         multi_keys = [k for k in request_cookies if _is_multi_session_cookie(k)]
         tokens_to_delete: list[str] = []
         for key in multi_keys:
-            token = unsign_value(ctx.auth.secret, request_cookies[key])
+            token = unsign_value(ctx.auth.verification_secrets, request_cookies[key])
             if not token:
                 continue
             existing = await ctx.internal.find_session(token)
@@ -278,7 +279,7 @@ class MultiSessionPlugin(Plugin):
 
         verified_tokens: list[str] = []
         for key in multi_keys:
-            token = unsign_value(ctx.auth.secret, request_cookies[key])
+            token = unsign_value(ctx.auth.verification_secrets, request_cookies[key])
             if not token:
                 continue
             response.set_cookie(clear_cookie(ctx.auth, _multi_base(token)))

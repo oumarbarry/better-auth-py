@@ -39,15 +39,20 @@ from .resources import resolve_resource_policy, to_resource_list
 from .signed_query import Pairs
 from .token import _resource_issue
 from .utils import (
+    INSECURE_REDIRECT_URI_MESSAGE,
     OAuthError,
     client_allows_grant,
+    find_consent,
     format_error_url,
+    get_consent_reference_id,
     handle_redirect,
     is_loopback_ip,
     is_pkce_required,
+    is_redirect_uri_transport_allowed,
+    is_unambiguous_uri,
     normalize_timestamp_value,
     parse_prompt,
-    safe_url_issue,
+    redirect_uri_syntax_issue,
     search_params_to_query,
     sign_oauth_query,
     store_token,
@@ -83,7 +88,7 @@ def _error_page(ctx: Ctx) -> str:
     return getattr(cfg, "error_url", None) or f"{ctx.auth.base_url}{ctx.auth.base_path}/error"
 
 
-def _get_error_url(ctx: Ctx, error: str, description: str) -> str:
+def get_error_url(ctx: Ctx, error: str, description: str) -> str:
     """Error page for pre-redirect_uri-validation failures — TS ``getErrorURL``."""
     return format_error_url(_error_page(ctx), error, description)
 
@@ -124,7 +129,8 @@ def sign_params(
     """Sign the authorization query for an app-hosted page redirect — TS ``signParams``."""
     issued_at = int(utcnow().timestamp() * 1000)
     iat = issued_at // 1000
-    exp = iat + (opts.code_expires_in or 600)
+    # TS authorize.ts:1162 (850032813).
+    exp = iat + (getattr(opts, "signed_query_expires_in", None) or opts.code_expires_in or 600)
     return sign_oauth_query(
         serialize_authorization_query(query),
         ctx.auth.secret,
@@ -207,7 +213,7 @@ async def redirect_with_authorization_code(
         },
         separators=(",", ":"),
     )
-    await ctx.internal.create_verification_value(
+    stored = await ctx.internal.create_verification_value(
         {
             "identifier": await store_token(opts.store_tokens, code, "authorization_code"),
             "value": value,
@@ -216,6 +222,18 @@ async def redirect_with_authorization_code(
             "expiresAt": datetime.fromtimestamp(exp, tz=timezone.utc),
         }
     )
+    # A verification.create.before hook can veto the code (TS authorize.ts:1089, bde96d18d).
+    if not stored:
+        return handle_redirect(
+            ctx,
+            format_error_url(
+                query["redirect_uri"],
+                "server_error",
+                "unable to issue an authorization code",
+                query.get("state"),
+                get_issuer(ctx, opts),
+            ),
+        )
 
     params: Pairs = [("code", code)]
     if query.get("state"):
@@ -293,7 +311,7 @@ def parse_authorization_query(query: dict[str, Any]) -> dict[str, Any]:
         _string_field(query, field)
     redirect_uri = _string_field(query, "redirect_uri")
     if redirect_uri is not None:
-        issue = safe_url_issue(redirect_uri)
+        issue = redirect_uri_syntax_issue(redirect_uri)  # TS a3f50d064
         if issue:
             raise _QueryIssue("invalid_request", f"redirect_uri: {issue}")
     for field in ("scope", "state"):
@@ -355,6 +373,47 @@ def _derive_response_mode(raw: dict[str, Any]) -> str:
     return "query"
 
 
+async def resolve_trusted_redirect_uri(
+    ctx: Ctx, opts: Any, client_id: str | None, redirect_uri: str | None
+) -> str | None:
+    """TS ``resolveTrustedRedirectUri``: ``redirect_uri`` when it is registered for an enabled
+    client, else ``None`` so callers fall back to the error page (no open redirect)."""
+    if not client_id or not redirect_uri:
+        return None
+    from .client_crud import get_client
+
+    try:
+        client = await get_client(ctx, opts, client_id)
+    except Exception:
+        return None
+    if not client or client.get("disabled"):
+        return None
+    is_web = client.get("applicationType") == "web"
+    if not is_redirect_uri_transport_allowed(opts, redirect_uri, is_web):
+        return None
+    return redirect_uri if await _redirect_uri_allowed(opts, client, redirect_uri) else None
+
+
+async def _redirect_uri_allowed(opts: Any, client: dict[str, Any], redirect_uri: str) -> bool:
+    """TS authorize.ts:590: the built-in match, or ``validate_redirect_uri`` when configured.
+    Callers apply the transport policy first. The callback never sees a URI a browser could
+    read differently (TS ``isSafeCustomRedirectUri`` plus :func:`is_unambiguous_uri`), and
+    a throwing callback rejects (fail closed)."""
+    registered = client.get("redirectUris") or []
+    default_result = _match_redirect_uri(
+        registered, redirect_uri, is_web_client=client.get("applicationType") == "web"
+    )
+    validate = getattr(opts, "validate_redirect_uri", None)
+    if not validate:
+        return default_result
+    if not is_unambiguous_uri(redirect_uri):
+        return False
+    try:
+        return bool(await _maybe_await(validate(redirect_uri, list(registered), default_result)))
+    except Exception:
+        return False
+
+
 async def redirect_on_error(
     ctx: Ctx, opts: Any, raw: dict[str, Any], error: str, description: str
 ) -> AuthResponse:
@@ -362,21 +421,7 @@ async def redirect_on_error(
     ``redirect_uri`` of an enabled client (RFC 6749 §4.1.2.1), else to the error page."""
     client_id = raw.get("client_id") if isinstance(raw.get("client_id"), str) else None
     redirect_uri = raw.get("redirect_uri") if isinstance(raw.get("redirect_uri"), str) else None
-    trusted = None
-    if client_id and redirect_uri:
-        from .client_crud import get_client
-
-        try:
-            client = await get_client(ctx, opts, client_id)
-        except Exception:
-            client = None
-        redirect_uris = (client or {}).get("redirectUris") or []
-        if (
-            client
-            and not client.get("disabled")
-            and _match_redirect_uri(redirect_uris, redirect_uri)
-        ):
-            trusted = redirect_uri
+    trusted = await resolve_trusted_redirect_uri(ctx, opts, client_id, redirect_uri)
     if trusted:
         state = raw.get("state") if isinstance(raw.get("state"), str) else None
         return handle_redirect(
@@ -390,7 +435,7 @@ async def redirect_on_error(
                 _derive_response_mode(raw),
             ),
         )
-    return handle_redirect(ctx, _get_error_url(ctx, error, description))
+    return handle_redirect(ctx, get_error_url(ctx, error, description))
 
 
 def request_query(ctx: Ctx) -> dict[str, Any]:
@@ -492,11 +537,11 @@ async def authorize_endpoint(
     select_account = getattr(opts, "select_account", None)
     if "select_account" in prompt_set and not (select_account and select_account.get("page")):
         return handle_redirect(
-            ctx, _get_error_url(ctx, "unsupported_prompt_select_account", "unsupported prompt type")
+            ctx, get_error_url(ctx, "unsupported_prompt_select_account", "unsupported prompt type")
         )
     if query.get("response_type") != "code":
         return handle_redirect(
-            ctx, _get_error_url(ctx, "unsupported_response_type", "unsupported response type")
+            ctx, get_error_url(ctx, "unsupported_response_type", "unsupported response type")
         )
 
     # 4. Client validation.
@@ -504,13 +549,13 @@ async def authorize_endpoint(
 
     client = await get_client(ctx, opts, query["client_id"])
     if not client:
-        return handle_redirect(ctx, _get_error_url(ctx, "invalid_client", "client_id is required"))
+        return handle_redirect(ctx, get_error_url(ctx, "invalid_client", "client not found"))
     if client.get("disabled"):
-        return handle_redirect(ctx, _get_error_url(ctx, "client_disabled", "client is disabled"))
+        return handle_redirect(ctx, get_error_url(ctx, "client_disabled", "client is disabled"))
     if not client_allows_grant(client, "authorization_code"):
         return handle_redirect(
             ctx,
-            _get_error_url(
+            get_error_url(
                 ctx,
                 "unauthorized_client",
                 "client is not authorized to use the authorization_code grant",
@@ -518,9 +563,21 @@ async def authorize_endpoint(
         )
 
     # 5. redirect_uri match — exact string OR RFC 8252 §7.3 loopback-IP (port-agnostic).
-    matched = _match_redirect_uri(client.get("redirectUris") or [], query.get("redirect_uri"))
-    if not matched or not query.get("redirect_uri"):
-        return handle_redirect(ctx, _get_error_url(ctx, "invalid_redirect", "invalid redirect uri"))
+    # TS authorize.ts:607 (a3f50d064): the HTTPS policy runs before the match.
+    if query.get("redirect_uri") and not is_redirect_uri_transport_allowed(
+        opts, query["redirect_uri"], client.get("applicationType") == "web"
+    ):
+        return handle_redirect(
+            ctx, get_error_url(ctx, "invalid_request", INSECURE_REDIRECT_URI_MESSAGE)
+        )
+    if not query.get("redirect_uri") or not await _redirect_uri_allowed(
+        opts, client, query["redirect_uri"]
+    ):
+        # TS authorize.ts:664 (c39714b75).
+        description = (
+            "invalid redirect uri" if query.get("redirect_uri") else ("redirect_uri is required")
+        )
+        return handle_redirect(ctx, get_error_url(ctx, "invalid_redirect", description))
 
     def rp_error(error: str, description: str) -> AuthResponse:
         return handle_redirect(
@@ -540,6 +597,9 @@ async def authorize_endpoint(
             return rp_error(
                 "invalid_scope", f"The following scopes are invalid: {', '.join(invalid)}"
             )
+    # TS authorize.ts:680 (3a7e13c5e): checked before a missing scope falls back to defaults.
+    if getattr(opts, "require_openid", False) and "openid" not in (requested_scopes or []):
+        return rp_error("invalid_scope", "the openid scope is required")
     if requested_scopes is None:
         requested_scopes = client.get("scopes") or opts.scopes or []
         query["scope"] = " ".join(requested_scopes)
@@ -648,7 +708,13 @@ async def authorize_endpoint(
     if (
         not settings.get("postLogin")
         and post_login
-        and await _maybe_await(post_login["shouldRedirect"](ctx_common))
+        # TS authorize.ts:887 (0a1a87e38): True when coming back through /oauth2/continue.
+        # The client chooses to send that request, so it proves no selection.
+        and await _maybe_await(
+            post_login["shouldRedirect"](
+                {**ctx_common, "isContinuation": bool(settings.get("isPostLoginContinuation"))}
+            )
+        )
     ):
         if prompt_none:
             return _redirect_prompt_none_error(
@@ -661,13 +727,9 @@ async def authorize_endpoint(
             ctx, opts, query, "consent", session_id=session["session"]["id"]
         )
 
-    reference_id = None
-    if post_login and post_login.get("consentReferenceId"):
-        reference_id = await _maybe_await(
-            post_login["consentReferenceId"](
-                {"user": session["user"], "session": session["session"], "scopes": requested_scopes}
-            )
-        )
+    reference_id = await get_consent_reference_id(
+        opts, {"user": session["user"], "session": session["session"], "scopes": requested_scopes}
+    )
 
     auth_time = int(_created_at(session["session"]).timestamp() * 1000)
 
@@ -685,7 +747,7 @@ async def authorize_endpoint(
             resource=requested_resources,
         )
 
-    consent = await _find_consent(ctx, client["clientId"], session["user"]["id"], reference_id)
+    consent = await find_consent(ctx, client["clientId"], session["user"]["id"], reference_id)
     consented_claims = (consent or {}).get("requestedUserInfoClaims") or []
     consented_resources = (consent or {}).get("resources") or []
     # Re-prompt when a scope, a claims.userinfo name (e3125e872) or a resource (b4b086722) is
@@ -758,10 +820,13 @@ def _strip_loopback_redirect_port(uri: str) -> str | None:
     return uri[: start + port_start] + uri[end:]
 
 
-def _match_redirect_uri(registered_uris: list[str], requested: str | None) -> bool:
+def _match_redirect_uri(
+    registered_uris: list[str], requested: str | None, *, is_web_client: bool = False
+) -> bool:
     """TS ``findRegisteredRedirectUri`` (authorize.ts:306): an exact match, or an http loopback
     redirect that differs from a registered one only by its port (RFC 8252 §7.3, RFC 9700
-    §4.1.3). A requested URI with a fragment or userinfo never matches."""
+    §4.1.3). Web clients, on loopback only through ``allow_insecure_redirect_uri``, must match
+    exactly (a3f50d064). A requested URI with a fragment or userinfo never matches."""
     if not requested:
         return False
     try:
@@ -771,21 +836,10 @@ def _match_redirect_uri(registered_uris: list[str], requested: str | None) -> bo
         return False
     if not parsed.scheme or "#" in requested or has_userinfo:
         return False
-    without_port = _strip_loopback_redirect_port(requested)
+    without_port = None if is_web_client else _strip_loopback_redirect_port(requested)
     for registered in registered_uris:
         if registered == requested:
             return True
         if without_port and _strip_loopback_redirect_port(registered) == without_port:
             return True
     return False
-
-
-async def _find_consent(
-    ctx: Ctx, client_id: str, user_id: str, reference_id: str | None
-) -> dict[str, Any] | None:
-    from ...adapters.base import Where
-
-    where = [Where("clientId", client_id), Where("userId", user_id)]
-    if reference_id:
-        where.append(Where("referenceId", reference_id))
-    return await ctx.adapter.find_one("oauthConsent", where)

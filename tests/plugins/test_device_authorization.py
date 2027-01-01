@@ -136,8 +136,8 @@ async def test_rejects_invalid_client_in_token_request():
             },
         )
         assert response.status_code == 400
-        assert response.json() == {
-            "error": "invalid_grant",
+        assert response.json() == {  # RFC 6749 section 5.2, TS 5eb69d837
+            "error": "invalid_client",
             "error_description": "Invalid client ID",
         }
 
@@ -842,6 +842,33 @@ async def test_colliding_generators_retry_then_fail_with_server_error():
     assert DeviceAuthorizationError(400, "x", "y").to_response().status == 400
 
 
+async def test_other_driver_errors_are_not_retried_as_collisions():
+    # TS 23adcb11d: an error with a non-unique driver code is never read from its message.
+    class NotNullError(Exception):
+        pgcode = "23502"
+
+    class FailingAdapter(MemoryAdapter):
+        async def create(self, model, data, **kwargs):
+            if model == "deviceCode":
+                raise NotNullError('null value violates "duplicate key" check')
+            return await super().create(model, data, **kwargs)
+
+    calls: list[int] = []
+
+    def device_code():
+        calls.append(1)
+        return f"code-{len(calls)}"
+
+    auth = make_auth(
+        adapter=FailingAdapter(),
+        plugins=[DeviceAuthorizationPlugin(generate_device_code=device_code)],
+    )
+    async with make_client(auth) as client:
+        res = await client.post("/api/auth/device/code", json={"client_id": "test-client"})
+        assert res.status_code == 500
+    assert len(calls) == 1
+
+
 async def test_verification_normalizes_default_user_codes():
     async with make_client(device_auth()) as client:
         code = await _request_code(client)
@@ -908,3 +935,24 @@ async def test_device_endpoint_errors_are_not_cached():
         res = await _poll_token(client, "unknown-code")
         assert res.json()["error"] == "invalid_grant"
         assert res.headers["cache-control"] == "no-store"
+
+
+async def test_owner_still_sees_the_request_when_a_concurrent_lookup_claimed_it():
+    # TS a277020fa: two lookups by the same user at once (React Strict Mode); the one whose
+    # claim loses re-reads the row, so the owner still gets client_id and scope.
+    auth = device_auth()
+    async with make_client(auth) as client:
+        await sign_up(client)
+        code = await _request_code(client, scope="read")
+        adapter = auth.adapter
+        real = adapter.increment_one
+
+        async def lose_the_race(model, where, **kw):
+            await real(model, where, **kw)  # the concurrent lookup wins the claim
+            return None
+
+        adapter.increment_one = lose_the_race
+        response = await client.get("/api/auth/device", params={"user_code": code["user_code"]})
+        adapter.increment_one = real
+        body = response.json()
+        assert body["client_id"] == "test-client" and body["scope"] == "read"

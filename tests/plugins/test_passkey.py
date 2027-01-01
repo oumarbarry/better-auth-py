@@ -701,3 +701,30 @@ async def test_required_user_verification_is_enforced():
             json={"response": key.register(challenge)},
         )
         assert r.status_code == 400
+
+
+# --- registration.supportedAlgorithmIDs (TS cbade91dd) ------------------------------
+
+
+async def test_supported_algorithm_ids_are_offered_in_order():
+    auth = _auth(registration={"supported_algorithm_ids": [-257, -7]})
+    async with make_client(auth) as client:
+        token = await _bearer(client)
+        body = (await _gen_register(client, token)).json()
+        assert [p["alg"] for p in body["pubKeyCredParams"]] == [-257, -7]
+
+
+async def test_registration_rejects_an_algorithm_outside_the_list():
+    auth = _auth(registration={"supported_algorithm_ids": [-8]})
+    async with make_client(auth) as client:
+        token = await _bearer(client)
+        r = await _register(client, SoftKey(), token)  # SoftKey is ES256 (-7)
+        assert (r.status_code, r.json()["code"]) == (400, "FAILED_TO_VERIFY_REGISTRATION")
+
+
+@pytest.mark.parametrize("ids", [[], [-7, -7], [12345]])
+def test_bad_supported_algorithm_ids_fail_at_setup(ids: list[int]):
+    from better_auth.types import BetterAuthError
+
+    with pytest.raises(BetterAuthError, match="supportedAlgorithmIDs"):
+        PasskeyPlugin(registration={"supported_algorithm_ids": ids})

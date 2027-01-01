@@ -14,7 +14,7 @@ import json
 import logging
 from typing import TYPE_CHECKING, Any
 
-from ...adapters.base import BaseAdapter, Where
+from ...adapters.base import NO_LIMIT, BaseAdapter, Where
 from ...types import APIError, AuthResponse, Ctx
 from .provider_reference import compute_sso_provider_reference
 from .utils import mask_client_id, safe_json_parse
@@ -53,17 +53,11 @@ async def is_org_admin(ctx: Ctx, user_id: str, organization_id: str) -> bool:
     return bool(member) and has_org_admin_role(member["role"])
 
 
-async def batch_check_org_admin(ctx: Ctx, user_id: str, organization_ids: list[str]) -> set[str]:
-    if not organization_ids:
-        return set()
-    members = await ctx.adapter.find_many(
-        "member",
-        [
-            Where("userId", user_id),
-            Where("organizationId", organization_ids, operator="in"),
-        ],
-    )
-    return {m["organizationId"] for m in members if has_org_admin_role(m["role"])}
+async def admin_org_ids(ctx: Ctx, user_id: str) -> list[str]:
+    """The organizations where the user holds an admin role (TS ``batchCheckOrgAdmin``,
+    asked of the user's memberships instead of every provider's organization)."""
+    members = await ctx.adapter.find_many("member", [Where("userId", user_id)], limit=NO_LIMIT)
+    return list({m["organizationId"] for m in members if has_org_admin_role(m["role"])})
 
 
 # --- sanitize ------------------------------------------------------------------------
@@ -338,17 +332,19 @@ async def list_providers(plugin: SSOPlugin, ctx: Ctx) -> AuthResponse:
     session = await ctx.require_session()
     user_id = session["user"]["id"]
 
-    all_providers = await ctx.adapter.find_many(plugin.model_name)
-    owned = [p for p in all_providers if p.get("userId") == user_id and not p.get("organizationId")]
-    org_providers = [p for p in all_providers if p.get("organizationId")]
-
-    accessible = list(owned)
-    if plugin.has_org_plugin(ctx) and org_providers:
-        org_ids = list({p["organizationId"] for p in org_providers})
-        admin_ids = await batch_check_org_admin(ctx, user_id, org_ids)
-        accessible.extend(p for p in org_providers if p["organizationId"] in admin_ids)
-    elif not plugin.has_org_plugin(ctx):
-        accessible.extend(p for p in org_providers if p.get("userId") == user_id)
+    # Ours: TS reads the whole table and filters it. These queries return the same rows.
+    mine = await ctx.adapter.find_many(
+        plugin.model_name, [Where("userId", user_id)], limit=NO_LIMIT
+    )
+    accessible = [p for p in mine if not p.get("organizationId")]
+    if not plugin.has_org_plugin(ctx):
+        accessible.extend(p for p in mine if p.get("organizationId"))
+    elif admin_ids := await admin_org_ids(ctx, user_id):
+        accessible.extend(
+            await ctx.adapter.find_many(
+                plugin.model_name, [Where("organizationId", admin_ids, "in")], limit=NO_LIMIT
+            )
+        )
 
     base_url = plugin.context_base_url(ctx)
     return AuthResponse(
@@ -412,7 +408,7 @@ async def update_provider(plugin: SSOPlugin, ctx: Ctx) -> AuthResponse:
 
         if oidc_config:
             try:
-                validate_oidc_endpoint_urls(oidc_config, ctx.auth.is_trusted_url)
+                validate_oidc_endpoint_urls(oidc_config, ctx.auth.is_configured_origin)
             except DiscoveryError as error:
                 raise map_discovery_error_to_api_error(error) from error
             current = parse_and_validate_config(existing.get("oidcConfig"), "OIDC")

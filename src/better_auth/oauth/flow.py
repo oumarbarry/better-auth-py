@@ -11,6 +11,7 @@ matching the pre-refactor Python port; the stateless ``"cookie"`` strategy is no
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import re
@@ -19,8 +20,9 @@ from typing import Any
 from urllib.parse import quote, urlencode
 
 import httpx
+import jwt
 
-from ..adapters.base import Where
+from ..adapters.base import NO_LIMIT, Where
 from ..crypto import (
     derive_purpose_key,
     generate_id,
@@ -82,7 +84,7 @@ def _encrypt(ctx: Ctx, token: str | None) -> str | None:
 
 def _decrypt(ctx: Ctx, token: str | None) -> str | None:
     if token and ctx.auth.account.encrypt_oauth_tokens and is_likely_encrypted(token):
-        return symmetric_decrypt(ctx.auth.secret, token)
+        return symmetric_decrypt(ctx.auth.secret_config, token)
     return token
 
 
@@ -90,7 +92,7 @@ def _token_fields(ctx: Ctx, tokens: OAuthTokens) -> dict[str, Any]:
     return {
         "accessToken": _encrypt(ctx, tokens.access_token),
         "refreshToken": _encrypt(ctx, tokens.refresh_token),
-        "idToken": tokens.id_token,
+        "idToken": _encrypt(ctx, tokens.id_token),
         "accessTokenExpiresAt": tokens.access_token_expires_at,
         "refreshTokenExpiresAt": tokens.refresh_token_expires_at,
         # TS callback.ts:262-266 stores ``tokens.scopes?.join(",")``
@@ -105,6 +107,53 @@ def _fresh_token_fields(ctx: Ctx, tokens: OAuthTokens) -> dict[str, Any]:
     fields = _token_fields(ctx, tokens)
     del fields["scope"]
     return {k: v for k, v in fields.items() if v is not None}
+
+
+#: account columns Better Auth owns; ``get_account_fields`` never writes them
+#: (TS oauth2/account-fields.ts ``RESERVED_ACCOUNT_FIELDS``)
+_RESERVED_ACCOUNT_FIELDS = frozenset(
+    {
+        "id",
+        "userId",
+        "providerId",
+        "accountId",
+        "accessToken",
+        "refreshToken",
+        "idToken",
+        "accessTokenExpiresAt",
+        "refreshTokenExpiresAt",
+        "scope",
+        "password",
+        "createdAt",
+        "updatedAt",
+    }
+)
+
+
+async def resolve_account_fields(
+    ctx: Ctx, provider: ProviderConfig, tokens: OAuthTokens, info: OAuthUserInfo
+) -> dict[str, Any]:
+    """TS oauth2/account-fields.ts ``resolveOAuthAccountFields`` (ae6584c7d): the
+    provider's ``get_account_fields`` values that may be stored, limited to declared
+    account fields open to input. ``transform_input`` runs in the adapter on write.
+
+    ponytail: no ``validator.input`` step; port fields have no validators."""
+    fn = provider.get_account_fields
+    if fn is None:
+        return {}
+    fields = fn(tokens, info)
+    if inspect.isawaitable(fields):
+        fields = await fields
+    if not fields:
+        return {}
+    declared = ctx.auth._input_fields["account"]
+    return {
+        key: value
+        for key, value in fields.items()
+        if key not in _RESERVED_ACCOUNT_FIELDS
+        and key in declared
+        and declared[key].input is not False
+    }
 
 
 def parse_stored_scopes(scope: str | None) -> list[str]:
@@ -397,6 +446,25 @@ async def _id_token_user_info(
         raise APIError(401, "FAILED_TO_GET_USER_INFO", "Failed to get user info") from None
 
 
+def _client_tokens(provider: ProviderConfig, id_token: dict[str, Any]) -> OAuthTokens:
+    """The tokens worth storing from a client-submitted ``idToken`` body: only the
+    verified ID token proves who the account is. A refresh token sent beside it is never
+    stored (TS de8576b2e). The access token is kept only when the provider checked it
+    against the same subject (``proves_client_access_token``); TS de8576b2e keeps it for
+    every provider without ``getUserInfoFromIdToken``, but most of them never look at it,
+    so this port is stricter and leaves ``accessToken`` empty there."""
+    if id_token.get("refreshToken"):
+        logger.warning(
+            "Ignoring client-submitted refreshToken during ID-token sign-in or linking "
+            "because its subject cannot be verified; use the OAuth redirect flow to store "
+            "refresh tokens. provider=%s",
+            provider.provider_id,
+        )
+    token = id_token.get("token") or ""
+    proven = provider.proves_client_access_token(token)
+    return OAuthTokens(access_token=id_token.get("accessToken") if proven else None, id_token=token)
+
+
 def _oauth_source(provider: ProviderConfig, info: OAuthUserInfo) -> dict[str, Any]:
     """The provisioning source handed to ``validateUserInfo`` (callback.ts:301-304)."""
     return {"method": "oauth", "oauth": {"providerId": provider.provider_id, "profile": info.raw}}
@@ -428,7 +496,8 @@ async def _id_token_sign_in(
 
     # TS v1.7.6 sign-in.ts:336-340: the account data is the key, accessToken and idToken
     # (no scope, no refreshToken).
-    tokens = OAuthTokens(access_token=id_token.get("accessToken"), id_token=token)
+    tokens = _client_tokens(provider, id_token)
+    account_fields = await resolve_account_fields(ctx, provider, tokens, info)
     disable_sign_up = (
         provider.disable_implicit_sign_up and not body.get("requestSignUp")
     ) or provider.disable_sign_up
@@ -441,6 +510,7 @@ async def _id_token_sign_in(
             disable_sign_up=disable_sign_up,
             source=_oauth_source(provider, info),
             callback_url=body.get("callbackURL"),
+            account_fields=account_fields,
         )
     except OAuthLinkError as err:
         raise _link_error_api(err) from None
@@ -514,6 +584,7 @@ async def handle_oauth_user_info(
     selected_user: dict[str, str] | None = None,
     require_exact_account_binding: bool = False,
     defer_non_database_writes: bool = False,
+    account_fields: dict[str, Any] | None = None,
 ) -> tuple[str, bool]:
     """Find/register/link decision tree (``link-account.ts``). Returns (user_id, is_register).
 
@@ -550,6 +621,8 @@ async def handle_oauth_user_info(
       that rewrites the account key or owner is refused with ``409``.
     - ``defer_non_database_writes``: the verification email waits until the enclosing
       :meth:`InternalAdapter.transaction` commits and is dropped on rollback.
+    - ``account_fields``: :func:`resolve_account_fields` values, written on create, link
+      and (with ``update_account_on_sign_in``) sign-in (TS ae6584c7d).
     """
     now = utcnow()
     exact = bool(selected_user) or require_exact_account_binding
@@ -584,7 +657,11 @@ async def handle_oauth_user_info(
             ctx, {**_profile_fields(info, email), "id": user["id"]}, {**source, "action": "sign-in"}
         )
         if ctx.auth.account.update_account_on_sign_in:
-            fresh = {"providerId": provider.provider_id, **_fresh_token_fields(ctx, tokens)}
+            fresh = {
+                **(account_fields or {}),
+                "providerId": provider.provider_id,
+                **_fresh_token_fields(ctx, tokens),
+            }
             updated = await ctx.internal.update(
                 "account", [Where("id", account["id"])], {**fresh, "updatedAt": now}, ctx=ctx
             )
@@ -635,8 +712,17 @@ async def handle_oauth_user_info(
             if created is None:
                 raise RuntimeError("user creation was aborted")
             created_account = await _create_account(
-                ctx, provider, info, token_fields, created["id"], now, internal=tx
+                ctx,
+                provider,
+                info,
+                token_fields,
+                created["id"],
+                now,
+                internal=tx,
+                account_fields=account_fields,
             )
+            if created_account is None:  # TS 956eb2f14: no user without its account
+                raise RuntimeError("account creation was aborted")
             return created, created_account
 
         # TS v1.7.6 link-account.ts:542-588 (a83152e2e): user + first account commit
@@ -679,7 +765,13 @@ async def handle_oauth_user_info(
     # TS v1.7.6 link-account.ts:317-359: a link that fails or is vetoed is refused.
     try:
         linked = await _create_account(
-            ctx, provider, info, _token_fields(ctx, tokens), user["id"], now
+            ctx,
+            provider,
+            info,
+            _token_fields(ctx, tokens),
+            user["id"],
+            now,
+            account_fields=account_fields,
         )
     except APIError:
         raise
@@ -777,7 +869,8 @@ async def _dispatch_verification_email(
     # runs); expose a public queue method if a second caller needs one.
     queue = ctx.internal._after_queue
     if defer and queue is not None:
-        queue.append(lambda: _dispatch_verification_email(ctx, user, callback_url))
+        # handled: the send logs its own failure, so it runs after a failed hook too
+        queue.append((lambda: _dispatch_verification_email(ctx, user, callback_url), True))
         return
     try:
         token = sign_email_verification_token(
@@ -804,11 +897,14 @@ async def _create_account(
     now: Any,
     *,
     internal: Any = None,
+    account_fields: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    """``internal`` is the transaction-bound adapter when called inside one."""
+    """``internal`` is the transaction-bound adapter when called inside one. Better
+    Auth's own columns win over ``account_fields`` (TS ae6584c7d)."""
     return await (internal or ctx.internal).create(
         "account",
         {
+            **(account_fields or {}),
             "id": generate_id(),
             "accountId": info.id,
             "providerId": provider.provider_id,
@@ -963,7 +1059,7 @@ async def _parse_state(
     )
     if not skip:
         raw = ctx.request.cookies().get(cookie_name(ctx.auth, STATE_COOKIE))
-        if raw is None or unsign_value(ctx.auth.secret, raw) != state:
+        if raw is None or unsign_value(ctx.auth.verification_secrets, raw) != state:
             raise _StateError("state_mismatch", error_url)
     await ctx.internal.delete_verification_by_identifier(auth_state_identifier(state))
     if int(data.get("expiresAt") or 0) < int(utcnow().timestamp() * 1000):
@@ -1039,6 +1135,57 @@ async def _complete_callback(
     provider = await get_provider(ctx, provider_id)
     if provider is None:
         raise _CallbackError("oauth_provider_not_found")
+    tokens, info = await exchange_oauth_callback(ctx, provider, code, params, data)
+    try:  # TS callback.ts (ae6584c7d)
+        account_fields = await resolve_account_fields(ctx, provider, tokens, info)
+    except APIError as err:
+        raise _CallbackError(err.code, description=err.message) from None
+    except Exception:
+        logger.exception("getAccountFields failed")
+        raise _CallbackError("unable_to_get_user_info") from None
+
+    link = data.get("link")
+    if link is not None:
+        return await _callback_link(ctx, provider, info, tokens, link, data, account_fields)
+
+    if not info.email:
+        raise _CallbackError("email_not_found")
+    disable_sign_up = (
+        provider.disable_implicit_sign_up and not data.get("requestSignUp")
+    ) or provider.disable_sign_up
+    callback_url = data.get("callbackURL") or "/"
+    try:
+        user_id, is_new_user = await handle_oauth_user_info(
+            ctx,
+            provider,
+            info,
+            tokens,
+            disable_sign_up=disable_sign_up,
+            source=_oauth_source(provider, info),
+            callback_url=callback_url,
+            account_fields=account_fields,
+        )
+        _session, cookies = await create_session(ctx.auth, user_id, ctx.request, ctx=ctx)
+    except OAuthLinkError as err:
+        raise _CallbackError(err.code, err.error_url) from None
+    except APIError as err:
+        # TS v1.7.6 callback.ts:306-313 (d309e5d2b): app-defined rejections keep their code.
+        raise _CallbackError(err.code, description=err.message) from None
+
+    target = (data.get("newUserURL") or callback_url) if is_new_user else callback_url
+    response = AuthResponse(redirect_to=_absolute_url(ctx, target))
+    for cookie in cookies:
+        response.set_cookie(cookie)
+    return response
+
+
+async def exchange_oauth_callback(
+    ctx: Ctx, provider: ProviderConfig, code: str, params: dict[str, str], data: dict[str, Any]
+) -> tuple[OAuthTokens, OAuthUserInfo]:
+    """Turn a provider callback into a verified identity: RFC 9207 ``iss``, nonce binding,
+    code exchange, profile and account subject. Every route completing a provider callback
+    (the standard one and oauth-proxy's) goes through here, as TS oauth2/callback.ts
+    ``exchangeOAuthCallback`` (b18e3b8fd). Raises :class:`_CallbackError`."""
     iss = params.get("iss")
     if iss and provider.issuer and iss != provider.issuer:
         logger.error("OAuth issuer mismatch: expected %s, got %s", provider.issuer, iss)
@@ -1071,39 +1218,7 @@ async def _complete_callback(
     # TS v1.7.6 callback.ts:232-255: no profile or no valid account subject
     if not is_valid_account_subject(info.id):
         raise _CallbackError("unable_to_get_user_info")
-
-    link = data.get("link")
-    if link is not None:
-        return await _callback_link(ctx, provider, info, tokens, link, data)
-
-    if not info.email:
-        raise _CallbackError("email_not_found")
-    disable_sign_up = (
-        provider.disable_implicit_sign_up and not data.get("requestSignUp")
-    ) or provider.disable_sign_up
-    callback_url = data.get("callbackURL") or "/"
-    try:
-        user_id, is_new_user = await handle_oauth_user_info(
-            ctx,
-            provider,
-            info,
-            tokens,
-            disable_sign_up=disable_sign_up,
-            source=_oauth_source(provider, info),
-            callback_url=callback_url,
-        )
-        _session, cookies = await create_session(ctx.auth, user_id, ctx.request, ctx=ctx)
-    except OAuthLinkError as err:
-        raise _CallbackError(err.code, err.error_url) from None
-    except APIError as err:
-        # TS v1.7.6 callback.ts:306-313 (d309e5d2b): app-defined rejections keep their code.
-        raise _CallbackError(err.code, description=err.message) from None
-
-    target = (data.get("newUserURL") or callback_url) if is_new_user else callback_url
-    response = AuthResponse(redirect_to=_absolute_url(ctx, target))
-    for cookie in cookies:
-        response.set_cookie(cookie)
-    return response
+    return tokens, info
 
 
 async def _callback_link(
@@ -1113,12 +1228,13 @@ async def _callback_link(
     tokens: OAuthTokens,
     link: dict[str, str],
     data: dict[str, Any],
+    account_fields: dict[str, Any] | None = None,
 ) -> AuthResponse:
     """Callback linking branch (state carries ``link``): attach the provider to the already
     signed-in user, no new session (TS v1.7.6 callback.ts:268-280). It runs before the
     email check, so a provider without email fails the email match instead."""
     try:
-        error = await link_oauth_account(ctx, provider, info, tokens, link)
+        error = await link_oauth_account(ctx, provider, info, tokens, link, account_fields)
     except APIError as err:
         raise _CallbackError(err.code, description=err.message) from None
     if error is not None:
@@ -1155,6 +1271,7 @@ async def link_oauth_account(
     info: OAuthUserInfo,
     tokens: OAuthTokens,
     link: dict[str, str],
+    account_fields: dict[str, Any] | None = None,
 ) -> str | None:
     """Link the provider account to ``link["userId"]`` (TS v1.7.6 link-account.ts:67
     ``linkOAuthAccount``, the explicit link-social rules). Returns None once linked,
@@ -1179,10 +1296,20 @@ async def link_oauth_account(
         return "email_does_not_match"
 
     existing = await ctx.internal.find_account_by_key(provider.provider_id, info.id)
+    # The awaits above (validateUserInfo, trusted providers, the key lookup) leave room
+    # for a sign-out or revocation: check again right before writing (TS b35f56aa9).
+    # ponytail: re-check, not TS's transactional write fence; a revocation landing
+    # between this read and the write still links. Add the fence if that window matters.
+    if not await _is_link_session_live(ctx, link):
+        return "unable_to_link_account"
     if existing is not None:
         if existing["userId"] != link["userId"]:
             return "account_already_linked_to_different_user"
-        fields = {**_fresh_token_fields(ctx, tokens), "providerId": provider.provider_id}
+        fields = {
+            **(account_fields or {}),
+            **_fresh_token_fields(ctx, tokens),
+            "providerId": provider.provider_id,
+        }
         merged = merge_scopes(existing.get("scope"), tokens.scopes)
         if merged:
             fields["scope"] = merged
@@ -1191,7 +1318,13 @@ async def link_oauth_account(
         )
     else:
         created = await _create_account(
-            ctx, provider, info, _token_fields(ctx, tokens), link["userId"], now
+            ctx,
+            provider,
+            info,
+            _token_fields(ctx, tokens),
+            link["userId"],
+            now,
+            account_fields=account_fields,
         )
         if created is None:
             return "unable_to_link_account"
@@ -1273,16 +1406,16 @@ async def _link_social_id_token(
     _require_account_subject(info)
 
     now = utcnow()
-    tokens = OAuthTokens(
-        access_token=id_token.get("accessToken"),
-        refresh_token=id_token.get("refreshToken"),
-        id_token=token,
-    )
+    tokens = _client_tokens(provider, id_token)
     # TS v1.7.6 api/routes/account.ts:327-364: the key lookup is global. Relinking your
     # own account refreshes its tokens (never ``scope``); someone else's is a conflict.
     existing = await ctx.internal.find_account_by_key(provider.provider_id, info.id)
     if existing is not None and existing["userId"] == session_user["id"]:
-        fields = {**_fresh_token_fields(ctx, tokens), "providerId": provider.provider_id}
+        fields = {
+            **await resolve_account_fields(ctx, provider, tokens, info),
+            **_fresh_token_fields(ctx, tokens),
+            "providerId": provider.provider_id,
+        }
         await ctx.internal.update(
             "account", [Where("id", existing["id"])], {**fields, "updatedAt": now}, ctx=ctx
         )
@@ -1308,7 +1441,17 @@ async def _link_social_id_token(
         )
 
     # TS v1.7.6 account.ts:390-408 creates the linked account without ``scope``.
-    await _create_account(ctx, provider, info, _token_fields(ctx, tokens), session_user["id"], now)
+    created = await _create_account(
+        ctx,
+        provider,
+        info,
+        _token_fields(ctx, tokens),
+        session_user["id"],
+        now,
+        account_fields=await resolve_account_fields(ctx, provider, tokens, info),
+    )
+    if created is None:  # TS 956eb2f14 account.ts:444
+        raise APIError(417, "LINKING_FAILED", "Account not linked - unable to create account")
     if linking.update_user_info_on_link:
         await _apply_update_user_info_on_link(ctx, session_user, info, now)
     return AuthResponse(body={"url": "", "status": True, "redirect": False})
@@ -1336,10 +1479,11 @@ async def resolve_user_account(ctx: Ctx, user_id: str, selection: dict[str, Any]
     (``account.storeAccountCookie``) is not ported; resolve it here once it is.
     """
     if "accountId" in selection:
-        accounts = await ctx.adapter.find_many("account", [Where("userId", user_id)])
-        for account in accounts:
-            if account["id"] == selection["accountId"]:
-                return account
+        account = await ctx.adapter.find_one(
+            "account", [Where("id", selection["accountId"]), Where("userId", user_id)]
+        )
+        if account is not None:
+            return account
     raise APIError(400, "ACCOUNT_NOT_FOUND", "Account not found")
 
 
@@ -1361,7 +1505,9 @@ async def select_user_account(
             f"Provider {provider_id} does not support token refreshing.",
         )
     account_id = data.get("accountId")
-    for account in await ctx.adapter.find_many("account", [Where("userId", user_id)]):
+    for account in await ctx.adapter.find_many(
+        "account", [Where("userId", user_id)], limit=NO_LIMIT
+    ):
         if account["providerId"] == provider_id and (
             not account_id or account["accountId"] == account_id
         ):
@@ -1392,11 +1538,11 @@ async def refresh_token(ctx: Ctx) -> AuthResponse:
         raise APIError(400, "REFRESH_TOKEN_NOT_FOUND", "Refresh token not found")
 
     try:
-        tokens = await call_refresh(provider, ctx.auth.http, _decrypt(ctx, refresh) or "", ctx)
-    except OAuthFetchError:
+        tokens = await _refresh(ctx, provider, account)
+    except OAuthFetchError as exc:  # TS 02b3578af: keep the cause, server side only
         raise APIError(
             400, "FAILED_TO_REFRESH_ACCESS_TOKEN", "Failed to refresh access token"
-        ) from None
+        ) from exc
 
     new_refresh = _encrypt(ctx, tokens.refresh_token) if tokens.refresh_token else refresh
     # TS v1.7.6 account.ts:909-934 (97903c9cc): ``scope`` is not written, a refresh
@@ -1410,7 +1556,7 @@ async def refresh_token(ctx: Ctx) -> AuthResponse:
             "accessTokenExpiresAt": tokens.access_token_expires_at,
             "refreshTokenExpiresAt": tokens.refresh_token_expires_at
             or account.get("refreshTokenExpiresAt"),
-            "idToken": tokens.id_token or account.get("idToken"),
+            "idToken": _encrypt(ctx, tokens.id_token) or account.get("idToken"),
             "updatedAt": utcnow(),
         },
         ctx=ctx,
@@ -1426,12 +1572,74 @@ async def refresh_token(ctx: Ctx) -> AuthResponse:
             "refreshTokenExpiresAt": tokens.refresh_token_expires_at
             or account.get("refreshTokenExpiresAt"),
             "scope": scope,
-            "idToken": tokens.id_token or account.get("idToken"),
+            "idToken": tokens.id_token or _decrypt(ctx, account.get("idToken")),
             "providerId": account["providerId"],
             # TS v1.7.6 account.ts:942-943: the Better Auth account row id
             "accountId": account["id"],
         }
     )
+
+
+def _unverified_claims(token: str) -> dict[str, Any] | None:
+    try:
+        return jwt.decode(token, options={"verify_signature": False})
+    except jwt.PyJWTError:
+        return None  # an opaque token
+
+
+def _same_identity(stored: str | None, refreshed: str | None) -> bool:
+    """TS id-token-subject.ts ``hasMismatchedRefreshedIdTokenSubject`` (de8576b2e),
+    negated: a refreshed ID token keeps the stored one's ``sub`` and ``iss`` (OIDC Core
+    12.2) and Entra's ``oid``/``tid``. Nothing to compare when either is missing or the
+    stored one is opaque; an opaque refreshed one after a JWT is a mismatch."""
+    if not stored or not refreshed:
+        return True
+    before = _unverified_claims(stored)
+    if before is None:
+        return True
+    after = _unverified_claims(refreshed)
+    if after is None:
+        return False
+
+    def subject(value: Any) -> str | None:
+        if isinstance(value, str):
+            return value if value.strip() else None
+        # a JSON number that is an integer; TS also caps it at Number.MAX_SAFE_INTEGER
+        if isinstance(value, int) and not isinstance(value, bool) and abs(value) < 2**53:
+            return str(value)
+        return None
+
+    if before.get("sub") is not None:
+        sub = subject(before["sub"])
+        if sub is None or subject(after.get("sub")) != sub:
+            return False
+    if before.get("iss") is not None:
+        iss = before["iss"]
+        if not isinstance(iss, str) or not iss.strip() or after.get("iss") != iss:
+            return False
+    for claim in ("oid", "tid"):
+        old, new = before.get(claim), after.get(claim)
+        if isinstance(old, str) and isinstance(new, str) and old != new:
+            return False
+    return True
+
+
+async def _refresh(ctx: Ctx, provider: ProviderConfig, account: dict[str, Any]) -> OAuthTokens:
+    """Both refresh paths (``/refresh-token`` and ``/get-access-token``) go through here.
+    A refreshed ID token for another identity raises ``OAuthFetchError``, so nothing is
+    stored and each route answers its usual refresh failure (TS account.ts
+    ``assertRefreshedIdTokenSubject``)."""
+    refresh = _decrypt(ctx, account.get("refreshToken")) or ""
+    tokens = await call_refresh(provider, ctx.auth.http, refresh, ctx)
+    if not _same_identity(_decrypt(ctx, account.get("idToken")), tokens.id_token):
+        logger.error(
+            "Refusing refreshed OAuth tokens because the returned ID token identity claims "
+            "(sub, iss, oid, tid) do not match the stored ID token. provider=%s account=%s",
+            account.get("providerId"),
+            account.get("id"),
+        )
+        raise OAuthFetchError("Refreshed ID token identity mismatch")
+    return tokens
 
 
 async def _valid_access_token(ctx: Ctx, account: dict[str, Any], provider: ProviderConfig):
@@ -1441,9 +1649,7 @@ async def _valid_access_token(ctx: Ctx, account: dict[str, Any], provider: Provi
     expires_at = account.get("accessTokenExpiresAt")
     expired = expires_at is not None and (expires_at - utcnow()).total_seconds() < 5
     if account.get("refreshToken") and expired and provider.supports_refresh:
-        new_tokens = await call_refresh(
-            provider, ctx.auth.http, _decrypt(ctx, account["refreshToken"]) or "", ctx
-        )
+        new_tokens = await _refresh(ctx, provider, account)
         await ctx.internal.update(
             "account",
             [Where("id", account["id"])],
@@ -1455,7 +1661,7 @@ async def _valid_access_token(ctx: Ctx, account: dict[str, Any], provider: Provi
                 else account.get("refreshToken"),
                 "refreshTokenExpiresAt": new_tokens.refresh_token_expires_at
                 or account.get("refreshTokenExpiresAt"),
-                "idToken": new_tokens.id_token or account.get("idToken"),
+                "idToken": _encrypt(ctx, new_tokens.id_token) or account.get("idToken"),
                 "updatedAt": utcnow(),
             },
             ctx=ctx,
@@ -1469,7 +1675,8 @@ async def _valid_access_token(ctx: Ctx, account: dict[str, Any], provider: Provi
         if new_tokens
         else account.get("accessTokenExpiresAt"),
         "scopes": parse_stored_scopes(account.get("scope")),
-        "idToken": (new_tokens.id_token if new_tokens else None) or account.get("idToken"),
+        "idToken": (new_tokens.id_token if new_tokens else None)
+        or _decrypt(ctx, account.get("idToken")),
     }
 
 
@@ -1485,7 +1692,7 @@ async def get_access_token(ctx: Ctx) -> AuthResponse:
         raise APIError(400, "PROVIDER_NOT_SUPPORTED", f"Provider {provider_id} is not supported.")
     try:
         return AuthResponse(body=await _valid_access_token(ctx, account, provider))
-    except OAuthFetchError:
+    except OAuthFetchError as exc:  # TS 02b3578af: keep the cause, server side only
         raise APIError(
             400, "FAILED_TO_GET_ACCESS_TOKEN", "Failed to get a valid access token"
-        ) from None
+        ) from exc

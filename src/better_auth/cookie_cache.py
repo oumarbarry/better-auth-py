@@ -58,7 +58,8 @@ class CookieCacheSigner(Protocol):
 
 
 def _dumps(value: Any) -> str:
-    return json.dumps(value, default=json_default, separators=(",", ":"))
+    # JSON.stringify text: non-ASCII stays raw, so the HMAC matches a TS server's (9ec7f6cf1)
+    return json.dumps(value, default=json_default, separators=(",", ":"), ensure_ascii=False)
 
 
 # --- payload schema (cookies/cache.ts:7-39) ----------------------------------------------
@@ -254,9 +255,16 @@ def expire_cookie_cache(auth: BetterAuth) -> str:
 
 def _decode_sync(auth: BetterAuth, value: str) -> Decoded | None:
     if auth.session_options.cookie_cache.strategy == "jwt":
-        try:
-            claims = pyjwt.decode(value, auth.secret, algorithms=["HS256"])
-        except Exception:
+        claims = None
+        for key in auth.verification_secrets:
+            try:
+                claims = pyjwt.decode(value, key, algorithms=["HS256"])
+                break
+            except pyjwt.InvalidSignatureError:
+                continue
+            except Exception:
+                return None
+        if claims is None:
             return None
         payload = parse_cookie_cache_payload(claims)
         if payload is None:
@@ -264,7 +272,8 @@ def _decode_sync(auth: BetterAuth, value: str) -> Decoded | None:
         exp = claims.get("exp")
         return payload, exp * 1000 if exp else time.time() * 1000
     try:
-        envelope = json.loads(b64url_decode_nopad(value))
+        text = b64url_decode_nopad(value).decode()
+        envelope = json.loads(text)
     except (ValueError, TypeError):
         return None
     if not isinstance(envelope, dict):
@@ -278,8 +287,16 @@ def _decode_sync(auth: BetterAuth, value: str) -> Decoded | None:
         return None
     if not isinstance(expires_at, (int, float)) or isinstance(expires_at, bool):
         return None
-    expected = sign_hmac_b64url(auth.secret, _dumps({**payload, "expiresAt": expires_at}))
-    if not hmac.compare_digest(signature.encode(), expected.encode()):
+    # cookies/index.ts verifyCompactCookieCache (9ec7f6cf1): the signature covers the
+    # values as parsed, so only text that serializes back unchanged (no duplicate keys,
+    # no extra fields or spacing) carries what was signed.
+    if _dumps({"session": payload, "expiresAt": expires_at, "signature": signature}) != text:
+        return None
+    signed = _dumps({**payload, "expiresAt": expires_at})
+    if not any(
+        hmac.compare_digest(signature.encode(), sign_hmac_b64url(key, signed).encode())
+        for key in auth.verification_secrets
+    ):
         return None
     parsed = parse_cookie_cache_payload(payload)
     return (parsed, expires_at) if parsed is not None else None

@@ -140,7 +140,8 @@ async def test_create_rejects_a_relative_identifier():
         response,
         400,
         "invalid_target",
-        "resource identifier not-a-uri must be an absolute URI (RFC 8707 §2)",
+        # 38f3bb34a: the ResourceUriSchema message.
+        "resource identifier not-a-uri is invalid: resource must be an absolute URI",
     )
 
 

@@ -19,6 +19,7 @@ from urllib.parse import parse_qsl, quote_plus, unquote_plus, urlencode, urlspli
 
 import jwt as pyjwt
 
+from ...adapters.base import Where
 from ...crypto import (
     _constant_time_equal,
     _signature,
@@ -184,9 +185,16 @@ def sign_oauth_query(
     return urlencode(params, quote_via=quote_plus)
 
 
-def verify_oauth_query_params(oauth_query: str, secret: str) -> bool:
+def _to_base64url(value: str) -> str:
+    """TS ``toBase64Url`` (929e29f89); ``rstrip`` stays linear on a long run of ``=``."""
+    return value.rstrip("=").replace("+", "-").replace("/", "_")
+
+
+def verify_oauth_query_params(oauth_query: str, secret: str | list[str]) -> bool:
     """Verify a signed query — TS ``verifyOAuthQueryParams``: exactly one ``sig``, constant-time
-    match over the canonicalized remainder, and ``exp`` not in the past."""
+    match over the canonicalized remainder, and ``exp`` not in the past. A ``+`` that one URL
+    decode turned into a space is restored, and both sides compare in base64url, so either
+    alphabet matches (929e29f89)."""
     pairs = parse_query(oauth_query)
     sigs = [v for k, v in pairs if k == "sig"]
     exp_raw = next((v for k, v in pairs if k == "exp"), None)
@@ -195,12 +203,19 @@ def verify_oauth_query_params(oauth_query: str, secret: str) -> bool:
     except ValueError:
         exp_ms = float("nan")  # JS Number("abc") -> NaN -> comparison is false
     remaining = [(k, v) for k, v in pairs if k != "sig"]
-    verify_sig = make_signature(canonicalize_oauth_query_params(remaining), secret)
+    canonical = canonicalize_oauth_query_params(remaining)
+    secrets = [secret] if isinstance(secret, str) else secret
     now_ms = utcnow().timestamp() * 1000
     return (
         len(sigs) == 1
         and bool(sigs[0])
-        and constant_time_equal(sigs[0], verify_sig)
+        and any(
+            constant_time_equal(
+                _to_base64url(sigs[0].replace(" ", "+")),
+                _to_base64url(make_signature(canonical, key)),
+            )
+            for key in secrets
+        )
         and exp_ms >= now_ms
     )
 
@@ -245,6 +260,19 @@ def _decode_basic_credentials(authorization: str) -> tuple[str, str]:
     return unquote_plus(client_id), unquote_plus(client_secret)
 
 
+#: TS ``BASIC_CHALLENGE`` (utils/index.ts:805, f62411e87): RFC 7617 §2 requires the realm.
+BASIC_CHALLENGE = 'Basic realm="oauth"'
+
+
+def challenge_headers(challenge: str) -> list[tuple[str, str]]:
+    """TS ``challengeHeaders`` (ad07edda1): ``WWW-Authenticate`` is not CORS-safelisted, so a
+    challenge is exposed to cross-origin (browser MCP) clients."""
+    return [
+        ("WWW-Authenticate", challenge),
+        ("Access-Control-Expose-Headers", "WWW-Authenticate"),
+    ]
+
+
 def basic_to_client_credentials(authorization: str) -> dict[str, str] | None:
     """Decode an HTTP Basic ``id:secret`` header — TS ``basicToClientCredentials``
     (utils/index.ts:621). ``None`` when the header is not Basic; a malformed pair is a 401
@@ -258,7 +286,7 @@ def basic_to_client_credentials(authorization: str) -> dict[str, str] | None:
             401,
             "invalid_client",
             "invalid authorization header format",
-            headers=[("WWW-Authenticate", "Basic")],
+            headers=challenge_headers(BASIC_CHALLENGE),
         ) from None
     return {"client_id": client_id, "client_secret": client_secret}
 
@@ -269,11 +297,10 @@ def throw_invalid_client(
     """TS ``throwInvalidClient`` (utils/index.ts:688): a 401 challenge when the caller tried
     HTTP authentication (Basic or another scheme), otherwise a plain 400. Returned so callers
     ``raise`` it (keeps type checkers aware the branch ends)."""
-    challenge = scheme or ("Basic" if method == "client_secret_basic" else None)
+    attempted_basic = (scheme or "").lower() == "basic" or method == "client_secret_basic"
+    challenge = BASIC_CHALLENGE if attempted_basic else scheme
     if challenge:
-        return OAuthError(
-            401, "invalid_client", description, headers=[("WWW-Authenticate", challenge)]
-        )
+        return OAuthError(401, "invalid_client", description, headers=challenge_headers(challenge))
     return OAuthError(400, "invalid_client", description)
 
 
@@ -427,21 +454,90 @@ def is_loopback_host(netloc: str) -> bool:
     return host == "127.0.0.1" or host.startswith("127.")
 
 
-def safe_url_issue(value: str) -> str | None:
-    """The first ``SafeUrlSchema`` issue message for ``value`` (core utils/redirect-uri.ts:39),
-    or ``None`` when it passes: an absolute URL, no ``javascript:``/``data:``/``vbscript:``, no
-    fragment, and HTTPS except for loopback hosts. Custom app schemes (``myapp://cb``) pass."""
+#: TS core redirect-uri.ts INSECURE_REDIRECT_URI_MESSAGE (a3f50d064).
+INSECURE_REDIRECT_URI_MESSAGE = "Redirect URI must use HTTPS (HTTP allowed only for loopback hosts)"
+
+
+def redirect_uri_syntax_issue(value: str) -> str | None:
+    """The first ``RedirectUriSyntaxSchema`` issue (core redirect-uri.ts, a3f50d064): an
+    absolute URL, no ``javascript:``/``data:``/``vbscript:``, no fragment. No HTTPS rule;
+    callers apply :func:`is_redirect_uri_transport_allowed`. Custom schemes pass."""
     parts = urlsplit(value.strip())
     if not parts.scheme:
         return "Invalid URL"  # z.url() rejects relative URLs
-    scheme = parts.scheme.lower() + ":"
-    if scheme in DANGEROUS_URL_SCHEMES:
+    if parts.scheme.lower() + ":" in DANGEROUS_URL_SCHEMES:
         return "URL cannot use javascript:, data:, or vbscript: scheme"
     if "#" in value:
         return "Redirect URI must not contain a fragment component"
-    if scheme == "http:" and not is_loopback_host(parts.netloc):
-        return "Redirect URI must use HTTPS (HTTP allowed only for loopback hosts)"
     return None
+
+
+def safe_url_issue(value: str) -> str | None:
+    """The first ``SafeUrlSchema`` issue message for ``value`` (core utils/redirect-uri.ts:39),
+    or ``None`` when it passes: :func:`redirect_uri_syntax_issue`, then HTTPS except for
+    loopback hosts. Custom app schemes (``myapp://cb``) pass."""
+    if issue := redirect_uri_syntax_issue(value):
+        return issue
+    parts = urlsplit(value.strip())
+    if parts.scheme.lower() == "http" and not is_loopback_host(parts.netloc):
+        return INSECURE_REDIRECT_URI_MESSAGE
+    return None
+
+
+_PRINTABLE_ASCII = re.compile(r"^[\x21-\x7e]+$")
+
+
+def is_unambiguous_uri(uri: str) -> bool:
+    """Whether Python's ``urlsplit`` and a browser read the same URI. Guards every callback
+    that judges a URI (``validate_redirect_uri``, ``allow_insecure_redirect_uri``).
+
+    Stricter than TS on purpose. A TS callback parses with WHATWG ``new URL``, as the browser
+    will; a Python callback likely uses ``urlsplit``, which reads a different host for
+    ``https://evil.com\\.x.example.com``, ``https:/evil.com`` or strings with whitespace,
+    control or non-ASCII characters. Such URIs never reach a callback: printable ASCII only,
+    no backslash, no ``@`` in the authority, and http(s) needs ``scheme://`` and a host."""
+    if not _PRINTABLE_ASCII.match(uri) or "\\" in uri:
+        return False
+    try:
+        parts = urlsplit(uri)
+        hostname = parts.hostname
+        parts.port  # noqa: B018 - raises ValueError on a non-numeric port
+    except ValueError:
+        return False
+    if "@" in parts.netloc or redirect_uri_syntax_issue(uri) is not None:
+        return False
+    if parts.scheme.lower() in ("http", "https"):
+        return uri.lower().startswith(f"{parts.scheme.lower()}://") and bool(hostname)
+    return True
+
+
+def is_insecure_redirect_uri_allowed(opts: Any, uri: str) -> bool:
+    """TS ``isInsecureRedirectUriAllowed`` (utils/index.ts, a3f50d064): runs
+    ``allow_insecure_redirect_uri`` with the parsed ``urlsplit`` result, failing closed. URIs
+    with credentials, or that a browser could read differently, are never accepted."""
+    allow = getattr(opts, "allow_insecure_redirect_uri", None)
+    if allow is None or not is_unambiguous_uri(uri):
+        return False
+    try:
+        return allow(urlsplit(uri)) is True
+    except Exception:
+        return False
+
+
+def is_redirect_uri_transport_allowed(opts: Any, uri: str, is_web_client: bool = False) -> bool:
+    """TS ``isRedirectUriTransportAllowed``: ``http:`` only on loopback hosts for clients that
+    are not ``web``, or when ``allow_insecure_redirect_uri`` accepts it."""
+    try:
+        parts = urlsplit(uri)
+    except ValueError:
+        return False
+    if not parts.scheme:
+        return False
+    if parts.scheme.lower() != "http":
+        return True
+    if not is_web_client and is_loopback_host(parts.netloc):
+        return True
+    return is_insecure_redirect_uri_allowed(opts, uri)
 
 
 def is_safe_url(value: str) -> bool:
@@ -527,16 +623,15 @@ async def verify_client_secret(
 ) -> bool:
     """Constant-time verify a presented secret against the stored value — TS
     ``verifyStoredClientSecret`` (utils/index.ts:237). Strips ``prefix.clientSecret`` first
-    (never stored); a present-but-mismatched prefix is a hard reject. ``"encrypted"`` decrypts
+    (never stored); a missing prefix fails like a wrong secret (b0f795a0b). ``"encrypted"`` decrypts
     then constant-time compares, swallowing decrypt errors as ``False`` (matching the TS
     try/catch); a custom ``{"decrypt": fn}`` compares without the catch."""
     method = getattr(opts, "store_client_secret", None) or "hashed"
     prefix = _client_secret_prefix(opts)
     if provided and prefix:
-        if provided.startswith(prefix):
-            provided = provided[len(prefix) :]
-        else:
-            raise OAuthError(401, "invalid_client", "invalid client_secret")
+        if not provided.startswith(prefix):
+            return False
+        provided = provided[len(prefix) :]
 
     if method == "hashed":
         if not provided:
@@ -662,6 +757,61 @@ def normalize_timestamp_value(value: Any) -> datetime | None:
     return None
 
 
+async def get_consent_reference_id(opts: Any, context: dict[str, Any]) -> str | None:
+    """TS ``getConsentReferenceId`` (99cdfe7c2): ``postLogin.consentReferenceId``, with an
+    empty value meaning no reference."""
+    fn = (getattr(opts, "post_login", None) or {}).get("consentReferenceId")
+    if not fn:
+        return None
+    value = fn(context)
+    return (await value if inspect.isawaitable(value) else value) or None
+
+
+async def find_consent(
+    ctx: Ctx, client_id: str, user_id: str, reference_id: str | None
+) -> dict[str, Any] | None:
+    """TS ``findConsent`` (99cdfe7c2): the consent stored for exactly this reference. Without
+    one, only consent stored without a reference (null or empty) matches."""
+    where = [Where("clientId", client_id), Where("userId", user_id)]
+    if reference_id:
+        return await ctx.adapter.find_one(
+            "oauthConsent", [*where, Where("referenceId", reference_id)]
+        )
+    for empty in (None, ""):
+        found = await ctx.adapter.find_one("oauthConsent", [*where, Where("referenceId", empty)])
+        if found:
+            return found
+    return None
+
+
+async def find_active_session_id(ctx: Ctx, session_id: str | None) -> str | None:
+    """TS ``findActiveSessionId``: the id when that session exists and has not expired."""
+    if not session_id:
+        return None
+    session = await ctx.adapter.find_one("session", [Where("id", session_id)])
+    return session_id if session and session["expiresAt"] >= utcnow() else None
+
+
+def is_session_bound_refresh_token(refresh: dict[str, Any], scopes: Any) -> bool:
+    """TS ``isSessionBoundRefreshToken`` (297ef887c): without ``offline_access`` a grant ends
+    with the session that issued it (OIDC Back-Channel Logout 1.0 §2.7). A code-issued row
+    with no ``sessionId`` lost it to the foreign key; device-code rows never had a session."""
+    return "offline_access" not in (scopes or []) and bool(
+        refresh.get("sessionId") or refresh.get("authorizationCodeId")
+    )
+
+
+async def resolve_refresh_token_session(
+    ctx: Ctx, refresh: dict[str, Any]
+) -> tuple[str | None, bool]:
+    """TS ``resolveRefreshTokenSession``: the refresh token's live session id, and whether a
+    session-bound token has ended with its session. An ``offline_access`` token outlives its
+    session and only loses ``sid``."""
+    session_id = await find_active_session_id(ctx, refresh.get("sessionId"))
+    ended = not session_id and is_session_bound_refresh_token(refresh, refresh.get("scopes"))
+    return session_id, ended
+
+
 def search_params_to_query(pairs: Pairs) -> dict[str, Any]:
     """Collapse ordered pairs into a query dict, keeping multi-valued keys as lists — TS
     ``searchParamsToQuery``."""
@@ -783,12 +933,18 @@ class JwsAccessTokenClaimInvalid(Exception):
 _verify_key_cache: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
 
-async def _load_verify_keys(jwt_plugin: Any, *, refresh: bool = False) -> dict[str, Any]:
+async def _load_verify_keys(
+    jwt_plugin: Any, *, refresh: bool = False
+) -> dict[str, tuple[Any, str]]:
+    """kid -> (public key, the algorithm that key signs with: jwt plugin ``key_alg``)."""
     cache = None if refresh else _verify_key_cache.get(jwt_plugin)
     if cache is None:
         cache = {}
         for key in await jwt_plugin._get_all_keys():
-            cache[key["id"]] = key_from_jwk(json.loads(key["publicKey"]))
+            cache[key["id"]] = (
+                key_from_jwk(json.loads(key["publicKey"])),
+                jwt_plugin.key_alg(key),
+            )
         _verify_key_cache[jwt_plugin] = cache
     return cache
 
@@ -814,12 +970,13 @@ async def verify_jws_access_token(
         raise JwsAccessTokenInvalid("missing kid")
 
     keys = await _load_verify_keys(jwt_plugin)
-    public_key = keys.get(kid)
-    if public_key is None:  # key rotated in since last cache -> refetch once
+    entry = keys.get(kid)
+    if entry is None:  # key rotated in since last cache -> refetch once
         keys = await _load_verify_keys(jwt_plugin, refresh=True)
-        public_key = keys.get(kid)
-    if public_key is None:
+        entry = keys.get(kid)
+    if entry is None:
         raise JwsAccessTokenInvalid("unknown kid")
+    public_key, alg = entry
 
     # ``audience=None`` verifies signature + issuer only; the caller checks ``aud`` (TS 1.7).
     auds = list(audience) if isinstance(audience, (list, tuple)) else audience
@@ -827,7 +984,7 @@ async def verify_jws_access_token(
         return pyjwt.decode(
             token,
             public_key,
-            algorithms=[jwt_plugin._alg()],
+            algorithms=[alg],
             audience=auds,
             issuer=issuer,
             options={"verify_aud": audience is not None},

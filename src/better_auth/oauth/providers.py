@@ -125,6 +125,10 @@ class ProviderConfig:
     profile_mapper: ProfileMapper | None = None
     #: id-token-claims → OAuthUserInfo (idToken sign-in); defaults to the OIDC mapping
     id_token_mapper: ProfileMapper | None = None
+    #: TS ``getAccountFields`` (ae6584c7d): ``(tokens, info)`` (sync or async) returning
+    #: values for declared ``account.additional_fields``, stored when the account is
+    #: created, linked or updated at sign-in. None stores nothing.
+    get_account_fields: Callable[[OAuthTokens, OAuthUserInfo], Any] | None = None
 
     # --- authorize / exchange / refresh (shared) --------------------------------------
 
@@ -233,6 +237,12 @@ class ProviderConfig:
     @property
     def supports_id_token(self) -> bool:
         return bool(self.jwks_url)
+
+    def proves_client_access_token(self, id_token: str) -> bool:
+        """Whether ID-token sign-in or linking with this ``id_token`` checked the access
+        token sent beside it against the same subject, so it may be stored. False unless
+        a provider overrides it (Facebook's opaque-token path)."""
+        return False
 
     async def verify_id_token(
         self,

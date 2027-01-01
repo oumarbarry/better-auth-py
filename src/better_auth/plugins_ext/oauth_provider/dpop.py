@@ -129,10 +129,30 @@ class _DatabaseDpopReplayStore:
         )
 
 
+class _SecondaryStorageDpopReplayStore:
+    def __init__(self, storage: Any) -> None:
+        self._storage = storage
+
+    async def reserve(self, *, key: str, expires_at: datetime, now: datetime) -> bool:
+        # ``increment`` is atomic, so exactly one caller sees the first count.
+        ttl = max(1, math.ceil((expires_at - now).total_seconds()))
+        return await self._storage.increment(f"dpop-proof:{key}", ttl) == 1
+
+
 def create_dpop_replay_store(reservations: DpopReplayReservations) -> DpopReplayStore:
-    """TS ``createDpopReplayStore`` (dpop.ts:103): cross-instance replay protection on the
-    verification table, row identifier ``dpop-proof:<key>``, value ``<key>``. A
-    secondary-storage-only deployment raises (fails closed)."""
+    """TS ``createDpopReplayStore`` (dpop.ts:131, 75c0821fa): cross-instance replay
+    protection. Proofs go to secondary storage (key ``dpop-proof:<key>``) when verification
+    values live there, otherwise to the verification table (identifier ``dpop-proof:<key>``,
+    value ``<key>``). Pass the internal adapter, which carries both settings."""
+    storage = getattr(reservations, "secondary_storage", None)
+    # ponytail: TS requires an atomic increment; a store without one keeps the database
+    # path, which raises on a secondary-storage-only deployment (fail closed).
+    if (
+        storage is not None
+        and not getattr(reservations, "verification_store_in_database", True)
+        and callable(getattr(storage, "increment", None))
+    ):
+        return _SecondaryStorageDpopReplayStore(storage)
     return _DatabaseDpopReplayStore(reservations)
 
 
@@ -377,7 +397,9 @@ async def verify_dpop_proof(
     replay_key = b64url_encode_nopad(
         hashlib.sha256(f"{jkt}\n{htm.upper()}\n{normalized_htu}\n{jti}".encode()).digest()
     )
-    expires_at = datetime.fromtimestamp(iat + proof_max_age_seconds, tz=timezone.utc)
+    # ``now_seconds`` is floored, so the window above accepts the proof until one second after
+    # ``iat + proof_max_age_seconds``; the reservation must outlive it (TS 54c1b693c).
+    expires_at = datetime.fromtimestamp(iat + proof_max_age_seconds + 1, tz=timezone.utc)
     if replay_store is not None and not await replay_store.reserve(
         key=replay_key,
         expires_at=expires_at,
@@ -447,8 +469,18 @@ def get_dpop_proof_jwt(ctx: Ctx) -> str | None:
 
 
 def get_endpoint_url(ctx: Ctx, path: str) -> str:
-    """The request URL, else ``baseURL + path`` (TS oauth-provider dpop.ts:9)."""
-    return ctx.request.url or f"{ctx.auth.base_url}{ctx.auth.base_path}{path}"
+    """The endpoint's public URL, the DPoP ``htu`` clients sign (TS dpop.ts:16, 54a09948e and
+    cdd491b9d): origin and base path of ``baseURL`` (not the request URL, whose host a proxy
+    can rewrite) plus the request's own path below the base path. ``path`` is the fallback
+    without an HTTP request or when the request path is outside the base path."""
+    base = f"{ctx.auth.base_url}{ctx.auth.base_path}".rstrip("/")
+    if not ctx.request.url or not base:
+        return f"{base}{path}"
+    base_path = urlsplit(base).path.rstrip("/")
+    request_path = urlsplit(ctx.request.url).path
+    if request_path.startswith(f"{base_path}/"):
+        return f"{base}{request_path[len(base_path) :]}"
+    return f"{base}{path}"
 
 
 # --- resource-challenge.ts DPoP challenge --------------------------------------------

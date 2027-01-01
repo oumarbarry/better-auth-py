@@ -174,6 +174,10 @@ EmailVerification(
 
 Verification tokens are stateless HS256 JWTs, matching the TypeScript library.
 
+The sign-up email goes out once the new user is saved. If
+`send_verification_email` raises, the error is logged and the sign-up still
+succeeds. To refuse a sign-up, use a `user` create `before` hook.
+
 ## Sessions
 
 ```python
@@ -394,6 +398,21 @@ merges those keys into what is persisted. The merge applies to the stored row
 (and therefore to the next `/get-session`), not to the body of the request that
 triggered it.
 
+When a `verification` `create` before hook returns `False`, nothing is sent
+for the code, link, token or challenge it would have stored, since it could
+never be checked. Most endpoints answer `500 FAILED_TO_CREATE_VERIFICATION`.
+Endpoints that hide whether an account exists (password reset, email
+verification and email change codes) send nothing and give their usual reply.
+Sign-up with an email OTP still succeeds and logs the error. Sign-in still
+succeeds when only an optional record is refused: the device is not trusted,
+and the `set-ott` header is left out.
+
+An `update` after hook runs only when the update matched a row. When a write
+runs inside a transaction (deleting a user, resetting a password), its after
+hooks wait for the commit. If one of them raises, the later hooks are skipped
+and the first error is raised, but cached sessions in secondary storage are
+still revoked.
+
 ## Plugins
 
 ```python
@@ -420,7 +439,11 @@ See the [plugin reference](/plugins/) for all 27.
 | `on_api_error` | `None` | `OnAPIError(throw=..., on_error=..., error_url=...)` |
 | `http_client` | `None` | Bring your own `httpx.AsyncClient` for outbound OAuth calls |
 | `trusted_proxy_headers` | `False` | Reads host and protocol from `X-Forwarded-*` headers ([above](#trusted-proxy-headers)) |
-| `verification` | `None` | `VerificationOptions(store_identifier=..., store_in_database=...)` |
+| `verification` | `None` | `VerificationOptions(store_identifier=..., store_in_database=..., disable_cleanup=...)` |
+
+Expired rows of the `verification` table are deleted as lookups run, at most
+once a minute per server process. Pass `disable_cleanup=True` to keep them, for
+example when a scheduled job of your own prunes the table.
 
 ## A realistic production configuration
 

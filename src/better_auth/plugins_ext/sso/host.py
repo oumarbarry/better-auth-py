@@ -71,6 +71,10 @@ def _strip_zone_id(host: str) -> str:
     return host if zone == -1 else host[:zone]
 
 
+_NAT64 = ipaddress.ip_network("64:ff9b::/96")
+_GLOBAL_UNICAST = ipaddress.ip_network("2000::/3")
+
+
 def _embedded_ipv4_is_private(addr: ipaddress.IPv6Address) -> bool:
     """6to4 (2002::/16), NAT64 (64:ff9b::/96) and Teredo (2001:0000::/32) embed an
     IPv4 that can route into private/loopback space. Return True when the embedded
@@ -79,7 +83,7 @@ def _embedded_ipv4_is_private(addr: ipaddress.IPv6Address) -> bool:
     embedded: ipaddress.IPv4Address | None = None
     if addr in ipaddress.ip_network("2002::/16"):  # 6to4: bytes 2..6
         embedded = ipaddress.IPv4Address(packed[2:6])
-    elif addr in ipaddress.ip_network("64:ff9b::/96"):  # NAT64: last 4 bytes
+    elif addr in _NAT64:  # NAT64: last 4 bytes
         embedded = ipaddress.IPv4Address(packed[12:16])
     elif addr in ipaddress.ip_network("2001::/32"):  # Teredo: last 4 bytes XOR-obfuscated
         embedded = ipaddress.IPv4Address(bytes(b ^ 0xFF for b in packed[12:16]))
@@ -99,8 +103,14 @@ def _ip_kind(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> str:
         return "linkLocal"
     if ip.is_private:
         return "private"
-    if isinstance(ip, ipaddress.IPv6Address) and _embedded_ipv4_is_private(ip):
-        return "reserved"
+    if isinstance(ip, ipaddress.IPv6Address):
+        # TS host.ts classifyIPv6 (cbbfab2ad): Python's is_global calls ::127.0.0.1 or
+        # 4000::1 global, so IPv6 is public only inside global unicast 2000::/3, plus the
+        # well-known NAT64 prefix when it carries a public IPv4.
+        if _embedded_ipv4_is_private(ip):
+            return "reserved"
+        if ip not in _NAT64 and ip not in _GLOBAL_UNICAST:
+            return "reserved"
     if ip.is_global:
         return "public"
     return "reserved"

@@ -15,6 +15,7 @@ FORWARDS_LOGIN_HINT = {
     "github",
     "gitlab",
     "google",
+    "kakao",  # TS 2947ab76c
     "line",
     "linear",
     "linkedin",

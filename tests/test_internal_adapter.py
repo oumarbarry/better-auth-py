@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import pytest
@@ -819,3 +819,80 @@ async def test_create_user_gate_forces_the_create_user_action():
 async def test_create_user_without_a_gate_needs_no_source_or_context():
     ia = InternalAdapter(_adapter())
     assert _row(await ia.create_user({"email": "a@b.c", "name": "A"}))["email"] == "a@b.c"
+
+
+def _narrow_id_adapter() -> MemoryAdapter:
+    """Memory adapter whose id column is varchar(36) in strict mode, as on MySQL with
+    tables from ``create_tables`` (pymysql raises ``DataError(1406, ...)``)."""
+
+    class _TooLong(Exception):
+        pass
+
+    class _Narrow(MemoryAdapter):
+        async def create(self, model: str, data: dict[str, Any], **kwargs: Any) -> Any:
+            if len(str(data.get("id", ""))) > 36:
+                raise _TooLong(1406, "Data too long for column 'id' at row 1")
+            return await super().create(model, data, **kwargs)
+
+    a = _Narrow()
+    a.init(CORE_SCHEMA)
+    return a
+
+
+async def test_reserve_verification_value_fits_a_varchar36_id_column():
+    # 1.1.2 regression: the 43-character id failed every reservation on MySQL, so
+    # TOTP sign-in answered 500 (TS 9f92fda76, reverted upstream).
+    adapter = _narrow_id_adapter()
+    ia = InternalAdapter(adapter)
+    expires = datetime.now().astimezone() + timedelta(seconds=5)
+    assert await ia.reserve_verification_value("lock:a", "1", expires) is True
+    assert await ia.reserve_verification_value("lock:a", "2", expires) is False
+    [row] = await adapter.find_many("verification", [])
+    assert len(row["id"]) == 36
+
+
+async def test_reserve_verification_value_refuses_a_short_marker_on_a_wide_column():
+    # a column widened while short-id markers are still live must not accept the
+    # full id beside them
+    adapter = _pk_adapter()
+    ia = InternalAdapter(adapter)
+    expires = datetime.now().astimezone() + timedelta(seconds=5)
+    assert await InternalAdapter(_narrow_id_adapter()).reserve_verification_value(
+        "lock:a", "1", expires
+    )
+    full = "arw4BNOoho9O7Pd8xXAPf51RF1Wd5ZtjVapO8ms-ZiU"
+    await adapter.create(
+        "verification",
+        {"id": full[:36], "identifier": "x", "value": "1", "expiresAt": expires},
+        force_allow_id=True,
+    )
+    assert (
+        await ia.reserve_verification_value(
+            "revoke-unproven-account-access:user-1", "user-1", expires
+        )
+        is False
+    )
+
+
+async def test_reserve_verification_value_is_uuid_shaped_with_uuid_ids():
+    import uuid
+
+    from better_auth.config import AdvancedDatabase
+
+    adapter = MemoryAdapter(AdvancedDatabase(generate_id="uuid"))
+    adapter.init(CORE_SCHEMA)
+    ia = InternalAdapter(adapter)
+    expires = datetime.now().astimezone() + timedelta(seconds=5)
+    assert await ia.reserve_verification_value("lock:a", "1", expires)
+    [row] = await adapter.find_many("verification", [])
+    assert uuid.UUID(row["id"]).version == 5
+
+
+async def test_create_session_keeps_an_override_created_at():
+    # TS internal-adapter.ts (6b883aca5): `createdAt: rest.createdAt ?? new Date()`
+    ia = InternalAdapter(_adapter())
+    user = await _user(ia)
+    old = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    session = _row(await ia.create_session(user["id"], override={"createdAt": old}))
+    assert session["createdAt"] == old
+    assert session["updatedAt"] > old

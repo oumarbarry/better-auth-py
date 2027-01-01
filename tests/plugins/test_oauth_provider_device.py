@@ -237,7 +237,7 @@ async def test_failed_basic_authentication_is_a_basic_challenge():
             headers={**FORM, **basic(client_id, "wrong")},
         )
         assert res.status_code == 401
-        assert res.headers["www-authenticate"] == "Basic"
+        assert res.headers["www-authenticate"] == 'Basic realm="oauth"'  # f62411e87
         assert res.json()["error"] == "invalid_client"
 
 

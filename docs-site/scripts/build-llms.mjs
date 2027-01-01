@@ -94,7 +94,7 @@ const sources = new Map(pages.map((p) => [p.file, readFileSync(p.file, 'utf8')])
 let index = `# Better Auth for Python\n\n`
 index +=
   `> \`better-auth-server\` is a server-side Python port of Better Auth, at wire and ` +
-  `storage parity with the TypeScript library v1.7.6: same routes, JSON shapes, error ` +
+  `storage parity with the TypeScript library v1.7.32: same routes, JSON shapes, error ` +
   `codes and database schema. 36 social providers, 27 plugins, FastAPI, Litestar, Flask ` +
   `and Django integrations, plus \`better-auth-client\`, a Python HTTP client for any ` +
   `Better Auth server.\n`

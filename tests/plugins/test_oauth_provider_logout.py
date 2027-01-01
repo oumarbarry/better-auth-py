@@ -12,6 +12,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 import httpx
 import jwt as pyjwt
+import pytest
 from httpx import ASGITransport, AsyncClient
 
 from better_auth.adapters.base import Where
@@ -62,6 +63,17 @@ def success_page(note: str | None = None) -> str:
     """logout.ts:427-433."""
     message = f"Logged out. {note}" if note else "Logged out."
     return page("Logged out", f'<main><p data-oidc-logout-state="logged-out">{message}</p></main>')
+
+
+@pytest.fixture(autouse=True)
+def _public_rp_dns(monkeypatch):
+    """Back-channel delivery resolves the RP host first; answer offline with a public IP."""
+    from better_auth.plugins_ext.oauth_provider import logout
+
+    async def resolve(_host: str) -> list[str]:
+        return ["93.184.216.34"]
+
+    monkeypatch.setattr(logout, "_resolve_host", resolve)
 
 
 class RP:
@@ -196,7 +208,8 @@ async def test_requires_confirmation_before_deleting_the_session_without_a_hint(
         assert res.status_code == 200
         assert res.text == confirmation_page()
         assert res.headers["content-type"] == "text/html; charset=utf-8"
-        assert res.headers["content-security-policy"] == CSP
+        # 054ac0ed9: no form-action, so the post-logout redirect is not blocked.
+        assert res.headers["content-security-policy"] == CSP.replace(" form-action 'self';", "")
         assert res.headers["x-content-type-options"] == "nosniff"
         assert_no_store(res)
         [cookie] = [s for s in set_cookies(res) if s.startswith(CONFIRM_COOKIE)]

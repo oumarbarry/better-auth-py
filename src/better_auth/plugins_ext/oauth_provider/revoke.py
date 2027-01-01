@@ -22,15 +22,17 @@ from .dpop import strip_access_token_authorization_scheme
 from .resources import is_audience_claim_allowed, user_info_resource
 from .token import (
     authenticate_client,
-    decode_refresh_token,
+    decode_refresh_token_for_lookup,
     invalidate_refresh_family,
     validate_client_credentials,
 )
 from .utils import (
+    BASIC_CHALLENGE,
     JwsAccessTokenClaimInvalid,
     JwsAccessTokenExpired,
     JwsAccessTokenInvalid,
     OAuthError,
+    challenge_headers,
     get_jwt_plugin,
     resolved_issuer,
     store_token,
@@ -109,7 +111,10 @@ async def _revoke_refresh_token(ctx: Ctx, opts: Any, token: str, client_id: str)
     if not refresh:
         raise OAuthError(400, "invalid_request", "token not found")
     if refresh.get("revoked"):
-        await invalidate_refresh_family(ctx, client_id, refresh["userId"])
+        # Only the owner can replay a token: a token from another client must not delete
+        # the presenting client's own grants (TS 1904081ba).
+        if refresh.get("clientId") == client_id:
+            await invalidate_refresh_family(ctx, client_id, refresh["userId"])
         raise OAuthError(400, "invalid_request", "refresh token revoked")
     if not refresh.get("clientId") or refresh["clientId"] != client_id:
         return None
@@ -158,7 +163,12 @@ async def revoke_endpoint(ctx: Ctx, opts: Any) -> None:
 
     creds = await authenticate_client(ctx, opts, body, "/oauth2/revoke")
     if not creds["client_id"]:
-        raise OAuthError(401, "invalid_client", "missing required credentials")
+        raise OAuthError(  # TS d04ea262d, f62411e87
+            401,
+            "invalid_client",
+            "missing required credentials",
+            headers=challenge_headers(BASIC_CHALLENGE),
+        )
 
     if isinstance(token, str):
         token = strip_access_token_authorization_scheme(token)
@@ -187,7 +197,7 @@ async def revoke_endpoint(ctx: Ctx, opts: Any) -> None:
 
         if token_type_hint in (None, "refresh_token"):
             try:
-                decoded = await decode_refresh_token(opts, token)
+                decoded = await decode_refresh_token_for_lookup(opts, token)
                 return await _revoke_refresh_token(ctx, opts, decoded["token"], client["clientId"])
             except OAuthError:
                 if token_type_hint == "refresh_token":

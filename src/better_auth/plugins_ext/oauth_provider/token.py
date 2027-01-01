@@ -26,7 +26,7 @@ import json
 import logging
 import math
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, NoReturn
 from urllib.parse import parse_qsl
 
 import jwt as pyjwt
@@ -65,12 +65,14 @@ from .utils import (
     get_jwt_plugin,
     get_supported_grant_types,
     is_pkce_required,
+    is_session_bound_refresh_token,
     normalize_timestamp_value,
     parse_client_metadata,
+    redirect_uri_syntax_issue,
     resolve_ctx_secret_config,
+    resolve_refresh_token_session,
     resolve_subject_identifier,
     resolved_issuer,
-    safe_url_issue,
     store_token,
     throw_invalid_client,
     verify_client_secret,
@@ -145,7 +147,7 @@ async def validate_client_credentials(
     ``pre_verified`` means an assertion already proved control of ``client_id``."""
     client = await get_client(ctx, opts, client_id)
     if not client:
-        raise throw_invalid_client("missing client", method=auth_method)
+        raise throw_invalid_client("client not found", method=auth_method)  # TS f42c0c220
     if client.get("disabled"):
         raise throw_invalid_client("client is disabled", method=auth_method)
 
@@ -184,16 +186,21 @@ async def validate_client_credentials(
         ):
             raise throw_invalid_client("invalid client_secret", method=auth_method)
 
-    if scopes and client.get("scopes"):
-        valid = set(client["scopes"])
-        for sc in scopes:
-            if sc not in valid:
-                raise OAuthError(400, "invalid_scope", f"client does not allow scope {sc}")
+    validate_client_scopes(client, scopes)
     if grant_type and not client_allows_grant(client, grant_type):
         raise OAuthError(
             400, "unauthorized_client", f"client is not authorized to use grant type {grant_type}"
         )
     return client
+
+
+def validate_client_scopes(client: dict[str, Any], scopes: list[str] | None) -> None:
+    """TS ``validateClientScopes``: every scope must be one the client allows."""
+    if scopes and client.get("scopes"):
+        valid = set(client["scopes"])
+        for sc in scopes:
+            if sc not in valid:
+                raise OAuthError(400, "invalid_scope", f"client does not allow scope {sc}")
 
 
 async def authenticate_client(
@@ -228,6 +235,19 @@ async def decode_refresh_token(opts: Any, tok: str) -> dict[str, Any]:
     if fmt and fmt.get("decrypt"):
         return await _await(fmt["decrypt"](tok))
     return {"token": tok}
+
+
+async def decode_refresh_token_for_lookup(opts: Any, tok: str) -> dict[str, Any]:
+    """TS ``decodeRefreshTokenForLookup`` (b9369e5c4) for introspection and revocation, which
+    try every token type: a value ``format_refresh_token.decrypt`` rejects with a PyJWT error
+    (the JOSE errors of TS) is an unknown token. A key-set failure (``PyJWKClientError``) or
+    any other error is a decoder failure and stays a server error."""
+    try:
+        return await decode_refresh_token(opts, tok)
+    except pyjwt.PyJWKClientError:
+        raise
+    except pyjwt.PyJWTError:
+        raise OAuthError(400, "invalid_token", "refresh token not found") from None
 
 
 # --- token minters -------------------------------------------------------------------
@@ -269,16 +289,12 @@ async def _create_jwt_access_token(
         }
     )
     jwt_plugin = get_jwt_plugin(ctx.auth)
-    if signing_algorithm and signing_algorithm != jwt_plugin._alg():
-        # ponytail: the jwt plugin signs with one algorithm (no multi-alg keyring yet), so a
-        # resource pinned to another alg fails like TS resolveSigningKey does when no key with
-        # that alg exists and none may be minted. Lift this with jwks keyPairConfigs.
-        raise ValueError(
-            f'signJWT: no key with alg "{signing_algorithm}" found in JWKS. The plugin '
-            f'auto-mints only one key matching keyPairConfig.alg="{jwt_plugin._alg()}".'
-        )
+    # the jwt plugin enforces a pinned alg on the key it picks (TS resolveSigningKey)
     return await jwt_plugin.sign_jwt(
-        payload=payload, header={"typ": "at+jwt"}, signing_key_id=signing_key_id
+        payload=payload,
+        header={"typ": "at+jwt"},
+        signing_key_id=signing_key_id,
+        signing_algorithm=signing_algorithm or None,
     )
 
 
@@ -303,26 +319,52 @@ async def _create_opaque_access_token(
     ``createOpaqueAccessToken`` (token.ts:473)."""
     gen = getattr(opts, "generate_opaque_access_token", None)
     tok = await _await(gen()) if gen else generate_random_string(32, _TOKEN_ALPHABET)
-    await ctx.adapter.create(
-        "oauthAccessToken",
-        {
-            "token": await store_token(opts.store_tokens, tok, "access_token"),
-            "clientId": client.get("clientId"),
-            "sessionId": sid,
-            "userId": user.get("id") if user else None,
-            "referenceId": reference_id,
-            "authorizationCodeId": authorization_code_id,
-            "resources": resources,
-            "refreshId": refresh_id,
-            "confirmation": confirmation,
-            "requestedUserInfoClaims": requested_user_info_claims or None,
-            "scopes": scopes,
-            "createdAt": datetime.fromtimestamp(iat, tz=timezone.utc),
-            "expiresAt": datetime.fromtimestamp(exp, tz=timezone.utc),
-        },
-    )
+    stored_token = await store_token(opts.store_tokens, tok, "access_token")
+    try:
+        created = await ctx.adapter.create(
+            "oauthAccessToken",
+            {
+                "token": stored_token,
+                "clientId": client.get("clientId"),
+                "sessionId": sid,
+                "userId": user.get("id") if user else None,
+                "referenceId": reference_id,
+                "authorizationCodeId": authorization_code_id,
+                "resources": resources,
+                "refreshId": refresh_id,
+                "confirmation": confirmation,
+                "requestedUserInfoClaims": requested_user_info_claims or None,
+                "scopes": scopes,
+                "createdAt": datetime.fromtimestamp(iat, tz=timezone.utc),
+                "expiresAt": datetime.fromtimestamp(exp, tz=timezone.utc),
+            },
+        )
+    except Exception:
+        # A concurrent reuse detection or code replay can delete the refresh token issued
+        # with this one before this insert runs (TS 900195df3).
+        if refresh_id and not await _refresh_token_exists(ctx, refresh_id):
+            logger.warning(
+                "access token not stored: its refresh token was revoked during issuance",
+                exc_info=True,
+            )
+            raise _grant_revoked_during_issuance() from None
+        raise
+    # Adapters that do not enforce the refreshId foreign key (the memory adapter) accept the
+    # insert after that revocation. Revocation deletes linked access tokens again after the
+    # refresh rows, so an insert it misses always sees the refresh token gone here (db930d901).
+    if refresh_id and not await _refresh_token_exists(ctx, refresh_id):
+        await ctx.adapter.delete("oauthAccessToken", [Where("id", created["id"])])
+        raise _grant_revoked_during_issuance()
     prefix = (getattr(opts, "prefix", None) or {}).get("opaqueAccessToken", "")
     return prefix + tok
+
+
+async def _refresh_token_exists(ctx: Ctx, refresh_id: str) -> bool:
+    return bool(await ctx.adapter.find_one("oauthRefreshToken", [Where("id", refresh_id)]))
+
+
+def _grant_revoked_during_issuance() -> OAuthError:
+    return OAuthError(400, "invalid_grant", "grant revoked during token issuance")
 
 
 #: TS ``ID_TOKEN_SCOPE_CLAIM_GUARDS`` (token.ts:75): the standard UserInfo claim names seeded
@@ -378,7 +420,16 @@ async def _create_id_token(
         else None
     )
     disabled = getattr(opts, "disable_jwt_plugin", False)
-    alg = "HS256" if disabled else get_jwt_plugin(ctx.auth)._alg()
+    # at_hash follows the key the token is signed with (TS token.ts resolveSigningKey first)
+    jwt_plugin = None if disabled else get_jwt_plugin(ctx.auth)
+    signing_key = (
+        None if jwt_plugin is None or jwt_plugin.sign else await jwt_plugin.resolve_signing_key()
+    )
+    alg = (
+        "HS256"
+        if jwt_plugin is None
+        else (jwt_plugin.key_alg(signing_key) if signing_key else jwt_plugin._alg())
+    )
     emit_sid = bool(client.get("enableEndSession") or client.get("backchannelLogoutUri"))
     payload: dict[str, Any] = {
         **_ID_TOKEN_SCOPE_CLAIM_GUARDS,
@@ -406,8 +457,10 @@ async def _create_id_token(
         )
         return pyjwt.encode(_strip_none(payload), secret, algorithm="HS256")
 
-    jwt_plugin = get_jwt_plugin(ctx.auth)
-    return await jwt_plugin.sign_jwt(payload=_strip_none(payload))
+    assert jwt_plugin is not None
+    return await jwt_plugin.sign_jwt(
+        payload=_strip_none(payload), signing_key_id=signing_key["id"] if signing_key else None
+    )
 
 
 def _oidc_hash(token: str, signing_alg: str) -> str:
@@ -430,32 +483,35 @@ def _oidc_hash(token: str, signing_alg: str) -> str:
 
 async def invalidate_refresh_family(ctx: Ctx, client_id: str, user_id: str) -> None:
     """Tear down the whole ``(client, user)`` refresh family plus the access tokens that
-    reference those rows — TS ``invalidateRefreshFamily``. Access tokens are deleted first so
-    their FK parents can be removed.
+    reference those rows, TS ``invalidateRefreshFamily``. Access tokens are deleted first so
+    their FK parents can be removed, and again after: without a foreign key an in-flight
+    issuance can store one between the two deletes (db930d901, see
+    ``_create_opaque_access_token``).
 
-    ponytail: the two deletes are not a single transaction, matching TS
+    ponytail: the deletes are not a single transaction, matching TS
     ``TODO(invalidate-family-race)``; a concurrent rotation between them can re-seed the family.
     Close it with a transactional mint chain when the adapter contract exposes one."""
-    refresh_rows = await ctx.adapter.find_many(
-        "oauthRefreshToken",
-        [Where("clientId", client_id), Where("userId", user_id)],
-        limit=2**31 - 1,  # the default page of 100 would leave later access tokens alive
-    )
-    if refresh_rows:
-        await ctx.adapter.delete_many(
-            "oauthAccessToken",
-            [Where("refreshId", [r["id"] for r in refresh_rows], operator="in")],
-        )
+    # Every access token linked to this family carries the same client and user, so the delete
+    # needs no list of refresh ids (which a find_many page would cap).
+    linked = [
+        Where("clientId", client_id),
+        Where("userId", user_id),
+        Where("refreshId", None, operator="ne"),
+    ]
+    await ctx.adapter.delete_many("oauthAccessToken", linked)
     await ctx.adapter.delete_many(
         "oauthRefreshToken",
         [Where("clientId", client_id), Where("userId", user_id)],
     )
+    await ctx.adapter.delete_many("oauthAccessToken", linked)
 
 
 async def revoke_tokens_issued_for_authorization_code(ctx: Ctx, code_id: str) -> None:
     """A missing or replayed code revokes every token issued for it (RFC 6749 §4.1.2), TS
     ``revokeTokensIssuedForAuthorizationCode`` (token.ts:569). Cleanup failures are logged."""
-    for model in ("oauthAccessToken", "oauthRefreshToken"):
+    # Access tokens again last: without a foreign key an in-flight redemption can store one
+    # between the deletes (db930d901).
+    for model in ("oauthAccessToken", "oauthRefreshToken", "oauthAccessToken"):
         try:
             await ctx.adapter.delete_many(model, [Where("authorizationCodeId", code_id)])
         except Exception:
@@ -486,6 +542,9 @@ async def _create_refresh_token(
     (token.ts:593)."""
     gen = getattr(opts, "generate_refresh_token", None)
     tok = await _await(gen()) if gen else generate_random_string(32, _TOKEN_ALPHABET)
+    # A rotated token stays bound to its parent's session after that session ends, so
+    # deleting the session still revokes it; only the ``sid`` claim drops (b0cda692b).
+    session_id = (original_refresh or {}).get("sessionId") or session_id
     new_row = {
         "token": await store_token(opts.store_tokens, tok, "refresh_token"),
         "clientId": client.get("clientId"),
@@ -587,6 +646,7 @@ async def _resolve_dpop_token_binding(
     grant_issuance: dict[str, Any],
     verification_value: dict[str, Any] | None = None,
     refresh_token: dict[str, Any] | None = None,
+    replay_store: Any = None,
 ) -> dict[str, Any] | None:
     """TS ``resolveDpopTokenBinding``: verify a DPoP proof on the token request and return the
     ``{jkt}`` confirmation to bind; a proof is required when the client, a resource, the
@@ -614,11 +674,59 @@ async def _resolve_dpop_token_binding(
             expected_jkt=expected_jkt,
             proof_max_age_seconds=dpop_opts.get("proofMaxAgeSeconds"),
             signing_algorithms=dpop_opts.get("signingAlgorithms"),
-            replay_store=dpop.create_dpop_replay_store(ctx.auth.internal),
+            replay_store=replay_store or dpop.create_dpop_replay_store(ctx.auth.internal),
         )
     except dpop.DpopProofError as error:
         raise OAuthError(400, "invalid_dpop_proof", str(error)) from None
     return {"jkt": proof.jkt}
+
+
+class _DeferredReplay:
+    """Holds the proof's replay reservation until the one-time code is consumed."""
+
+    reservation: tuple[str, datetime] | None = None
+
+    async def reserve(self, *, key: str, expires_at: datetime, now: datetime) -> bool:
+        self.reservation = (key, expires_at)
+        return True
+
+
+async def check_dpop_proof_before_consume(
+    ctx: Ctx,
+    opts: Any,
+    *,
+    client: dict[str, Any],
+    scopes: list[str],
+    resources: list[str] | None,
+    verification_value: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any] | None, Any]:
+    """TS ``checkDpopProofBeforeConsume`` (b9c259b61): check the token request's DPoP proof
+    before a one-time code is consumed, so a rejected proof leaves the code for a retry.
+    Returns the confirmation and ``record_replay``: await it once the code is consumed
+    (recording earlier would report the loser of a concurrent redemption as a replayed proof
+    instead of a spent code)."""
+    policy = await resolve_resource_policy(
+        ctx, opts, resource=resources, client_id=client["clientId"], requested_scopes=scopes
+    )
+    deferred = _DeferredReplay()
+    confirmation = await _resolve_dpop_token_binding(
+        ctx,
+        opts,
+        client=client,
+        grant_issuance=policy,
+        verification_value=verification_value,
+        replay_store=deferred,
+    )
+
+    async def record_replay() -> None:
+        if deferred.reservation is None:
+            return
+        store = dpop.create_dpop_replay_store(ctx.auth.internal)
+        key, expires_at = deferred.reservation
+        if not await store.reserve(key=key, expires_at=expires_at, now=utcnow()):
+            raise OAuthError(400, "invalid_dpop_proof", "DPoP proof jti has already been used")
+
+    return confirmation, record_replay
 
 
 def confirmation_token_type(confirmation: Any) -> str:
@@ -774,6 +882,7 @@ async def create_user_tokens(
     resources: list[str] | None = None,
     original_resources: list[str] | None = None,
     requested_user_info_claims: list[str] | None = None,
+    confirmation: dict[str, Any] | None = None,
 ):
     """Assemble the token response, TS ``createUserTokens`` (token.ts:1094). The resource policy
     narrows scopes and lifetimes; JWT access when an audience is present else opaque; refresh
@@ -820,6 +929,16 @@ async def create_user_tokens(
             or "offline_access" in scopes
         )
     )
+    # A refresh that drops offline_access (narrowed scope or a resource policy filter) asks
+    # for a session-bound grant, which cannot start once the session ended. Refuse before
+    # rotation so the presented offline_access token stays usable (297ef887c).
+    if (
+        is_refresh_token
+        and refresh_token
+        and not session_id
+        and is_session_bound_refresh_token(refresh_token, effective_scopes)
+    ):
+        raise OAuthError(400, "invalid_grant", "invalid refresh token")
     # JWT access tokens require the jwt plugin: disabled mode is always opaque (TS token.ts:1150).
     is_jwt_access_token = bool(audience) and not getattr(opts, "disable_jwt_plugin", False)
     is_id_token = bool(user and "openid" in effective_scopes)
@@ -842,7 +961,9 @@ async def create_user_tokens(
         else {}
     ) or {}
 
-    confirmation = await _resolve_dpop_token_binding(
+    # A confirmation the caller already proved (a DPoP proof checked before the code was
+    # consumed) takes precedence over the token request's proof (TS token.ts createUserTokens).
+    confirmation = confirmation or await _resolve_dpop_token_binding(
         ctx,
         opts,
         client=client,
@@ -1012,15 +1133,17 @@ async def _check_verification_value(
     client_id: str,
     redirect_uri: str | None,
     resources: list[str] | None,
-) -> tuple[dict[str, Any], str, list[str] | None, list[str] | None]:
-    """Atomic single-use code redemption + verification-value validation, TS
-    ``checkVerificationValue`` (token.ts:1361). Returns the value, the stored code id, the
-    effective resources and the resources the grant authorized."""
+) -> tuple[dict[str, Any], str, dict[str, Any], list[str] | None, list[str] | None]:
+    """Read and check the verification value without consuming it, TS
+    ``checkVerificationValue`` (b9c259b61): the caller consumes the code only after every
+    request-level check passes, so a rejected verifier, binding or DPoP proof leaves the code
+    for a retry. Returns the value, the stored code id, the verification row, the effective
+    resources and the resources the grant authorized."""
     code_id = await store_token(opts.store_tokens, code, "authorization_code")
-    verification = await ctx.internal.consume_verification_value(code_id)
-    if not verification:
-        await revoke_tokens_issued_for_authorization_code(ctx, code_id)
-        raise OAuthError(400, "invalid_grant", "invalid code")
+    verification = await ctx.internal.find_verification_value(code_id)
+    expires_at = normalize_timestamp_value((verification or {}).get("expiresAt"))
+    if not verification or expires_at is None or expires_at < utcnow():
+        await _reject_authorization_code(ctx, code_id)
 
     try:
         value: Any = json.loads(verification["value"])
@@ -1050,7 +1173,14 @@ async def _check_verification_value(
         for resource in resources:
             if resource not in stored:
                 raise OAuthError(400, "invalid_target", "requested resource not authorized")
-    return value, code_id, resources or stored, stored
+    return value, code_id, verification, resources or stored, stored
+
+
+async def _reject_authorization_code(ctx: Ctx, code_id: str) -> NoReturn:
+    """An unknown, expired or already-redeemed code revokes the tokens it issued (RFC 6749
+    §4.1.2), TS ``rejectAuthorizationCode``."""
+    await revoke_tokens_issued_for_authorization_code(ctx, code_id)
+    raise OAuthError(400, "invalid_grant", "invalid code")
 
 
 async def handle_authorization_code_grant(ctx: Ctx, opts: Any, body: dict[str, Any]):
@@ -1074,26 +1204,33 @@ async def handle_authorization_code_grant(ctx: Ctx, opts: Any, body: dict[str, A
             400, "invalid_request", "Either code_verifier or client_secret is required"
         )
 
-    resources = to_resource_list(body.get("resource"))
-    value, code_id, effective_resources, authorized_resources = await _check_verification_value(
-        ctx, opts, code, client_id, redirect_uri, resources
-    )
-    query = value["query"]
-    scope_str = query.get("scope")
-    scopes = scope_str.split(" ") if scope_str else None
-    if not scopes:
-        raise OAuthError(500, "invalid_scope", "verification scope unset")
-
+    # RFC 6749 §5.2 (TS 8f3da46ae): an unknown or unauthenticated client is invalid_client,
+    # so resolve it before the code lookup can answer invalid_grant.
     client = await validate_client_credentials(
         ctx,
         opts,
         client_id,
         client_secret,
-        scopes,
+        None,
         "authorization_code",
         pre_verified=pre_verified,
         auth_method=creds["auth_method"],
     )
+
+    resources = to_resource_list(body.get("resource"))
+    (
+        value,
+        code_id,
+        verification,
+        effective_resources,
+        authorized_resources,
+    ) = await _check_verification_value(ctx, opts, code, client_id, redirect_uri, resources)
+    query = value["query"]
+    scope_str = query.get("scope")
+    scopes = scope_str.split(" ") if scope_str else None
+    if not scopes:
+        raise OAuthError(500, "invalid_scope", "verification scope unset")
+    validate_client_scopes(client, scopes)
 
     if is_pkce_required(client, scopes, query.get("nonce")):
         if not is_auth_code_with_pkce:
@@ -1111,13 +1248,13 @@ async def handle_authorization_code_grant(ctx: Ctx, opts: Any, body: dict[str, A
     if pkce_used_in_auth or pkce_used_in_token:
         if pkce_used_in_auth and not pkce_used_in_token:
             raise OAuthError(
-                401,
+                400,
                 "invalid_request",
                 "code_verifier required because PKCE was used in authorization",
             )
         if not pkce_used_in_auth and pkce_used_in_token:
             raise OAuthError(
-                401,
+                400,
                 "invalid_request",
                 "code_verifier provided but PKCE was not used in authorization",
             )
@@ -1129,7 +1266,8 @@ async def handle_authorization_code_grant(ctx: Ctx, opts: Any, body: dict[str, A
             else None
         )
         if challenge != query.get("code_challenge"):
-            raise OAuthError(401, "invalid_request", "code verification failed")
+            # TS token.ts:1629 (4d7da0bef): a wrong verifier is invalid_grant (RFC 7636 §4.6).
+            raise OAuthError(400, "invalid_grant", "code verification failed")
 
     user = await ctx.adapter.find_one("user", [Where("id", value["userId"])])
     if not user:
@@ -1143,6 +1281,26 @@ async def handle_authorization_code_grant(ctx: Ctx, opts: Any, body: dict[str, A
         auth_time = normalize_timestamp_value(value["authTime"])
     else:
         auth_time = normalize_timestamp_value(session.get("createdAt"))
+
+    confirmation, record_replay = await check_dpop_proof_before_consume(
+        ctx,
+        opts,
+        client=client,
+        scopes=scopes,
+        resources=effective_resources,
+        verification_value=value,
+    )
+    # Atomic single-use redemption (RFC 6749 §4.1.2), claimed only after every check above.
+    # Lookup and consume each take the newest row, so issue only when they are the same row.
+    # A secondary-storage-only value has no id, so the stored value is compared too.
+    consumed = await ctx.internal.consume_verification_value(code_id)
+    if (
+        not consumed
+        or consumed.get("id") != verification.get("id")
+        or consumed.get("value") != verification.get("value")
+    ):
+        await _reject_authorization_code(ctx, code_id)
+    await record_replay()
 
     return await create_user_tokens(
         ctx,
@@ -1162,6 +1320,7 @@ async def handle_authorization_code_grant(ctx: Ctx, opts: Any, body: dict[str, A
         ),
         resources=effective_resources,
         original_resources=authorized_resources,
+        confirmation=confirmation,
     )
 
 
@@ -1250,6 +1409,18 @@ async def handle_refresh_token_grant(ctx: Ctx, opts: Any, body: dict[str, Any]):
             400, "invalid_request", "Missing a required refresh_token for refresh_token grant"
         )
 
+    # RFC 6749 §5.2 (TS 8f3da46ae): resolve the client before the token lookup.
+    client = await validate_client_credentials(
+        ctx,
+        opts,
+        client_id,
+        creds["client_secret"],
+        None,
+        "refresh_token",
+        pre_verified=creds["pre_verified"],
+        auth_method=creds["auth_method"],
+    )
+
     decoded = await decode_refresh_token(opts, refresh_token_value)
     refresh_token = await ctx.adapter.find_one(
         "oauthRefreshToken",
@@ -1276,16 +1447,13 @@ async def handle_refresh_token_grant(ctx: Ctx, opts: Any, body: dict[str, Any]):
             if sc not in valid:
                 raise OAuthError(400, "invalid_scope", f"unable to issue scope {sc}")
 
-    client = await validate_client_credentials(
-        ctx,
-        opts,
-        client_id,
-        creds["client_secret"],
-        requested_scopes or scopes,
-        "refresh_token",
-        pre_verified=creds["pre_verified"],
-        auth_method=creds["auth_method"],
-    )
+    validate_client_scopes(client, requested_scopes or scopes)
+
+    # A session-bound refresh token is never rotated, so presenting one that was revoked at
+    # sign-out is not replay and must not tear down the client's other grants (297ef887c).
+    session_id, ended = await resolve_refresh_token_session(ctx, refresh_token)
+    if ended:
+        raise OAuthError(400, "invalid_grant", "invalid refresh token")
 
     if refresh_token.get("revoked"):
         if _within_reuse_interval(refresh_token):
@@ -1302,6 +1470,16 @@ async def handle_refresh_token_grant(ctx: Ctx, opts: Any, body: dict[str, Any]):
                 replay = {**replay, "expires_in": max(0, replay["expires_at"] - _now_s())}
                 return AuthResponse(body=replay, headers=list(NO_STORE_HEADERS))
             raise OAuthError(400, "invalid_grant", "invalid refresh token")
+        # A proofless replay of a DPoP-bound token must not tear down the family (TS
+        # fd72b12a4). Resource policy is left out so a resource changed since issuance cannot
+        # block reuse detection.
+        await _resolve_dpop_token_binding(
+            ctx,
+            opts,
+            client=client,
+            grant_issuance={"dpopBoundAccessTokensRequired": False},
+            refresh_token=refresh_token,
+        )
         await invalidate_refresh_family(ctx, client_id, refresh_token["userId"])
         raise OAuthError(400, "invalid_grant", "invalid refresh token")
 
@@ -1323,7 +1501,7 @@ async def handle_refresh_token_grant(ctx: Ctx, opts: Any, body: dict[str, Any]):
         user=user,
         grant_type="refresh_token",
         reference_id=refresh_token.get("referenceId"),
-        session_id=refresh_token.get("sessionId"),
+        session_id=session_id,
         refresh_token=refresh_token,
         auth_time=auth_time,
         authorization_code_id=refresh_token.get("authorizationCodeId"),
@@ -1364,7 +1542,7 @@ def validate_token_body(body: dict[str, Any]) -> None:
     if redirect_uri is not None:
         if not isinstance(redirect_uri, str):
             raise OAuthError(400, "invalid_request", _type_issue("redirect_uri", redirect_uri))
-        issue = safe_url_issue(redirect_uri)
+        issue = redirect_uri_syntax_issue(redirect_uri)  # TS a3f50d064
         if issue:
             raise OAuthError(400, "invalid_request", f"redirect_uri: {issue}")
     # ``resource: ResourceUriSchema | ResourceUriSchema[]`` (oauth.ts:919). A malformed or

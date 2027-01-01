@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, Any
 
 from ...adapters.base import Where
 from ...session import utcnow
-from ...types import Ctx
+from ...types import APIError, Ctx
 from .utils import domain_matches, parse_provider_domains
 
 if TYPE_CHECKING:
@@ -112,17 +112,26 @@ async def _create_member_if_absent(
     role = await _resolve_role(
         provisioning, user=user, user_info=user_info, token=token, provider=provider
     )
-    # FIXME(sso-membership-policy): route automatic SSO membership through the
-    # organization plugin's limits, hooks, additional fields, and atomic guard.
-    await ctx.adapter.create(
-        "member",
-        {
-            "organizationId": organization_id,
-            "userId": user["id"],
-            "role": role,
-            "createdAt": utcnow(),
-        },
-    )
+    # TS 346504501: admission goes through the organization plugin's add-member path
+    # (membership limit, hooks). A refused admission never blocks the sign-in.
+    from ..organization import OrganizationPlugin
+
+    org_plugin = next((p for p in ctx.auth.plugins if isinstance(p, OrganizationPlugin)), None)
+    if org_plugin is None:
+        return
+    try:
+        await org_plugin.add_member(
+            ctx, user_id=user["id"], organization_id=organization_id, role=role
+        )
+    except APIError as error:
+        if not 400 <= error.status < 500:
+            raise
+        logger.warning(
+            "Skipped SSO organization provisioning: %s (organization %s, user %s)",
+            error.code,
+            organization_id,
+            user["id"],
+        )
 
 
 async def assign_organization_from_provider(

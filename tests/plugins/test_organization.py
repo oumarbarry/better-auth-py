@@ -1484,7 +1484,7 @@ async def test_get_invitation_expired_not_found():
         await sign_up(invitee_c, email="bob@example.com", name="Bob")
         res = await invitee_c.get("/api/auth/organization/get-invitation", params={"id": inv["id"]})
         assert res.status_code == 400
-        assert res.json()["message"] == "Invitation not found!"
+        assert res.json() == {"code": "INVITATION_NOT_FOUND", "message": "Invitation not found"}
 
 
 async def test_get_invitation_inviter_no_longer_member():
@@ -2669,6 +2669,55 @@ async def test_create_role_name_collision_predefined_and_existing():
         res2 = await _create_role(client, role="dupe", permission={"project": ["create"]})
         assert res2.status_code == 400
         assert res2.json()["code"] == "ROLE_NAME_IS_ALREADY_TAKEN"
+
+
+async def test_comma_role_name_never_grants_owner():
+    # a stored "x,owner" dynamic role reads back as two roles; assigning it still needs
+    # an owner, so it cannot escalate (the name is refused at creation since TS b87f41f1a)
+    auth = _dac_auth()
+    async with make_client(auth) as owner_c, make_client(auth) as admin_c:
+        await sign_up(owner_c)
+        admin = await sign_up(admin_c, email="a@x.com", name="Admin")
+        org = (await _create_org(owner_c)).json()
+        member = await _seed_member(auth, org["id"], admin["user"]["id"], "admin")
+        await auth.adapter.create(
+            "organizationRole",
+            {
+                "id": generate_id(),
+                "organizationId": org["id"],
+                "role": "x,owner",
+                "permission": '{"project":["read"]}',
+                "createdAt": utcnow(),
+            },
+        )
+        res = await admin_c.post(
+            "/api/auth/organization/update-member-role",
+            json={"organizationId": org["id"], "memberId": member["id"], "role": "x,owner"},
+        )
+        assert res.status_code == 403
+        row = await auth.adapter.find_one("member", [Where("id", member["id"])])
+        assert row["role"] == "admin"
+
+
+async def test_role_name_must_be_a_single_role():
+    # TS b87f41f1a normalizeRoleName: the name must read back through parseRoleList
+    auth = _dac_auth()
+    async with make_client(auth) as client:
+        await sign_up(client)
+        await _create_org(client)
+        for name in ("x,owner", "a,", ",", "  "):
+            res = await _create_role(client, role=name, permission={"project": ["read"]})
+            assert res.status_code == 400, name
+            assert res.json()["code"] == "INVALID_ROLE_NAME"
+            assert res.json()["message"] == "Role name is invalid"
+        ok = await _create_role(client, role=" Editor ", permission={"project": ["read"]})
+        assert ok.json()["roleData"]["role"] == "editor"
+        res = await client.post(
+            "/api/auth/organization/update-role",
+            json={"roleId": ok.json()["roleData"]["id"], "data": {"roleName": "editor,admin"}},
+        )
+        assert res.status_code == 400
+        assert res.json()["code"] == "INVALID_ROLE_NAME"
 
 
 async def test_create_role_invalid_resource_rejected():

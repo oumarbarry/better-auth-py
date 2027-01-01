@@ -18,12 +18,20 @@ from .transform import Caps, transform_input, transform_output
 
 SortBy = dict[str, str]  # {"field": ..., "direction": "asc" | "desc"}
 
+#: ``find_many(limit=NO_LIMIT)`` for a read that must see every row: without a limit the
+#: adapter returns ``default_find_many_limit`` (100) rows and row 101 onward is lost. Ours:
+#: TS fixed these reads with ``findAllPages`` then reverted it (bb3d38dab).
+#: ponytail: one query for all rows; page through when a table outgrows memory.
+NO_LIMIT = 2**31 - 1
+
 
 class Where:
     """A single condition.
 
     operator: eq | ne | in | not_in | contains | starts_with | ends_with | gt | gte | lt | lte
-    connector: how this clause joins the running result — "AND" (default) or "OR".
+    connector: "AND" (default) or "OR". Every AND clause must match and, when any
+        clause is OR, at least one OR clause too; ``(A AND B) OR C`` cannot be written
+        (TS core/db/adapter/index.ts Where.connector, 5ba8bb2c3).
     mode: "sensitive" (default) or "insensitive" (case-insensitive string match).
     """
 

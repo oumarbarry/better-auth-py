@@ -169,7 +169,7 @@ def auth(outbox: dict[str, Any]) -> BetterAuth:
         social_providers={"google": Google(client_id=ONE_TAP_CLIENT_ID, client_secret="s")},
         http_client=_mock_http(),
         plugins=[
-            TwoFactorPlugin(),
+            TwoFactorPlugin(allow_unverified_email=True),
             OrganizationPlugin(),
             AdminPlugin(),
             ApiKeyPlugin(),

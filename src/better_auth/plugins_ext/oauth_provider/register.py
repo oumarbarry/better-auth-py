@@ -19,21 +19,28 @@ from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urlsplit
 
-from ...adapters.base import Where
+from ...adapters.base import NO_LIMIT, Where
 from ...origin import is_trusted_origin
 from ...session import utcnow
 from ...types import APIError, AuthResponse, Ctx
 from ..jwt import to_exp_jwt
 from ..sso.host import is_public_routable_host
+from .resource_crud import assert_resource_privileges
 from .resources import get_resource, resource_uri_issue
 from .utils import (
+    INSECURE_REDIRECT_URI_MESSAGE,
     OAuthError,
     apply_client_secret_prefix,
+    challenge_headers,
     generate_client_id,
     generate_client_secret,
     get_supported_grant_types,
+    is_insecure_redirect_uri_allowed,
+    is_loopback_host,
     is_loopback_ip,
+    is_redirect_uri_transport_allowed,
     parse_client_metadata,
+    redirect_uri_syntax_issue,
     resolve_ctx_secret_config,
     safe_url_issue,
     store_client_secret,
@@ -83,6 +90,7 @@ _ADMIN_FIELDS = (
     "require_pkce",
     "subject_type",
     "metadata",
+    "resources",
 )
 
 
@@ -115,7 +123,7 @@ def _registration_issue(body: dict[str, Any]) -> tuple[str, str] | None:
             # z.never(): the issue is invalid_type with expected "never".
             issue = field, f"{field} must be a never"
         elif field in ("redirect_uris", "post_logout_redirect_uris"):
-            issue = string_list(field, safe_url_issue)
+            issue = string_list(field, redirect_uri_syntax_issue)  # TS a3f50d064
             if issue is None and not value:
                 issue = field, f"{field}: Too small: expected array to have >=1 items"
         elif field in ("contacts", "grant_types"):
@@ -194,7 +202,11 @@ async def _maybe_await(value: Any) -> Any:
 
 
 async def assert_client_privileges(
-    ctx: Ctx, session: dict[str, Any] | None, opts: Any, action: str
+    ctx: Ctx,
+    session: dict[str, Any] | None,
+    opts: Any,
+    action: str,
+    client_id: str | None = None,
 ) -> None:
     """The single authorization helper for every client mutation, TS
     ``assertClientPrivileges``. UNAUTHORIZED without a session, BAD_REQUEST without headers,
@@ -215,6 +227,9 @@ async def assert_client_privileges(
                     "action": action,
                     "session": session.get("session"),
                     "user": session.get("user"),
+                    # The requested client_id on an existing client (TS 847acd02b); it does
+                    # not prove ownership.
+                    "clientId": client_id,
                 }
             )
         )
@@ -456,12 +471,57 @@ def resolve_registration_scopes(opts: Any) -> list[str]:
 
 # --- redirect URI policy (register.ts:102-260) ---------------------------------------
 
-_FORBIDDEN_NATIVE_SCHEMES = frozenset({"file", "ftp", "mailto", "javascript", "data", "vbscript"})
+# TS core redirect-uri.ts NON_PRIVATE_USE_SCHEMES (62146108c).
+_NON_PRIVATE_USE_SCHEMES = frozenset(
+    {
+        "http",
+        "https",
+        "ws",
+        "wss",
+        "file",
+        "ftp",
+        "mailto",
+        "javascript",
+        "data",
+        "vbscript",
+        "blob",
+        "about",
+        "view-source",
+    }
+)
 _REVERSE_DOMAIN_SCHEME = re.compile(
     r"^[a-z](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$", re.IGNORECASE
 )
 _RAW_HTTP_AUTHORITY = re.compile(r"^http://([^/?#]*)", re.IGNORECASE)
 _ALLOWED_NATIVE_HTTP_HOSTS = ("localhost", "127.0.0.1", "[::1]")
+
+
+def _is_custom_scheme_with_host(uri: str) -> bool:
+    """TS ``isCustomSchemeWithHost`` (register.ts:100)."""
+    try:
+        parts = urlsplit(uri)
+    except ValueError:
+        return False
+    return parts.scheme.lower() not in ("http", "https") and bool(parts.netloc)
+
+
+def default_application_type(opts: Any, client: dict[str, Any]) -> str:
+    """TS ``resolveDynamicRegistrationDefaultApplicationType`` (register.ts:125): ``"infer"``
+    picks native when a redirect URI uses a non-http(s) scheme or http on an exact loopback
+    host, since a web client can register neither."""
+    configured = getattr(opts, "client_registration_default_application_type", None) or "web"
+    if configured != "infer":
+        return configured
+    for uri in client.get("redirect_uris") or []:
+        try:
+            scheme = urlsplit(uri).scheme.lower()
+        except ValueError:
+            continue
+        if (scheme and scheme not in ("http", "https")) or (
+            _raw_http_hostname(uri) in _ALLOWED_NATIVE_HTTP_HOSTS
+        ):
+            return "native"
+    return "web"
 
 
 def _invalid_redirect_uri(description: str) -> OAuthError:
@@ -493,7 +553,7 @@ def _is_loopback_hostname(host: str) -> bool:
     return False
 
 
-def _validate_redirect_uri(uri: str, application_type: str) -> None:
+def _validate_redirect_uri(uri: str, application_type: str, opts: Any = None) -> None:
     """TS ``validateClientRedirectUri`` (register.ts:170): web clients need https on a
     non-loopback host; native clients may use non-loopback https, http on the exact loopback
     hosts, or an authority-free reverse-domain private-use scheme (RFC 8252 §7)."""
@@ -515,6 +575,9 @@ def _validate_redirect_uri(uri: str, application_type: str) -> None:
     is_loopback = scheme in ("http", "https") and _is_loopback_hostname(host)
 
     if application_type == "web":
+        # TS register.ts:271 (a3f50d064): allow_insecure_redirect_uri admits an http URI.
+        if scheme == "http" and is_insecure_redirect_uri_allowed(opts, uri):
+            return
         if scheme != "https" or is_loopback:
             raise _invalid_redirect_uri(
                 f"web clients require https redirect URIs on non-loopback hosts: {uri}"
@@ -527,12 +590,15 @@ def _validate_redirect_uri(uri: str, application_type: str) -> None:
             )
         return
     if scheme == "http":
-        if _raw_http_hostname(uri) not in _ALLOWED_NATIVE_HTTP_HOSTS:
-            raise _invalid_redirect_uri(
-                "native clients may use http only on the exact loopback hosts localhost, "
-                f"127.0.0.1, or [::1]: {uri}"
-            )
-        return
+        if _raw_http_hostname(uri) in _ALLOWED_NATIVE_HTTP_HOSTS:
+            return
+        # Loopback hosts keep the exact-host rule; the callback covers other hosts.
+        if not is_loopback_host(parsed.netloc) and is_insecure_redirect_uri_allowed(opts, uri):
+            return
+        raise _invalid_redirect_uri(
+            "native clients may use http only on the exact loopback hosts localhost, "
+            f"127.0.0.1, or [::1]: {uri}"
+        )
     rest = uri[len(parsed.scheme) + 1 :]
     reverse_domain = (
         not parsed.netloc
@@ -540,11 +606,18 @@ def _validate_redirect_uri(uri: str, application_type: str) -> None:
         and not rest.startswith("//")
         and bool(_REVERSE_DOMAIN_SCHEME.match(parsed.scheme))
     )
-    if scheme in _FORBIDDEN_NATIVE_SCHEMES or not reverse_domain:
+    # TS isHostBearingPrivateUseRedirectUri (core redirect-uri.ts, 62146108c): a non-reserved
+    # custom scheme with a host and a path, such as cursor://anysphere.cursor-mcp/callback.
+    host_bearing = (
+        scheme not in _NON_PRIVATE_USE_SCHEMES
+        and bool(parsed.netloc)
+        and parsed.path.startswith("/")
+    )
+    if not (reverse_domain or host_bearing):
         raise _invalid_redirect_uri(
-            "native private-use redirect URI schemes must be well-formed reverse-domain names, "
-            "omit the naming authority, and must not use a reserved scheme: "
-            f"{uri}"
+            "native private-use redirect URI schemes must not use a reserved scheme; they must "
+            "be an authority-free reverse-domain URI or a custom-scheme URI with a host and a "
+            f"path: {uri}"
         )
 
 
@@ -567,6 +640,8 @@ async def check_oauth_client(
 
     ponytail: the ``clientMetadataDocument`` source (the CIMD plugin's grant intersection
     and same-origin ``jwks_uri``, bb8d7c454) is not ported with that plugin."""
+    if registration_source == "dynamic" and not client.get("application_type"):
+        client = {**client, "application_type": default_application_type(opts, client)}
     client = apply_registration_defaults(client)
     auth_method = client["token_endpoint_auth_method"]
     if auth_method not in SUPPORTED_AUTH_METHODS:
@@ -587,7 +662,20 @@ async def check_oauth_client(
             "Redirect URIs are required for authorization_code and implicit grant types"
         )
     for uri in redirect_uris:
-        _validate_redirect_uri(uri, application_type)
+        _validate_redirect_uri(uri, application_type, opts)
+    # TS register.ts:489 (a3f50d064, 79d61b0fb).
+    for uri in client.get("post_logout_redirect_uris") or []:
+        try:
+            parts = urlsplit(uri)
+            bad = not parts.scheme or bool(parts.username or parts.password)
+        except ValueError:
+            bad = True
+        if bad:
+            raise _invalid_redirect_uri(
+                f"post-logout redirect URI must be an absolute URI without credentials: {uri}"
+            )
+        if not is_redirect_uri_transport_allowed(opts, uri):
+            raise _invalid_redirect_uri(f"{INSECURE_REDIRECT_URI_MESSAGE}: {uri}")
 
     supported = set(get_supported_grant_types(opts))
     for grant_type in grant_types:
@@ -609,6 +697,11 @@ async def check_oauth_client(
         if subject_type == "pairwise" and not getattr(opts, "pairwise_secret", None):
             raise _invalid_metadata(
                 "pairwise subject_type requires server pairwiseSecret configuration"
+            )
+        # TS register.ts:502: any app can claim a custom scheme, so its host names no sector.
+        if subject_type == "pairwise" and any(map(_is_custom_scheme_with_host, redirect_uris)):
+            raise _invalid_metadata(
+                "pairwise clients cannot use custom-scheme redirect URIs that include a host"
             )
         if subject_type == "pairwise" and len({urlsplit(u).netloc for u in redirect_uris}) > 1:
             raise _invalid_metadata(
@@ -713,7 +806,7 @@ def _bearer_error(status: int, error: str, description: str) -> OAuthError:
         status,
         error,
         description,
-        headers=[("WWW-Authenticate", f'Bearer error="{error}"'), *NO_STORE_HEADERS],
+        headers=[*challenge_headers(f'Bearer error="{error}"'), *NO_STORE_HEADERS],
     )
 
 
@@ -756,12 +849,16 @@ async def authorize_initial_access_token(
 # --- creation chokepoint (register.ts:760 persistOAuthClientRegistration) -------------
 
 
-async def _resolve_registration_resources(ctx: Ctx, opts: Any, requested: list[str]) -> list[str]:
+async def _resolve_registration_resources(
+    ctx: Ctx, opts: Any, requested: list[str], *, dynamic: bool
+) -> list[str]:
     """TS ``resolveClientRegistrationResources``: defaults plus explicitly requested
-    resources from the allowlist, each an existing enabled ``oauthResource``."""
+    resources, each an existing enabled ``oauthResource``. Dynamic requests must come from the
+    registration allowlist (``assertDynamicRegistrationResourcesAllowed``); admin requests
+    were checked against the ``link`` privilege (38f3bb34a)."""
     defaults = list(getattr(opts, "client_registration_default_resources", None) or [])
     allowed = {*defaults, *(getattr(opts, "client_registration_allowed_resources", None) or [])}
-    for identifier in requested:
+    for identifier in requested if dynamic else []:
         if identifier not in allowed:
             raise OAuthError(
                 400,
@@ -798,6 +895,8 @@ async def persist_client_registration(
             opts, "scopes", None
         )
         metadata = {**metadata, "scope": " ".join(default_scopes or [])}
+    if source == "dynamic" and not metadata.get("application_type"):
+        metadata = {**metadata, "application_type": default_application_type(opts, metadata)}
     body = apply_registration_defaults(metadata)
     auth_method = body["token_endpoint_auth_method"]
     is_public = auth_method == "none"
@@ -850,7 +949,7 @@ async def persist_client_registration(
     )
     schema["clientCredentialsScopes"] = client_credentials_scopes or []
     resources = await _resolve_registration_resources(
-        ctx, opts, (requested_resources or []) if source == "dynamic" else []
+        ctx, opts, requested_resources or [], dynamic=source == "dynamic"
     )
     created_at = _epoch_to_dt(iat)
 
@@ -862,7 +961,7 @@ async def persist_client_registration(
             {
                 link["resourceId"]
                 for link in await adapter.find_many(
-                    "oauthClientResource", [Where("clientId", client_id)]
+                    "oauthClientResource", [Where("clientId", client_id)], limit=NO_LIMIT
                 )
             }
             if resources
@@ -915,11 +1014,22 @@ async def create_client_endpoint(ctx: Ctx, opts: Any, *, admin: bool = False) ->
     )
     if client_credentials_scopes:
         await assert_client_privileges(ctx, session, opts, "configure-client-credentials-scopes")
+    # TS register.ts:1273 (38f3bb34a): only the admin variant links resources.
+    requested_resources = body.pop("resources", None) if admin else None
+    if requested_resources is not None:
+        if not isinstance(requested_resources, list):
+            raise OAuthError(400, "invalid_request", "resources must be a array")
+        for index, identifier in enumerate(requested_resources):
+            if issue := resource_uri_issue(identifier):
+                raise OAuthError(400, "invalid_request", f"resources.{index}: {issue}")
+        for identifier in dict.fromkeys(requested_resources):
+            await assert_resource_privileges(ctx, session, opts, "link", str(identifier))
     response = await persist_client_registration(
         ctx,
         opts,
         metadata=body,
         source="managed",
+        requested_resources=requested_resources,
         user_id=None if reference_id else session["session"]["userId"],
         reference_id=reference_id,
         client_credentials_scopes=client_credentials_scopes,
@@ -948,8 +1058,23 @@ async def register_endpoint(ctx: Ctx, opts: Any) -> AuthResponse:
         return AuthResponse(
             status=401,
             body={"error_description": "Authentication required for client registration"},
-            headers=[("WWW-Authenticate", "Bearer"), *NO_STORE_HEADERS],
+            headers=[*challenge_headers("Bearer"), *NO_STORE_HEADERS],
         )
+    # TS register.ts:343 (906c32f4b): RFC 7591 §3.2.1 lets the server replace requested
+    # metadata, so register the supported grants instead of refusing the request (MCP
+    # connectors send one grant union to every server).
+    requested_grants = body.get("grant_types")
+    if requested_grants:
+        supported = set(get_supported_grant_types(opts))
+        kept = [g for g in requested_grants if g in supported]
+        if not kept:
+            raise _invalid_metadata(
+                f"no mutually supported grant_type among {', '.join(requested_grants)}"
+            )
+        body["grant_types"] = kept
+        if "authorization_code" in requested_grants and "authorization_code" not in kept:
+            # ``code`` goes with authorization_code; the defaults derive it from the grants.
+            body.pop("response_types", None)
     anonymous = not session and token_authorization is None
     if anonymous and "client_credentials" in (body.get("grant_types") or []):
         raise _invalid_metadata("client_credentials grant requires authenticated registration")

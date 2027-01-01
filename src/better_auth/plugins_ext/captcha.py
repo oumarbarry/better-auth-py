@@ -24,7 +24,7 @@ from typing import Any
 import httpx
 
 from ..ip import get_request_ip
-from ..origin import _wildcard_to_regex
+from ..origin import wildcard_match
 from ..plugins import Plugin
 from ..types import AuthResponse, Ctx
 
@@ -64,7 +64,7 @@ def _normalize_path(path: str) -> str:
 def _endpoint_matches(endpoint: str, pathname: str) -> bool:
     """Full-path rule: exact, or a ``*``/``**`` wildcard (TS v1.7.6 index.ts:51-55)."""
     if "*" in endpoint:
-        return bool(_wildcard_to_regex(endpoint).match(pathname))
+        return bool(wildcard_match(endpoint, pathname))
     return endpoint == pathname
 
 

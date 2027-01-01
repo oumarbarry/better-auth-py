@@ -253,6 +253,19 @@ def filter_output_fields(row: dict[str, Any], fields: dict[str, Field]) -> dict[
     return {key: value for key, value in row.items() if key not in hidden}
 
 
+def assert_queryable_field(fields: dict[str, Field], field: str | None) -> None:
+    """Refuse a caller-chosen filter or sort field marked ``returned: false``, by key or
+    column name: matching on it would leak the value it hides (TS 0a9f6389f
+    db/query-field.ts ``assertQueryableField``)."""
+    from .types import APIError
+
+    if not field or field in ("id", "_id"):
+        return
+    spec = fields.get(field) or next((f for f in fields.values() if f.field_name == field), None)
+    if spec is not None and not spec.returned:
+        raise APIError(400, "FIELD_NOT_ALLOWED", "Field is not allowed for filtering or sorting")
+
+
 def parse_input_data(
     data: dict[str, Any], fields: dict[str, Field], action: str = "create"
 ) -> dict[str, Any]:

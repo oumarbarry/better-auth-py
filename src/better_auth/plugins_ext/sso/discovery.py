@@ -19,7 +19,10 @@ Security posture ported verbatim:
     (trailing slash normalized).
 
 ``is_trusted_origin`` here is the plugin caller's ``trustedOrigins`` matcher
-(``auth.is_trusted_url``), matching TS ``ctx.context.isTrustedOrigin``.
+(``auth.is_trusted_url``), matching TS ``ctx.context.isTrustedOrigin``. The SSO routes
+pass the narrower ``auth.is_configured_origin`` wherever trust lets a request reach a
+private host or skip the DNS check: only an origin written exactly in the configuration
+may do that, not a wildcard or a callable's per-request answer (TS 62671c175).
 """
 
 from __future__ import annotations
@@ -353,13 +356,10 @@ async def fetch_discovery_document(
     return data
 
 
-def _strip_trailing_slash(value: str) -> str:
-    return value[:-1] if value.endswith("/") else value
-
-
 def validate_discovery_document(doc: dict[str, Any], configured_issuer: str) -> None:
-    """Require all REQUIRED_DISCOVERY_FIELDS + an exact issuer match (trailing slash
-    normalized) (discovery.ts ``validateDiscoveryDocument``)."""
+    """Require all REQUIRED_DISCOVERY_FIELDS + an exact issuer match, trailing slash
+    included (discovery.ts ``validateDiscoveryDocument``, 61f64f46a): the id token
+    ``iss`` check compares exactly, so a looser match here fails every sign-in later."""
     missing = [f for f in REQUIRED_DISCOVERY_FIELDS if not doc.get(f)]
     if missing:
         raise DiscoveryError(
@@ -367,7 +367,7 @@ def validate_discovery_document(doc: dict[str, Any], configured_issuer: str) -> 
             f"Discovery document is missing required fields: {', '.join(missing)}",
             {"missingFields": missing},
         )
-    if _strip_trailing_slash(doc["issuer"]) != _strip_trailing_slash(configured_issuer):
+    if doc["issuer"] != configured_issuer:
         raise DiscoveryError(
             "issuer_mismatch",
             f'Discovered issuer "{doc["issuer"]}" does not match configured issuer '
@@ -443,16 +443,21 @@ async def discover_oidc_config(
     existing_config: dict[str, Any] | None = None,
     discovery_endpoint: str | None = None,
     timeout: float = DEFAULT_DISCOVERY_TIMEOUT,
+    is_configured_origin: IsTrustedOrigin | None = None,
 ) -> HydratedOIDCConfig:
     """Discover + hydrate OIDC config from an issuer (existing values win). Raises
-    DiscoveryError on any failure (discovery.ts ``discoverOIDCConfig``)."""
+    DiscoveryError on any failure (discovery.ts ``discoverOIDCConfig``).
+
+    ``is_configured_origin`` (``auth.is_configured_origin``) is the narrower matcher
+    that may let the fetch reach a private host and skip the DNS check (TS 62671c175);
+    unset, ``is_trusted_origin`` plays both roles."""
     existing = existing_config or {}
     discovery_url = (
         discovery_endpoint or existing.get("discoveryEndpoint") or compute_discovery_url(issuer)
     )
     validate_discovery_url(discovery_url, is_trusted_origin)
     doc = await fetch_discovery_document(
-        http, discovery_url, timeout, is_trusted_origin=is_trusted_origin
+        http, discovery_url, timeout, is_trusted_origin=is_configured_origin or is_trusted_origin
     )
     validate_discovery_document(doc, issuer)
     normalized = normalize_discovery_urls(doc, issuer, is_trusted_origin)
@@ -478,13 +483,20 @@ async def ensure_runtime_discovery(
     is_trusted_origin: IsTrustedOrigin,
     http: httpx.AsyncClient,
     resolve_host: ResolveHost | None = None,
+    is_configured_origin: IsTrustedOrigin | None = None,
 ) -> dict[str, Any]:
     """Runtime hydration for legacy/partial provider rows (Wave C sign-in/callback).
-    Re-runs discovery when endpoints are missing, then runs the DNS resolve-check."""
+    Re-runs discovery when endpoints are missing, then runs the DNS resolve-check.
+    ``is_configured_origin`` as in :func:`discover_oidc_config`."""
     resolved = dict(config)
+    private_ok = is_configured_origin or is_trusted_origin
     if needs_runtime_discovery(config):
         hydrated = await discover_oidc_config(
-            issuer=issuer, existing_config=config, is_trusted_origin=is_trusted_origin, http=http
+            issuer=issuer,
+            existing_config=config,
+            is_trusted_origin=is_trusted_origin,
+            is_configured_origin=private_ok,
+            http=http,
         )
         resolved.update(
             authorizationEndpoint=hydrated.authorization_endpoint,
@@ -493,5 +505,5 @@ async def ensure_runtime_discovery(
             userInfoEndpoint=hydrated.user_info_endpoint,
             jwksEndpoint=hydrated.jwks_endpoint,
         )
-    await assert_server_fetched_oidc_endpoints_allowed(resolved, is_trusted_origin, resolve_host)
+    await assert_server_fetched_oidc_endpoints_allowed(resolved, private_ok, resolve_host)
     return resolved

@@ -21,6 +21,7 @@ import inspect
 import json
 import logging
 import unicodedata
+import uuid
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -28,7 +29,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 from weakref import WeakValueDictionary
 
-from .adapters.base import BaseAdapter, Where
+from .adapters.base import NO_LIMIT, BaseAdapter, Where
 from .crypto import b64url_encode_nopad, default_key_hasher, generate_id
 from .oauth.validate_user_info import assert_valid_user_info, assert_valid_user_info_source
 from .secondary_storage import SecondaryStorage
@@ -36,8 +37,11 @@ from .types import APIError, BetterAuthError
 
 logger = logging.getLogger("better_auth")
 
+#: one queued after-commit run, with TS's ``handled`` flag (queued with ``onError``)
+AfterCommit = tuple[Callable[[], Awaitable[None]], bool]
+
 #: ``(owner, after-hooks waiting for the commit)`` of the transaction in progress
-_AFTER_QUEUE: ContextVar[tuple[object, list[Callable[[], Awaitable[None]]]] | None] = ContextVar(
+_AFTER_QUEUE: ContextVar[tuple[object, list[AfterCommit]] | None] = ContextVar(
     "_AFTER_QUEUE", default=None
 )
 
@@ -45,8 +49,23 @@ DAY = 60 * 60 * 24
 
 # TS v1.7.6 db/revoke-unproven-account-access.ts:5-7 (milliseconds there).
 _CLEANUP_LOCK_EXPIRES_S = 5.0
+#: plugin rows that let their holder in without the email, with their owner column, in
+#: delete order (an access token references its refresh token). Ours: TS strips only
+#: accounts and sessions when an email proof promotes an unverified user. The two-factor
+#: plugin adds its own table at init (maintainer decision 29/12).
+#: ponytail: default table names only; a renamed apikey table is not stripped.
+_UNPROVEN_CREDENTIALS = (
+    ("passkey", "userId"),
+    ("walletAddress", "userId"),
+    ("apikey", "referenceId"),
+    ("oauthAccessToken", "userId"),
+    ("oauthRefreshToken", "userId"),
+    ("oauthConsent", "userId"),
+    ("deviceCode", "userId"),
+)
 _CLEANUP_LOCK_WAIT_S = 2.0
 _CLEANUP_LOCK_POLL_S = 0.25
+_ACCOUNT_KEY_SCAN_LIMIT = 1000  # TS exact-match.ts: 10 pages of 100
 
 # Warn at most once when a single-use value is consumed without getAndDelete.
 _warned_non_atomic_consume = False
@@ -79,6 +98,45 @@ def _nfc(value: str) -> str:
 
 def _ttl_seconds(expires_ms: float, now_ms: float) -> int:
     return max(int((expires_ms - now_ms) // 1000), 0)
+
+
+def _deterministic_id_candidates(digest: bytes, generate_id: Any) -> tuple[str, str | None]:
+    """The ids a derived row may live under, in the order to try (TS
+    get-id-field.ts ``encodeDeterministicId``, and the reverted 9f92fda76
+    ``encodeDeterministicIdCandidates``): a uuid-shaped id when ids are uuids, else
+    base64url of the digest, then its first 36 characters for varchar(36) columns."""
+    if generate_id == "uuid":
+        b = bytearray(digest[:16])
+        b[6] = (b[6] & 0x0F) | 0x50
+        b[8] = (b[8] & 0x3F) | 0x80
+        return str(uuid.UUID(bytes=bytes(b))), None
+    full = b64url_encode_nopad(digest)
+    # a serial id column never holds a derived id
+    return full, (full[:36] if len(full) > 36 and generate_id != "serial" else None)
+
+
+_VALUE_TOO_LONG = {"1406", "2628", "8152", "22001"}  # MySQL, SQL Server x2, SQLSTATE
+
+
+def _is_value_too_long(error: BaseException) -> bool:
+    """Whether a write failed because a value is longer than its column (TS
+    core/db/errors.ts ``isValueTooLong``, reverted 9f92fda76). Follows SQLAlchemy's
+    ``.orig`` and the exception chain."""
+    seen: set[int] = set()
+    todo: list[Any] = [error]
+    while todo:
+        err = todo.pop()
+        if err is None or id(err) in seen:
+            continue
+        seen.add(id(err))
+        codes = [getattr(err, a, None) for a in ("pgcode", "sqlstate", "code", "errno")]
+        args = getattr(err, "args", ())
+        if args:
+            codes.append(args[0])
+        if any(str(c) in _VALUE_TOO_LONG for c in codes if c is not None):
+            return True
+        todo += [getattr(err, "orig", None), err.__cause__, err.__context__]
+    return False
 
 
 async def _maybe_await(value: Any) -> Any:
@@ -222,14 +280,12 @@ class VerificationOptions:
     """``options.verification`` (TS init-options.ts:1193). ``store_identifier`` is
     ``"plain"``/``"hashed"``/``{"hash": fn}`` or ``{"default": ..., "overrides": {prefix: ...}}``;
     ``store_in_database`` keeps the DB copy alongside a configured secondary store.
-
-    ponytail: no ``disable_cleanup`` field — this port's ``find_verification_value``
-    never ran the expired-row sweep that TS's ``disableCleanup`` toggles, so there is
-    nothing to disable. Add it here (and the sweep in find) together if that lands.
+    ``disable_cleanup`` stops ``find_verification_value`` from deleting expired rows.
     """
 
     store_identifier: Any = None
     store_in_database: bool = False
+    disable_cleanup: bool = False
 
 
 class InternalAdapter:
@@ -245,6 +301,7 @@ class InternalAdapter:
         verification_store_identifier: Any = None,
         verification_store_in_database: bool = False,
         validate_user_info: Callable[..., Any] | None = None,
+        verification_disable_cleanup: bool = False,
     ) -> None:
         self.adapter = adapter
         #: ``options.user.validateUserInfo``: when set, ``create_user`` gates on it
@@ -263,6 +320,14 @@ class InternalAdapter:
         #: ``options.verification.storeInDatabase`` — keep the DB copy even when a
         #: secondary store is configured (default: secondary-only).
         self.verification_store_in_database = verification_store_in_database
+        #: ``options.verification.disableCleanup``
+        self.verification_disable_cleanup = verification_disable_cleanup
+        #: when the next expired-verification sweep may run (epoch ms), shared with
+        #: transaction copies (TS ``nextVerificationCleanupAt``, b77e78341)
+        self._verification_cleanup = {"next": 0.0}
+        #: ``(model, owner column)`` rows :meth:`_strip_unproven_access` deletes; plugins
+        #: with a configurable table name append theirs in ``init``
+        self.unproven_credentials: list[tuple[str, str]] = list(_UNPROVEN_CREDENTIALS)
         #: names this adapter (and its transaction copies) in ``_AFTER_QUEUE``
         self._queue_owner: object = self
         #: per-identifier locks serializing consume_verification_value (TS consume lock);
@@ -270,7 +335,7 @@ class InternalAdapter:
         self._consume_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
     @property
-    def _after_queue(self) -> list[Callable[[], Awaitable[None]]] | None:
+    def _after_queue(self) -> list[AfterCommit] | None:
         """Non-None while the current request is inside :meth:`transaction`: after-hooks
         wait for the commit. Context-local, since requests run side by side."""
         current = _AFTER_QUEUE.get()
@@ -303,6 +368,18 @@ class InternalAdapter:
                 actual = {**actual, **result["data"]}
         return actual, False
 
+    async def _after_commit(
+        self, run: Callable[[], Awaitable[None]], *, handled: bool = False
+    ) -> None:
+        """TS ``queueAfterTransactionHook``: ``run`` once the transaction commits, or
+        now outside one. ``handled`` work (TS ``onError``) still runs after an earlier
+        queued hook failed."""
+        queue = self._after_queue
+        if queue is not None:
+            queue.append((run, handled))
+        else:
+            await run()
+
     async def _queue_after(self, model: str, op: str, payload: Any, ctx: Any) -> None:
         fns = self._hook(model, op, "after")
         if not fns:
@@ -312,10 +389,7 @@ class InternalAdapter:
             for fn in fns:
                 await _call_hook(fn, payload, ctx)
 
-        if self._after_queue is not None:
-            self._after_queue.append(run)
-        else:
-            await run()
+        await self._after_commit(run)
 
     async def _create(
         self,
@@ -347,9 +421,15 @@ class InternalAdapter:
         *,
         custom_fn: CustomFn | None,
         ctx: Any = None,
+        on_write: Callable[[dict[str, Any]], bool] | None = None,
+        on_updated: Callable[[dict[str, Any]], Awaitable[Any]] | None = None,
     ) -> dict[str, Any] | None:
+        """``on_updated`` runs after a successful update, before the after hooks (TS
+        with-hooks.ts ``onUpdated``, fcd3cbf4a)."""
         data, aborted = await self._run_before(model, "update", data, ctx)
-        if aborted:
+        # ``on_write`` sees the payload once every before-hook passed (TS ``validateWrite``)
+        # and can still call the write off by returning False
+        if aborted or (on_write is not None and not on_write(data)):
             return None
         custom_result = None
         if custom_fn and custom_fn.get("fn"):
@@ -358,11 +438,31 @@ class InternalAdapter:
             updated = await self.adapter.update(model, where, data)
         else:
             updated = custom_result
+        if updated is None:  # TS fcd3cbf4a: nothing matched, no record for the after hooks
+            return None
+        # the update happened, so the after hooks are queued even when on_updated fails;
+        # its error is raised once they are
+        failure: Exception | None = None
+        if on_updated is not None:
+            try:
+                await on_updated(updated)
+            except Exception as exc:
+                failure = exc
         await self._queue_after(model, "update", updated, ctx)
+        if failure is not None:
+            raise failure
         return updated
 
-    async def _delete(self, model: str, where: list[Where], ctx: Any = None) -> bool:
-        """True when a row was found and deleted (TS ``deleteWithHooks`` non-null)."""
+    async def _delete(
+        self,
+        model: str,
+        where: list[Where],
+        ctx: Any = None,
+        on_deleted: Callable[[], Awaitable[None]] | None = None,
+    ) -> bool:
+        """True when a row was found and deleted (TS ``deleteWithHooks`` non-null).
+        ``on_deleted`` runs once the row is gone, before the after hooks, which can
+        raise (TS 47a77c0fd custom ``fn``)."""
         entity = None
         try:
             rows = await self.adapter.find_many(model, where, limit=1)
@@ -374,12 +474,21 @@ class InternalAdapter:
             if aborted:
                 return False
         await self.adapter.delete(model, where)
+        if entity is not None and on_deleted is not None:
+            await on_deleted()
         if entity is not None:
             await self._queue_after(model, "delete", entity, ctx)
         return entity is not None
 
-    async def _delete_many(self, model: str, where: list[Where], ctx: Any = None) -> int | None:
-        """Rows deleted, or None when a before-hook aborted (TS ``deleteManyWithHooks``)."""
+    async def _delete_many(
+        self,
+        model: str,
+        where: list[Where],
+        ctx: Any = None,
+        on_deleted: Callable[[], Awaitable[None]] | None = None,
+    ) -> int | None:
+        """Rows deleted, or None when a before-hook aborted (TS ``deleteManyWithHooks``).
+        ``on_deleted`` runs once the rows are gone, before the after hooks."""
         try:
             # every row: the default page of 100 would leave the others without their hooks
             entities = await self.adapter.find_many(model, where, limit=2**31 - 1)
@@ -390,6 +499,8 @@ class InternalAdapter:
             if aborted:
                 return None
         deleted = await self.adapter.delete_many(model, where)
+        if on_deleted is not None:
+            await on_deleted()
         for entity in entities:
             await self._queue_after(model, "delete", entity, ctx)
         return deleted
@@ -408,9 +519,15 @@ class InternalAdapter:
         )
 
     async def update(
-        self, model: str, where: list[Where], data: dict[str, Any], *, ctx: Any = None
+        self,
+        model: str,
+        where: list[Where],
+        data: dict[str, Any],
+        *,
+        ctx: Any = None,
+        on_write: Callable[[dict[str, Any]], bool] | None = None,
     ) -> dict[str, Any] | None:
-        return await self._update(model, where, data, custom_fn=None, ctx=ctx)
+        return await self._update(model, where, data, custom_fn=None, ctx=ctx, on_write=on_write)
 
     async def delete_one(self, model: str, where: list[Where], *, ctx: Any = None) -> None:
         await self._delete(model, where, ctx)
@@ -421,7 +538,7 @@ class InternalAdapter:
     async def transaction(self, callback: Callable[[InternalAdapter], Awaitable[Any]]) -> Any:
         """Run ``callback`` in a DB transaction, flushing after-hooks once it commits."""
         outermost = self._after_queue is None
-        queue: list[Callable[[], Awaitable[None]]] = []
+        queue: list[AfterCommit] = []
 
         async def _cb(tx_adapter: BaseAdapter) -> Any:
             tx = InternalAdapter(
@@ -433,9 +550,12 @@ class InternalAdapter:
                 sessions_in_secondary_storage=self._session_storage is not None,
                 verification_store_identifier=self.verification_store_identifier,
                 verification_store_in_database=self.verification_store_in_database,
+                verification_disable_cleanup=self.verification_disable_cleanup,
             )
+            tx._verification_cleanup = self._verification_cleanup
             tx.hooks = self.hooks
             tx.validate_user_info = self.validate_user_info
+            tx.unproven_credentials = self.unproven_credentials
             tx._queue_owner = self._queue_owner
             return await callback(tx)
 
@@ -446,8 +566,23 @@ class InternalAdapter:
             result = await self.adapter.transaction(_cb)
         finally:
             _AFTER_QUEUE.reset(token)
-        for run in queue:
-            await run()
+        # TS transaction.ts runPendingHooks (47a77c0fd, 55513e853): a failed hook skips
+        # later unhandled ones, handled ones still run; the first failure is raised and
+        # the later ones logged.
+        failures: list[Exception] = []
+        skip_unhandled = False
+        for run, handled in queue:
+            if skip_unhandled and not handled:
+                continue
+            try:
+                await run()
+            except Exception as exc:
+                failures.append(exc)
+                skip_unhandled = skip_unhandled or not handled
+        for failure in failures[1:]:
+            logger.error("Failed to run an after-commit hook", exc_info=failure)
+        if failures:
+            raise failures[0]
         return result
 
     # --- user --------------------------------------------------------------------------
@@ -493,13 +628,18 @@ class InternalAdapter:
         return user
 
     async def reset_credential_password(
-        self, user_id: str, password_hash: str, revoke: bool
-    ) -> None:
+        self, user_id: str, password_hash: str, revoke: bool, *, verify_email: bool = False
+    ) -> dict[str, Any] | None:
         """Set the credential password after a reset (TS v1.7.30 utils/password.ts
         ``resetCredentialPassword``). One transaction, sessions first: a failure never
-        leaves a new password next to sessions that should be gone."""
+        leaves a new password next to sessions that should be gone.
 
-        async def write(tx: InternalAdapter) -> None:
+        ``verify_email`` is for a reset that proved the inbox of an unverified user: the
+        same transaction strips the access it accrued before (see
+        :meth:`_strip_unproven_access`, keeping the credential just set) and returns the
+        updated user. TS 9488e7acc only flips ``emailVerified`` on the OTP reset."""
+
+        async def write(tx: InternalAdapter) -> dict[str, Any] | None:
             if revoke:
                 await tx.delete_user_sessions(user_id)
             account = await tx.adapter.find_one(
@@ -511,7 +651,7 @@ class InternalAdapter:
                 ],
             )
             if account is None:
-                await tx.create_account(
+                created = await tx.create_account(
                     {
                         "userId": user_id,
                         "providerId": "credential",
@@ -519,15 +659,49 @@ class InternalAdapter:
                         "password": password_hash,
                     }
                 )
+                if created is None:  # a vetoed account rolls the reset back (TS 956eb2f14)
+                    raise APIError(400, "FAILED_TO_UPDATE_USER", "Failed to update user")
             else:
                 await tx.update_account(
                     account["id"], {"password": password_hash, "updatedAt": _now()}
                 )
+            if verify_email:
+                return await tx._strip_unproven_access(user_id, keep_credential=True)
+            return None
 
-        await self.transaction(write)
+        return await self.transaction(write)
 
-    async def update_user(self, user_id: str, data: dict[str, Any]) -> dict[str, Any] | None:
-        return await self._update("user", [Where("id", user_id)], data, custom_fn=None)
+    async def _strip_unproven_access(
+        self, user_id: str, *, keep_credential: bool = False
+    ) -> dict[str, Any] | None:
+        """Remove what an unverified user accrued before control of its email was proven,
+        then mark the email verified and return the user. Accounts and sessions as TS
+        ``revokeUnprovenAccountAccess`` does; plugin credentials and grants too (passkeys,
+        SIWE wallets, API keys, OAuth provider tokens and consents, device codes, a second
+        factor) and a phone number bound before the proof, which TS keeps.
+        ``keep_credential`` spares the credential account a password reset has just
+        written."""
+        for account in await self.adapter.find_many(
+            "account", [Where("userId", user_id)], limit=NO_LIMIT
+        ):
+            if not (keep_credential and account.get("providerId") == "credential"):
+                await self.delete_account(account["id"])
+        schema = self.adapter.schema
+        for model, owner in self.unproven_credentials:
+            if model in schema:
+                await self._delete_many(model, [Where(owner, user_id)])
+        await self.delete_user_sessions(user_id)
+        changes: dict[str, Any] = {"emailVerified": True}
+        if "phoneNumber" in schema.get("user", {}):  # a phone signs in by itself
+            changes |= {"phoneNumber": None, "phoneNumberVerified": False}
+        if "twoFactorEnabled" in schema.get("user", {}):  # its rows went above
+            changes["twoFactorEnabled"] = False
+        return await self.update_user(user_id, changes)
+
+    async def update_user(
+        self, user_id: str, data: dict[str, Any], *, ctx: Any = None
+    ) -> dict[str, Any] | None:
+        return await self._update("user", [Where("id", user_id)], data, custom_fn=None, ctx=ctx)
 
     async def delete_user(self, user_id: str, *, ctx: Any = None) -> None:
         # TS a03e4c186 + fd49908b4 (db/internal-adapter.ts:427-463, v1.7.6): deleting a
@@ -542,9 +716,13 @@ class InternalAdapter:
         if self._database_stores_sessions:
             await self._delete_many("session", [Where("userId", user_id)], ctx)
         await self._delete_many("account", [Where("userId", user_id)], ctx)
-        if await self._delete("user", [Where("id", user_id)], ctx):
-            await self._queue_cached_session_deletion(user_id, references)
-        elif await self.adapter.find_one("user", [Where("id", user_id)]) is not None:
+
+        async def revoke() -> None:
+            await self._revoke_cached_sessions(user_id, references)
+
+        # TS 47a77c0fd: revoke before the user delete.after hooks, which can raise
+        deleted = await self._delete("user", [Where("id", user_id)], ctx, on_deleted=revoke)
+        if not deleted and await self.adapter.find_one("user", [Where("id", user_id)]) is not None:
             raise _DeleteVetoedError  # roll back: the user keeps a way to sign in
 
     async def list_users(
@@ -583,21 +761,32 @@ class InternalAdapter:
         await self._delete("account", [Where("id", account_id)])
 
     async def find_account_by_key(self, provider_id: str, account_id: str) -> dict[str, Any] | None:
-        """The account for the exact ``(providerId, accountId)`` key (TS v1.7.6
-        ``findAccountByKey``, db/internal-adapter.ts:1192). Duplicate rows for one key
-        raise instead of picking one: the owner would be ambiguous."""
+        """The account for the exact ``(providerId, accountId)`` key (TS
+        ``findExactAccountByKey``, db/exact-match.ts, 18568e223). A case or accent
+        insensitive collation also returns look-alikes such as ``VICTIM`` for
+        ``victim``, so the rows are compared again here. Duplicate rows for one key
+        raise instead of picking one: the owner would be ambiguous.
+
+        ponytail: one query capped at 1000 candidates, failing closed past it; TS pages
+        by id up to the same cap. Page too if a provider ever needs more look-alikes."""
         rows = await self.adapter.find_many(
             "account",
             [Where("providerId", provider_id), Where("accountId", account_id)],
-            limit=2,
+            limit=_ACCOUNT_KEY_SCAN_LIMIT + 1,
         )
-        if len(rows) > 1:
+        if len(rows) > _ACCOUNT_KEY_SCAN_LIMIT:
+            raise BetterAuthError(
+                "Exceeded candidate account scan limit while resolving account key for "
+                f"provider {json.dumps(provider_id)}."
+            )
+        exact = [r for r in rows if r["providerId"] == provider_id and r["accountId"] == account_id]
+        if len(exact) > 1:
             raise BetterAuthError(
                 "Multiple accounts match the same accountId for provider "
                 f"{json.dumps(provider_id)}. Resolve duplicate account identities "
                 "before continuing."
             )
-        return rows[0] if rows else None
+        return exact[0] if exact else None
 
     async def find_account_owner_by_key(
         self, provider_id: str, account_id: str
@@ -608,7 +797,8 @@ class InternalAdapter:
         account = await self.find_account_by_key(provider_id, account_id)
         if account is None:
             return None
-        return account, await self.adapter.find_one("user", [Where("id", account["userId"])])
+        user = await self.adapter.find_one("user", [Where("id", account["userId"])])
+        return account, user if user is not None and user["id"] == account["userId"] else None
 
     async def update_password(self, user_id: str, password: str) -> None:
         """Set the password on a user's credential account (TS
@@ -702,7 +892,22 @@ class InternalAdapter:
                 sort_by={"field": "createdAt", "direction": "desc"},
                 limit=1,
             )
-        return rows[0] if rows else None
+        found = rows[0] if rows else None
+        if self.verification_disable_cleanup:
+            return found
+        # TS b77e78341 findVerificationValue: sweep expired rows at most once a minute
+        # (readers check expiresAt themselves); in between, a found expired row takes
+        # every expired row of its identifier with it.
+        now_ms = _now_ms()
+        expired = Where("expiresAt", _now(), "lt")
+        if now_ms >= self._verification_cleanup["next"]:
+            self._verification_cleanup["next"] = now_ms + 60_000
+            await self._delete_many("verification", [expired])
+        elif found and _expires_ms(found["expiresAt"]) < now_ms:
+            await self._delete_many(
+                "verification", [Where("identifier", found["identifier"]), expired]
+            )
+        return found
 
     async def delete_verification_value(self, verification_id: str) -> None:
         await self._delete("verification", [Where("id", verification_id)])
@@ -818,31 +1023,33 @@ class InternalAdapter:
     async def update_verification_by_identifier(
         self, identifier: str, data: dict[str, Any]
     ) -> dict[str, Any] | None:
-        """TS ``updateVerificationByIdentifier`` (db/internal-adapter.ts:1498) — used by
-        email-otp to bump the attempts counter."""
+        """TS ``updateVerificationByIdentifier`` (db/internal-adapter.ts, fcd3cbf4a): the
+        updated value, or None when a ``verification.update.before`` hook vetoed it (no
+        store changed) or nothing is stored for ``identifier``."""
         _, stored = await self._stored_identifier(identifier)
-        if self.secondary_storage:
-            cached = await self.secondary_storage.get(f"verification:{stored}")
-            if cached:
-                parsed = _safe_json(cached)
-                if parsed:
-                    updated = {**parsed, **data}
-                    ttl = _ttl_seconds(
-                        _expires_ms(updated.get("expiresAt") or parsed.get("expiresAt")),
-                        _now_ms(),
-                    )
-                    if ttl > 0:
-                        await self.secondary_storage.set(
-                            f"verification:{stored}", _dumps(updated), ttl
-                        )
-                    if not self.verification_store_in_database:
-                        return _parse_dates(updated)
+        key = f"verification:{stored}"
+        ss = self.secondary_storage
 
-        if not self.secondary_storage or self.verification_store_in_database:
-            return await self._update(
-                "verification", [Where("identifier", stored)], data, custom_fn=None
-            )
-        return data
+        async def write_cache(update: dict[str, Any]) -> dict[str, Any] | None:
+            cached = await ss.get(key) if ss else None
+            parsed = _safe_json(cached) if cached else None
+            if not ss or not parsed:
+                return None
+            updated = {**parsed, **update}
+            expires = updated.get("expiresAt") or parsed.get("expiresAt")
+            ttl = _ttl_seconds(_expires_ms(expires), _now_ms())
+            if ttl > 0:
+                await ss.set(key, _dumps(updated), ttl)
+            return _parse_dates(updated)
+
+        where = [Where("identifier", stored)]
+        if ss and not self.verification_store_in_database:
+            custom = {"fn": write_cache, "execute_main_fn": False}
+            return await self._update("verification", where, data, custom_fn=custom)
+        # the database decides whether the update happened; the cached copy follows it
+        return await self._update(
+            "verification", where, data, custom_fn=None, on_updated=write_cache if ss else None
+        )
 
     async def delete_verification_by_identifier(self, identifier: str) -> None:
         """TS ``deleteVerificationByIdentifier`` (db/internal-adapter.ts:1207) — clears
@@ -862,11 +1069,12 @@ class InternalAdapter:
 
         The id is base64url(SHA-256("reserve:" + identifier)) without padding, so the
         primary key is the gate. A create error is confirmed as a duplicate by re-reading
-        the row. The memory adapter does not enforce primary keys, so there the
-        reservation is best-effort (same as TS).
+        the row. The memory adapter refuses a duplicate id too, so reservations hold
+        there (TS's memory adapter does not, so TS is best-effort there).
         """
-        reservation_id = b64url_encode_nopad(
-            hashlib.sha256(("reserve:" + identifier).encode()).digest()
+        full_id, short_id = _deterministic_id_candidates(
+            hashlib.sha256(("reserve:" + identifier).encode()).digest(),
+            getattr(getattr(self.adapter, "advanced", None), "generate_id", True),
         )
         _, stored = await self._stored_identifier(identifier)
         if self.secondary_storage and not self.verification_store_in_database:
@@ -876,11 +1084,12 @@ class InternalAdapter:
                 "verification values."
             )
         now = _now()
-        try:
+
+        async def create_marker(row_id: str) -> None:
             await self.adapter.create(
                 "verification",
                 {
-                    "id": reservation_id,
+                    "id": row_id,
                     "identifier": stored,
                     "value": value,
                     "expiresAt": expires_at,
@@ -889,10 +1098,36 @@ class InternalAdapter:
                 },
                 force_allow_id=True,
             )
-        except Exception:
-            if await self.adapter.find_one("verification", [Where("id", reservation_id)]):
-                return False
-            raise
+
+        async def marker_exists(row_id: str | None) -> bool:
+            return bool(row_id) and bool(
+                await self.adapter.find_one("verification", [Where("id", row_id)])
+            )
+
+        # TS 9f92fda76 (reverted upstream, so v1.7.32 still fails on MySQL): the full id
+        # is 43 characters and a varchar(36) id column (MySQL, SQL Server) refuses it.
+        # Such a column falls back to the first 36 characters; every other database
+        # keeps the full id, so markers still collide with rows earlier releases wrote.
+        if await marker_exists(short_id):
+            return False
+        reservation_id = full_id
+        try:
+            await create_marker(full_id)
+        except Exception as error:
+            if short_id and _is_value_too_long(error):
+                reservation_id = short_id
+                try:
+                    await create_marker(short_id)
+                except Exception:
+                    if await marker_exists(short_id):
+                        return False
+                    raise
+            else:
+                # a create error is ambiguous across adapters: confirm the duplicate
+                # by re-reading (non-strict MySQL truncates to the short id)
+                if await marker_exists(full_id) or await marker_exists(short_id):
+                    return False
+                raise
         if self.secondary_storage:
             ttl = _ttl_seconds(_dt_ms(expires_at), _now_ms())
             if ttl > 0:
@@ -937,10 +1172,7 @@ class InternalAdapter:
             user = await self.adapter.find_one("user", [Where("id", user_id)])
             if user is None or user.get("emailVerified"):
                 return user
-            for account in await self.adapter.find_many("account", [Where("userId", user_id)]):
-                await self.delete_account(account["id"])
-            await self.delete_user_sessions(user_id)
-            return await self.update_user(user_id, {"emailVerified": True})
+            return await self._strip_unproven_access(user_id)
         finally:
             with contextlib.suppress(Exception):
                 await self.delete_verification_by_identifier(lock)
@@ -983,7 +1215,7 @@ class InternalAdapter:
             "expiresAt": now + timedelta(seconds=expires_in),
             "userId": user_id,
             "token": generate_id(32),
-            "createdAt": now,
+            "createdAt": rest.get("createdAt") or now,  # TS 6b883aca5
             "updatedAt": now,
         }
         custom_fn: CustomFn | None = None
@@ -1076,7 +1308,7 @@ class InternalAdapter:
                     continue
                 sessions.append(_parse_dates(parsed["session"]))
             return sessions
-        return await self.adapter.find_many("session", [Where("userId", user_id)])
+        return await self.adapter.find_many("session", [Where("userId", user_id)], limit=NO_LIMIT)
 
     async def update_session(self, token: str, values: dict[str, Any]) -> dict[str, Any] | None:
         custom_fn: CustomFn | None = None
@@ -1182,8 +1414,18 @@ class InternalAdapter:
         if not self._database_stores_sessions:
             await self._queue_cached_session_deletion(user_id, references)
             return
-        if await self._delete_many("session", [Where("userId", user_id)]) is not None:
-            await self._queue_cached_session_deletion(user_id, references)
+
+        async def revoke() -> None:
+            await self._revoke_cached_sessions(user_id, references)
+
+        # TS 47a77c0fd deleteSessionRows: revoke before the delete.after hooks, which can raise
+        await self._delete_many("session", [Where("userId", user_id)], on_deleted=revoke)
+
+    async def _revoke_cached_sessions(self, user_id: str, references: list[dict[str, Any]]) -> None:
+        """TS ``revokeCachedUserSessions``: the captured sessions plus those listed now
+        (one created while the before hooks ran is missing from the first read)."""
+        current = await self._active_session_references(user_id)
+        await self._queue_cached_session_deletion(user_id, [*references, *current])
 
     async def _active_session_references(self, user_id: str) -> list[dict[str, Any]]:
         """TS ``getActiveSessionReferences`` (db/internal-adapter.ts:140-148)."""
@@ -1225,7 +1467,4 @@ class InternalAdapter:
             except Exception:
                 logger.exception("Failed to delete committed user sessions from secondary storage")
 
-        if self._after_queue is not None:
-            self._after_queue.append(run)
-        else:
-            await run()
+        await self._after_commit(run, handled=True)  # TS: queued with onError

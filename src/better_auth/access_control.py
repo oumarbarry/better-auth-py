@@ -19,7 +19,7 @@ static role) is layered on top elsewhere and is out of scope here.
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Any, Literal, TypeGuard
 
 #: resource -> allowed action strings.
 Statements = dict[str, list[str]]
@@ -35,6 +35,37 @@ class AccessControlError(Exception):
     """A per-resource request value is neither an action list nor an
     ``{actions, connector}`` object (TS ``BetterAuthError`` parity: ``access.ts``'s
     ``normalizeActionRequest`` throws ``"Invalid access control request"``)."""
+
+
+PERMISSION_SHAPE = "permission must map each resource to a list of actions"
+
+
+def is_permission_map(value: Any) -> TypeGuard[dict[str, list[str]]]:
+    """TS ``z.record(z.string(), z.array(z.string()))``: the shape of a role's stored
+    permission and of every permission sent in a request body."""
+    if not isinstance(value, dict):
+        return False
+    return all(
+        isinstance(k, str) and isinstance(v, list) and all(isinstance(a, str) for a in v)
+        for k, v in value.items()
+    )
+
+
+def is_permission_request(value: Any) -> bool:
+    """A permission check body: :func:`is_permission_map`, except a resource may also take
+    ``{"actions": [...], "connector": "OR"}`` as :meth:`Role.authorize` does (TS's HTTP
+    schema only takes the list; this port's routes have always taken both)."""
+    if not isinstance(value, dict):
+        return False
+
+    def actions_ok(actions: Any) -> bool:
+        return isinstance(actions, list) and all(isinstance(a, str) for a in actions)
+
+    return all(
+        isinstance(k, str)
+        and (actions_ok(v) or (isinstance(v, dict) and actions_ok(v.get("actions"))))
+        for k, v in value.items()
+    )
 
 
 def _unknown_resource_response(resource: str) -> AuthorizeResult:

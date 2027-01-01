@@ -90,7 +90,8 @@ def transform_input(
 ) -> dict[str, Any]:
     """Inject id (on create), apply defaults/onUpdate, and coerce values for storage."""
     fields = schema[model]
-    out: dict[str, Any] = dict(data)
+    # factory.ts:212 copies schema fields only: a key with no column never reaches storage
+    out: dict[str, Any] = {k: v for k, v in data.items() if k == "id" or k in fields}
 
     if action == "create" and "id" not in out:
         generated = resolve_generated_id(model, advanced)

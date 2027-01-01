@@ -73,13 +73,15 @@ async def request_domain_verification(plugin: SSOPlugin, ctx: Ctx) -> AuthRespon
         return AuthResponse(status=201, body={"domainVerificationToken": active["value"]})
 
     token = generate_random_string(24)
-    await ctx.internal.create_verification_value(
+    verification = await ctx.internal.create_verification_value(
         {
             "identifier": identifier,
             "value": token,
             "expiresAt": utcnow() + timedelta(days=7),
         }
     )
+    if verification is None:  # TS bde96d18d domain-verification.ts
+        raise APIError(500, "FAILED_TO_CREATE_VERIFICATION", "Unable to create verification")
     return AuthResponse(status=201, body={"domainVerificationToken": token})
 
 

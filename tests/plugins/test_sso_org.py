@@ -84,6 +84,15 @@ async def seed_org_provider(
     }
     if domain_verified is not None:
         row["domainVerified"] = domain_verified
+    # admission goes through the organization plugin, which needs the organization to exist
+    if (
+        organization_id
+        and "organization" in auth.adapter.schema
+        and not await auth.adapter.find_one("organization", [Where("id", organization_id)])
+    ):
+        await auth.adapter.create(
+            "organization", {"id": organization_id, "slug": organization_id, "name": "Org"}
+        )
     return await auth.adapter.create("ssoProvider", row)
 
 

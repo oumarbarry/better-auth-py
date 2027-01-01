@@ -21,6 +21,7 @@ from jwt.algorithms import RSAAlgorithm
 
 from better_auth import AccountLinking, AccountOptions, Google
 from better_auth.adapters.base import Where
+from better_auth.oauth.models import OAuthUserInfo
 from better_auth.plugins_ext.one_tap import OneTapPlugin
 from conftest import make_auth, make_client
 
@@ -530,3 +531,37 @@ async def test_plugin_disable_signup_false_does_not_re_enable_provider_signup():
         r = await call_one_tap(client, token)
         assert r.status_code == 401
         assert r.json()["message"] == "signup disabled"
+
+
+# --- the Google provider's own mapping applies (TS eaecb7229) --------------------------
+
+
+def _given_name_mapper(profile: dict[str, Any]) -> OAuthUserInfo:
+    return OAuthUserInfo(
+        id=profile["sub"],
+        email=profile["email"],
+        name=f"Mapped {profile['given_name']}",
+        image=None,
+        email_verified=profile.get("email_verified", False),
+        raw=profile,
+    )
+
+
+async def test_google_profile_mapper_applies_to_one_tap():
+    jwks, sign = _rsa_jwks_and_signer()
+    auth = one_tap_auth(jwks=jwks, google_kwargs={"profile_mapper": _given_name_mapper})
+    async with make_client(auth) as client:
+        r = await call_one_tap(client, sign(default_payload(given_name="Ada")))
+        assert r.status_code == 200, r.text
+        assert r.json()["user"]["name"] == "Mapped Ada"
+
+
+async def test_override_user_info_on_sign_in_applies_to_one_tap():
+    jwks, sign = _rsa_jwks_and_signer()
+    auth = one_tap_auth(jwks=jwks, google_kwargs={"override_user_info_on_sign_in": True})
+    async with make_client(auth) as client:
+        assert (await call_one_tap(client, sign(default_payload()))).status_code == 200
+        r = await call_one_tap(client, sign(default_payload(name="Renamed")))
+        assert r.status_code == 200, r.text
+        user = await auth.adapter.find_one("user", [Where("email", "one-tap-user@example.com")])
+        assert user["name"] == "Renamed"

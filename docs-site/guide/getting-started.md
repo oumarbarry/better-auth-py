@@ -2,7 +2,7 @@
 
 `better-auth-server` is a server-side Python port of
 [Better Auth](https://better-auth.com), at full parity with the TypeScript
-library **v1.7.6**. The PyPI package is `better-auth-server`; the import name
+library **v1.7.32**. The PyPI package is `better-auth-server`; the import name
 is `better_auth`.
 
 ## Install

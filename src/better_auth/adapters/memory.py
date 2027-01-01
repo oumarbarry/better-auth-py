@@ -55,13 +55,11 @@ def _eval(row: dict[str, Any], clause: Where) -> bool:
 
 
 def _matches(row: dict[str, Any], where: list[Where] | None) -> bool:
-    if not where:
-        return True
-    result = _eval(row, where[0])
-    for clause in where:
-        clause_result = _eval(row, clause)
-        result = result or clause_result if clause.connector == "OR" else result and clause_result
-    return result
+    # TS 5ba8bb2c3 memory-adapter.ts:334: (all AND clauses) AND (any OR clause)
+    ors = [c for c in where or [] if c.connector == "OR"]
+    return all(_eval(row, c) for c in where or [] if c.connector != "OR") and (
+        not ors or any(_eval(row, c) for c in ors)
+    )
 
 
 def _sort_key(value: Any) -> tuple[int, Any]:
@@ -85,6 +83,10 @@ class MemoryAdapter(BaseAdapter):
         force_allow_id: bool = False,
     ) -> dict[str, Any]:
         row = self._in(model, data, "create")
+        # Act like a primary key: a duplicate id is refused. The check and the append
+        # run without an await in between, so concurrent coroutines cannot both pass.
+        if row.get("id") is not None and any(r.get("id") == row["id"] for r in self._store[model]):
+            raise ValueError(f"duplicate id in {model}")
         self._store[model].append(dict(row))
         return self._out(model, dict(row), select)
 

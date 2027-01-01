@@ -18,7 +18,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
-from urllib.parse import quote_plus, urlencode
+from urllib.parse import quote_plus, unquote_plus, urlencode
 
 import httpx
 import jwt
@@ -158,7 +158,22 @@ def build_authorization_url(
             params[key] = value
     # URLSearchParams serialization (``*`` literal, ``~`` escaped)
     query = urlencode(params, quote_via=lambda value, *_: _form_url_encode(str(value)))
-    return f"{authorization_endpoint}?{query}"
+    return _with_query_params(authorization_endpoint, query, params)
+
+
+def _with_query_params(endpoint: str, query: str, params: dict[str, str]) -> str:
+    """TS create-authorization-url.ts ``withQueryParams`` (69e14d89b, ddcb9a25e): add
+    ``query`` to the endpoint's own query and drop the pairs ``params`` replaces. The
+    rest keeps its text, empty segments included, as a provider may sign it."""
+    base, hash_mark, fragment = endpoint.partition("#")
+    base, _, existing = base.partition("?")
+    kept = [
+        pair
+        for pair in (existing.split("&") if existing else [])
+        if pair == "" or unquote_plus(pair.partition("=")[0]) not in params
+    ]
+    search = "&".join([*kept, query] if query else kept)
+    return f"{base}{'?' + search if search else ''}{hash_mark}{fragment}"
 
 
 def _form_url_encode(value: str) -> str:
@@ -354,6 +369,10 @@ async def apply_token_endpoint_auth(
                 }
             )
         )
+        # TS fb48efe10: the hook may write any casing; its last write replaces a caller
+        # header instead of riding next to it. ponytail: normalized after the hook, so a
+        # read in another casing misses; a case-insensitive mapping if a hook needs it.
+        _lower_header_names(headers)
         assert_complete_assertion()
         return
     if method == "private_key_jwt":
@@ -400,6 +419,15 @@ async def apply_token_endpoint_auth(
         body["client_secret"] = client_secret
 
 
+def _lower_header_names(headers: dict[str, str]) -> None:
+    """Lowercase header names in place; for names differing only in case, the later
+    entry wins (client authentication is written lowercase, after caller headers)."""
+    items = list(headers.items())
+    headers.clear()
+    for key, value in items:
+        headers[key.lower()] = value
+
+
 def _expiry(seconds: int | None) -> datetime | None:
     return utcnow() + timedelta(seconds=int(seconds)) if seconds else None
 
@@ -434,8 +462,8 @@ async def exchange_code(
         "content-type": "application/x-www-form-urlencoded",
         "accept": "application/json",
     }
-    if headers:
-        req_headers.update(headers)
+    # TS c3a94c546: lowercase, so client authentication replaces a caller value
+    req_headers.update({key.lower(): value for key, value in (headers or {}).items()})
     if resource is not None:
         # httpx encodes a list value as repeated keys (RFC 8707 repeatable ``resource``).
         body["resource"] = resource
@@ -471,12 +499,19 @@ async def refresh_access_token(
     resource: str | list[str] | None = None,
     extra_params: dict[str, str] | None = None,
     token_endpoint_auth: TokenEndpointAuth | None = None,
+    headers: dict[str, str] | None = None,
 ) -> OAuthTokens:
     """Port of ``refreshAccessToken()``: POST ``grant_type=refresh_token``. Extra params
     never replace ``grant_type``/``refresh_token``, and client authentication is applied
-    after them (TS v1.7.6 refresh-access-token.ts:35-41, 76-83)."""
+    after them (TS v1.7.6 refresh-access-token.ts:35-41, 76-83). ``headers`` are extra
+    token endpoint headers; client authentication replaces a same-named one (TS
+    c3a94c546)."""
     body: dict[str, Any] = {"grant_type": "refresh_token", "refresh_token": refresh_token}
-    headers = {"content-type": "application/x-www-form-urlencoded", "accept": "application/json"}
+    req_headers = {
+        "content-type": "application/x-www-form-urlencoded",
+        "accept": "application/json",
+    }
+    req_headers.update({key.lower(): value for key, value in (headers or {}).items()})
     if resource is not None:
         body["resource"] = resource
     for key, value in (extra_params or {}).items():
@@ -484,7 +519,7 @@ async def refresh_access_token(
             body[key] = value
     await apply_token_endpoint_auth(
         body,
-        headers,
+        req_headers,
         client_id=client_id,
         client_secret=client_secret,
         token_endpoint=token_endpoint,
@@ -492,7 +527,7 @@ async def refresh_access_token(
         token_endpoint_auth=token_endpoint_auth,
         authentication=authentication,
     )
-    response = await oauth_fetch(http, "POST", token_endpoint, data=body, headers=headers)
+    response = await oauth_fetch(http, "POST", token_endpoint, data=body, headers=req_headers)
     if response.status_code != 200:
         raise OAuthFetchError("refresh token endpoint failed")
     payload = response.json()

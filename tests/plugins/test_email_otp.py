@@ -14,11 +14,13 @@ import json
 from datetime import timedelta
 from typing import Any
 
+import pytest
+
 from better_auth import EmailAndPassword, EmailVerification, Field, SessionOptions, Where
 from better_auth.config import CookieCache, UserOptions
 from better_auth.plugins_ext.email_otp import ERROR_CODES, EmailOTPPlugin
 from better_auth.session import utcnow
-from better_auth.types import AuthRequest
+from better_auth.types import APIError, AuthRequest
 
 # tests/plugins/ has no conftest of its own; pytest imports tests/conftest.py first
 # (putting tests/ on sys.path), so the top-level helpers import cleanly.
@@ -1204,3 +1206,78 @@ async def test_change_email_refreshes_a_jwks_signed_cookie_cache():
         res = await change_email(client, "changed@test.com", box["otp"])
     assert res.status_code == 200, res.text
     assert _signed_by_jwks(_session_data_cookie(res))
+
+
+# --- a vetoed verification row is never sent (TS bde96d18d, fcd3cbf4a) ----------------
+
+
+def _veto(auth: Any, op: str = "create") -> None:
+    auth.internal.hooks.append({"verification": {op: {"before": lambda *_: False}}})
+
+
+async def test_vetoed_sign_in_code_is_not_sent():
+    auth, box, _ = otp_auth()
+    _veto(auth)
+    async with make_client(auth) as client:
+        r = await send_otp(client, "ada@example.com", "sign-in")
+        assert (r.status_code, r.json()["code"]) == (500, "FAILED_TO_CREATE_VERIFICATION")
+        assert box["calls"] == []
+
+
+@pytest.mark.parametrize(
+    ("path", "body"),
+    [
+        ("/email-otp/send-verification-otp", {"type": "email-verification"}),
+        ("/email-otp/request-password-reset", {}),
+    ],
+)
+async def test_vetoed_code_keeps_the_hidden_reply(path: str, body: dict[str, Any]):
+    auth, box, _ = otp_auth()
+    async with make_client(auth) as client:
+        await signup(client, "ada@example.com")
+        _veto(auth)
+        r = await post(client, path, {"email": "ada@example.com", **body})
+        assert (r.status_code, r.json()) == (200, {"success": True})
+        assert box["calls"] == []
+
+
+async def test_vetoed_email_change_code_is_not_sent():
+    auth, box, _ = otp_auth(change_email={"enabled": True})
+    async with make_client(auth) as client:
+        await signup(client, "ada@example.com")
+        _veto(auth)
+        r = await post(client, "/email-otp/request-email-change", {"newEmail": "new@example.com"})
+        assert (r.status_code, r.json()) == (200, {"success": True})
+        assert box["calls"] == []
+
+
+async def test_vetoed_sign_up_code_is_logged_and_sign_up_succeeds(caplog):
+    auth, box, _ = otp_auth(send_verification_on_sign_up=True)
+    _veto(auth)
+    async with make_client(auth) as client:
+        assert (await signup(client, "ada@example.com")).status_code == 200
+    assert box["calls"] == []
+    assert "vetoed" in caplog.text
+
+
+async def test_vetoed_server_side_code_raises():
+    auth, _box, plugin = otp_auth()
+    _veto(auth)
+    with pytest.raises(APIError) as exc:
+        await plugin.create_verification_otp("ada@example.com", "sign-in")
+    assert (exc.value.status, exc.value.code) == (500, "FAILED_TO_CREATE_VERIFICATION")
+
+
+async def test_reuse_sends_a_new_code_when_the_old_one_cannot_be_extended():
+    auth, box, _ = otp_auth(resend_strategy="reuse")
+    async with make_client(auth) as client:
+        await signup(client, "ada@example.com")
+        await send_otp(client, "ada@example.com", "sign-in")
+        first = box["otp"]
+        _veto(auth, "update")  # the extension hits nothing, like a code consumed meanwhile
+        await send_otp(client, "ada@example.com", "sign-in")
+        assert box["otp"] != first
+        r = await post(
+            client, "/sign-in/email-otp", {"email": "ada@example.com", "otp": box["otp"]}
+        )
+        assert r.status_code == 200, r.text

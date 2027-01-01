@@ -170,8 +170,14 @@ def test_decrypt_envelope_unknown_version_raises_retired():
 
 def test_decrypt_bare_hex_without_legacy_secret_raises():
     cfg = SecretConfig(keys=dict(KEYS), current_version=2)  # no legacy_secret
-    with pytest.raises(ValueError, match=r"[Ll]egacy"):
+    with pytest.raises(CryptoError):
         symmetric_decrypt(cfg, LEGACY_BARE)
+
+
+def test_decrypt_bare_hex_written_under_a_versioned_key():
+    # This port encrypts with the plain secret, so bare hex can come from any version.
+    cfg = SecretConfig(keys=dict(KEYS), current_version=2)
+    assert symmetric_decrypt(cfg, symmetric_encrypt(KEYS[1], "hello")) == "hello"
 
 
 def test_decrypt_wrong_key_for_version_raises_crypto():

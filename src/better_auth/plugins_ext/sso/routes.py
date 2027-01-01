@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from ...adapters.base import BaseAdapter, Where
+from ...adapters.base import NO_LIMIT, BaseAdapter, Where
 from ...crypto import generate_random_string
 from ...oauth.flow import (
     STATE_COOKIE,
@@ -196,8 +196,7 @@ async def register(plugin: SSOPlugin, ctx: Ctx) -> AuthResponse:
     if not limit:
         raise APIError(403, "FORBIDDEN", "SSO provider registration is disabled")
 
-    existing_owned = await ctx.adapter.find_many(plugin.model_name, [Where("userId", user["id"])])
-    if len(existing_owned) >= limit:
+    if await ctx.adapter.count(plugin.model_name, [Where("userId", user["id"])]) >= limit:
         raise APIError(403, "FORBIDDEN", "You have reached the maximum number of SSO providers")
 
     body = ctx.body()
@@ -250,7 +249,7 @@ async def register(plugin: SSOPlugin, ctx: Ctx) -> AuthResponse:
     oidc = body.get("oidcConfig")
     if oidc:
         try:
-            validate_oidc_endpoint_urls(oidc, ctx.auth.is_trusted_url)
+            validate_oidc_endpoint_urls(oidc, ctx.auth.is_configured_origin)
         except DiscoveryError as error:
             raise map_discovery_error_to_api_error(error) from error
 
@@ -268,6 +267,7 @@ async def register(plugin: SSOPlugin, ctx: Ctx) -> AuthResponse:
                     "tokenEndpointAuthentication": oidc.get("tokenEndpointAuthentication"),
                 },
                 is_trusted_origin=ctx.auth.is_trusted_url,
+                is_configured_origin=ctx.auth.is_configured_origin,
                 http=ctx.auth.http,
             )
         except DiscoveryError as error:
@@ -294,13 +294,24 @@ async def register(plugin: SSOPlugin, ctx: Ctx) -> AuthResponse:
     domain_verification_token: str | None = None
     if plugin.domain_verification_enabled:
         domain_verification_token = generate_random_string(24)
-        await ctx.internal.create_verification_value(
-            {
-                "identifier": plugin.verification_identifier(provider_id),
-                "value": domain_verification_token,
-                "expiresAt": utcnow() + timedelta(days=7),
-            }
-        )
+        # TS bde96d18d sso.ts: a failed token write must not leave the provider behind,
+        # or a retry fails as a duplicate. ponytail: removed by id rather than rolled
+        # back in a transaction, as TS does on adapters without transactions.
+        try:
+            verification = await ctx.internal.create_verification_value(
+                {
+                    "identifier": plugin.verification_identifier(provider_id),
+                    "value": domain_verification_token,
+                    "expiresAt": utcnow() + timedelta(days=7),
+                }
+            )
+            if verification is None:
+                raise APIError(
+                    500, "FAILED_TO_CREATE_VERIFICATION", "Unable to create verification"
+                )
+        except Exception:
+            await ctx.adapter.delete(plugin.model_name, [Where("id", provider["id"])])
+            raise
 
     result: dict[str, Any] = {
         **filter_output_fields(provider, plugin.additional_fields),
@@ -398,7 +409,8 @@ async def sign_in_sso(plugin: SSOPlugin, ctx: Ctx) -> AuthResponse:
                 await ctx.adapter.find_one(plugin.model_name, [Where("domain", domain)])
             )
             if provider is None:
-                all_providers = await ctx.adapter.find_many(plugin.model_name)
+                # ponytail: full scan, a domain list cannot be matched in a query
+                all_providers = await ctx.adapter.find_many(plugin.model_name, limit=NO_LIMIT)
                 match = next(
                     (p for p in all_providers if domain_matches(domain, p["domain"])), None
                 )
@@ -422,7 +434,12 @@ async def sign_in_sso(plugin: SSOPlugin, ctx: Ctx) -> AuthResponse:
 
     try:
         config = await ensure_runtime_discovery(
-            config, provider["issuer"], ctx.auth.is_trusted_url, ctx.auth.http, plugin.resolve_host
+            config,
+            provider["issuer"],
+            ctx.auth.is_trusted_url,
+            ctx.auth.http,
+            plugin.resolve_host,
+            is_configured_origin=ctx.auth.is_configured_origin,
         )
     except DiscoveryError as error:
         raise map_discovery_error_to_api_error(error) from error
@@ -482,6 +499,14 @@ def _read_string_claim(claims: dict[str, Any], claim: str) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
+def _read_email_claim(claims: dict[str, Any], claim: str) -> str | None:
+    """TS a878f9ab4 ``readEmailClaim``: some IdPs send a list (Azure AD B2C ``emails``);
+    the first non-empty string wins."""
+    value = claims.get(claim)
+    values = value if isinstance(value, list) else [value]
+    return next((v for v in values if isinstance(v, str) and v), None)
+
+
 def _map_claims(
     plugin: SSOPlugin, claims: dict[str, Any], mapping: dict[str, Any], subject: Any
 ) -> dict[str, Any]:
@@ -496,7 +521,7 @@ def _map_claims(
     return {
         **extra,
         "id": subject,
-        "email": _read_string_claim(claims, mapping.get("email") or "email"),
+        "email": _read_email_claim(claims, mapping.get("email") or "email"),
         "emailVerified": email_verified,
         "name": _read_string_claim(claims, mapping.get("name") or "name"),
         "image": _read_string_claim(claims, mapping.get("image") or "picture"),
@@ -649,7 +674,7 @@ async def _exchange_code(
             ctx.auth.http,
             "tokenEndpoint",
             token_endpoint,
-            ctx.auth.is_trusted_url,
+            ctx.auth.is_configured_origin,
             method="POST",
             resolve_host=plugin.resolve_host,
             data=body,
@@ -692,7 +717,7 @@ async def _verify_oidc_id_token(
 
     try:
         await assert_oidc_endpoint_allowed(
-            "jwksEndpoint", jwks_endpoint, ctx.auth.is_trusted_url, plugin.resolve_host
+            "jwksEndpoint", jwks_endpoint, ctx.auth.is_configured_origin, plugin.resolve_host
         )
         claims = await verify_id_token(
             ctx.auth.http,
@@ -725,12 +750,15 @@ async def _fetch_user_info(
             ctx.auth.http,
             "userInfoEndpoint",
             config["userInfoEndpoint"],
-            ctx.auth.is_trusted_url,
+            ctx.auth.is_configured_origin,
             resolve_host=plugin.resolve_host,
             headers={"authorization": f"Bearer {access_token}"},
         )
     except DiscoveryError as error:
         raise _OIDCRedirect("invalid_provider", error.message) from None
+    except httpx.HTTPError as error:  # TS afd7ae1a2: redirect, not a 500
+        logger.error("Error fetching user info: %s", error)
+        raise _OIDCRedirect("invalid_provider", str(error) or "userinfo_response_error") from None
     if not response.is_success:
         error = _fetch_error(response)
         raise _OIDCRedirect(
@@ -867,7 +895,12 @@ async def _complete_oidc_callback(
         raise _OIDCRedirect("invalid_provider", "provider not found")
     try:
         config = await ensure_runtime_discovery(
-            config, provider["issuer"], ctx.auth.is_trusted_url, ctx.auth.http, plugin.resolve_host
+            config,
+            provider["issuer"],
+            ctx.auth.is_trusted_url,
+            ctx.auth.http,
+            plugin.resolve_host,
+            is_configured_origin=ctx.auth.is_configured_origin,
         )
     except DiscoveryError as discovery_error:
         raise _OIDCRedirect("discovery_failed", discovery_error.message) from None
@@ -1078,7 +1111,12 @@ async def _bounce_if_idp_initiated(
         return None
     try:
         config = await ensure_runtime_discovery(
-            config, provider["issuer"], ctx.auth.is_trusted_url, ctx.auth.http, plugin.resolve_host
+            config,
+            provider["issuer"],
+            ctx.auth.is_trusted_url,
+            ctx.auth.http,
+            plugin.resolve_host,
+            is_configured_origin=ctx.auth.is_configured_origin,
         )
     except DiscoveryError:
         logger.error("IDP-initiated bounce skipped: OIDC discovery failed")

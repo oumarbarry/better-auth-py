@@ -23,6 +23,7 @@ import asyncio
 import json
 import logging
 import math
+import socket
 import time
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
@@ -30,21 +31,25 @@ from urllib.parse import parse_qsl, quote_plus, urlencode, urlsplit, urlunsplit
 
 import jwt as pyjwt
 
-from ...adapters.base import Where
+from ...adapters.base import NO_LIMIT, Where
 from ...crypto import generate_id, sign_value, unsign_value
+from ...origin import is_trusted_origin
 from ...session import build_cookie, cookie_name, delete_session_cookies, utcnow
 from ...types import AuthResponse, Ctx
-from .authorize import get_issuer
+from ..sso.host import classify_host, is_public_routable_host
 from .client_crud import get_client
+from .metadata import accepted_issuers
 from .utils import (
+    INSECURE_REDIRECT_URI_MESSAGE,
     OAuthError,
     _decrypt_stored_client_secret,
     _load_verify_keys,
     get_jwt_plugin,
     handle_redirect,
+    is_redirect_uri_transport_allowed,
+    redirect_uri_syntax_issue,
     resolve_ctx_secret_config,
     resolve_subject_identifier,
-    safe_url_issue,
 )
 
 if TYPE_CHECKING:
@@ -75,14 +80,14 @@ async def prepare_backchannel_logout_plan(
     try:
         where = [Where("sessionId", session_id)]
         access_tokens, refresh_tokens = await asyncio.gather(
-            auth.adapter.find_many("oauthAccessToken", where),
-            auth.adapter.find_many("oauthRefreshToken", where),
+            auth.adapter.find_many("oauthAccessToken", where, limit=NO_LIMIT),
+            auth.adapter.find_many("oauthRefreshToken", where, limit=NO_LIMIT),
         )
         client_ids = {t["clientId"] for t in [*access_tokens, *refresh_tokens]}
         if not client_ids:
             return None
         clients = await auth.adapter.find_many(
-            "oauthClient", [Where("clientId", sorted(client_ids), "in")]
+            "oauthClient", [Where("clientId", sorted(client_ids), "in")], limit=len(client_ids)
         )
         # Logout Tokens are signed on the jwt plugin's JWKS: no delivery when it is disabled.
         eligible = (
@@ -133,6 +138,53 @@ async def apply_backchannel_logout_plan(auth: BetterAuth, plan: dict[str, Any]) 
         await _deliver_logout_tokens(auth, plan)
 
 
+async def _resolve_host(host: str) -> list[str]:
+    infos = await asyncio.get_running_loop().getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    return [str(info[4][0]) for info in infos]
+
+
+async def check_backchannel_logout_target(auth: BetterAuth, uri: str) -> str | None:
+    """Why ``uri`` must not receive a Logout Token, or ``None`` when delivery is allowed (TS
+    a2b111695, reverted upstream; kept as the port's own SSRF guard). Registration already
+    refuses private literal hosts, but a stored row can bypass it and a public name can
+    resolve to an internal address, so the host is classified and resolved at send time. A
+    trusted origin skips the DNS step, so an operator can allowlist an internal RP by name.
+
+    ponytail: resolve-then-check, not pinned: the HTTP client resolves the name again, so a
+    DNS rebind between the two lookups slips through. Pin the connection to the checked
+    address (a custom transport) if that threat matters."""
+    try:
+        parsed = urlsplit(uri)
+        hostname = parsed.hostname or ""
+        origin = f"https://{hostname}" + (f":{parsed.port}" if parsed.port else "")
+    except ValueError:
+        return "invalid backchannel_logout_uri"
+    if parsed.scheme.lower() != "https":
+        return "backchannel_logout_uri must use https"
+    host = classify_host(hostname)
+    if host.kind != "public":
+        return f'non-public host "{hostname}" ({host.kind})'
+    if host.literal != "fqdn":
+        return None
+    try:
+        if await is_trusted_origin(auth, None, origin, allow_relative=False):
+            return None
+    except Exception:
+        pass  # a trusted_origins callable that needs a request: resolve instead
+    try:
+        addresses = await asyncio.wait_for(
+            _resolve_host(hostname), BACKCHANNEL_DISPATCH_TIMEOUT_SECONDS
+        )
+    except Exception:
+        return f'DNS lookup failed for "{hostname}"'
+    if not addresses:
+        return f'DNS lookup returned no addresses for "{hostname}"'
+    for address in addresses:
+        if not is_public_routable_host(address):
+            return f'host "{hostname}" resolves to non-public address {address}'
+    return None
+
+
 async def _deliver_logout_tokens(auth: BetterAuth, plan: dict[str, Any]) -> None:
     """Sign one Logout Token per target and POST it form-encoded (logout.ts:269-327). Every
     per-client failure is logged, none propagates."""
@@ -142,6 +194,12 @@ async def _deliver_logout_tokens(auth: BetterAuth, plan: dict[str, Any]) -> None
 
     async def deliver(client: dict[str, Any], sub: str) -> None:
         try:
+            rejection = await check_backchannel_logout_target(auth, client["backchannelLogoutUri"])
+            if rejection:
+                logger.warning(
+                    "back-channel logout to client %s skipped: %s", client["clientId"], rejection
+                )
+                return
             # Spec 2.4: iss, aud, iat, exp, jti, events and sub + sid; never a nonce.
             token = await jwt_plugin.sign_jwt(
                 payload={
@@ -266,7 +324,12 @@ def _is_browser_navigation(ctx: Ctx) -> bool:
     return mode == "navigate" or "text/html" in accept or "application/xhtml+xml" in accept
 
 
-def _logout_page(title: str, body: str, status: int = 200) -> AuthResponse:
+#: TS LOGOUT_CONFIRMATION_PAGE_CSP (054ac0ed9): browsers apply form-action to every redirect
+#: after the confirmation POST, so it would block the post-logout redirect to the client.
+_CONFIRMATION_PAGE_CSP = "default-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+
+
+def _logout_page(title: str, body: str, status: int = 200, csp: str | None = None) -> AuthResponse:
     html = (
         f'<!doctype html><html><head><meta charset="utf-8"><title>{_escape_html(title)}'
         f"</title></head><body>{body}</body></html>"
@@ -275,7 +338,10 @@ def _logout_page(title: str, body: str, status: int = 200) -> AuthResponse:
         status=status,
         body=html,
         media_type="text/html; charset=utf-8",
-        headers=list(_PAGE_HEADERS),
+        headers=[
+            ("content-security-policy", csp) if csp and k == "content-security-policy" else (k, v)
+            for k, v in _PAGE_HEADERS
+        ],
     )
 
 
@@ -292,6 +358,7 @@ def _confirmation_page(ctx: Ctx) -> AuthResponse:
         "<main><h1>Confirm logout</h1><p>Do you want to log out of this account?</p>"
         f'<form method="post" data-oidc-logout-confirmation action="{action}"><button '
         'type="submit" name="action" value="confirm">Confirm logout</button></form></main>',
+        csp=_CONFIRMATION_PAGE_CSP,
     )
 
 
@@ -346,7 +413,7 @@ def _get_confirmation_state(ctx: Ctx) -> dict[str, Any] | None:
     """The signed state, or ``None`` when absent, tampered or malformed (logout.ts:495-547)."""
     name = cookie_name(ctx.auth, "session_token" + LOGOUT_CONFIRMATION_COOKIE_SUFFIX)
     raw = ctx.request.cookies().get(name)
-    value = unsign_value(ctx.auth.secret, raw) if raw else None
+    value = unsign_value(ctx.auth.verification_secrets, raw) if raw else None
     if value is None:
         return None
     try:
@@ -379,7 +446,7 @@ def _get_confirmation_state(ctx: Ctx) -> dict[str, Any] | None:
 async def _current_browser_session(ctx: Ctx) -> dict[str, Any] | None:
     """The session named by the signed session cookie, bearer tokens ignored (logout.ts:557)."""
     raw = ctx.request.cookies().get(cookie_name(ctx.auth))
-    token = unsign_value(ctx.auth.secret, raw) if raw else None
+    token = unsign_value(ctx.auth.verification_secrets, raw) if raw else None
     if not token:
         return None
     try:
@@ -460,17 +527,17 @@ async def _verify_logout_hint(
         else:
             jwt_plugin = get_jwt_plugin(ctx.auth)
             kid = pyjwt.get_unverified_header(hint).get("kid")
-            key = (await _load_verify_keys(jwt_plugin)).get(kid)
-            if key is None:
-                key = (await _load_verify_keys(jwt_plugin, refresh=True)).get(kid)
-            if key is None:
+            entry = (await _load_verify_keys(jwt_plugin)).get(kid)
+            if entry is None:
+                entry = (await _load_verify_keys(jwt_plugin, refresh=True)).get(kid)
+            if entry is None:
                 return None
-            payload = pyjwt.decode(
-                hint, key, algorithms=[jwt_plugin._alg()], options=_SIGNATURE_ONLY
-            )
+            key, alg = entry
+            payload = pyjwt.decode(hint, key, algorithms=[alg], options=_SIGNATURE_ONLY)
     except Exception:
         return None
-    if payload.get("iss") != get_issuer(ctx, opts):
+    iss = payload.get("iss")
+    if not isinstance(iss, str) or iss not in accepted_issuers(ctx.auth, opts):
         return None
     if client["clientId"] not in _audiences(payload.get("aud")):
         return None
@@ -536,6 +603,9 @@ async def _confirmed_redirect(
         return None, True
     if not state.get("clientId") or not state.get("postLogoutRedirectUri"):
         return None, False
+    # The policy may have changed since the confirmation state was issued (TS logout.ts:779).
+    if not is_redirect_uri_transport_allowed(opts, state["postLogoutRedirectUri"]):
+        return None, True
     client = await _get_logout_client(ctx, opts, state["clientId"])
     if not client or client.get("disabled") or not client.get("enableEndSession"):
         return None, True
@@ -580,6 +650,9 @@ def _client_gate(ctx: Ctx, client: dict[str, Any]) -> AuthResponse | None:
 
 async def _rp_initiated_logout(ctx: Ctx, opts: Any, request: dict[str, str], cookies: Cookies):
     """TS ``rpInitiatedLogoutEndpoint`` (logout.ts:887-1021)."""
+    uri = request.get("post_logout_redirect_uri")
+    if uri and not is_redirect_uri_transport_allowed(opts, uri):  # TS logout.ts:900
+        return _protocol_error(ctx, 400, "invalid_request", INSECURE_REDIRECT_URI_MESSAGE)
     current = await _current_browser_session(ctx)
 
     if "id_token_hint" not in request:
@@ -680,7 +753,7 @@ def _validate_logout_fields(source: dict[str, Any]) -> dict[str, str]:
             raise OAuthError(400, "invalid_request", f"{name} must be a string")
         fields[name] = source[name]
     uri = fields.get("post_logout_redirect_uri")
-    if uri is not None and (issue := safe_url_issue(uri)):
+    if uri is not None and (issue := redirect_uri_syntax_issue(uri)):  # TS a3f50d064
         raise OAuthError(400, "invalid_request", f"post_logout_redirect_uri: {issue}")
     return fields
 

@@ -27,6 +27,7 @@ from ..plugins import HookSet, Plugin, PluginHook, RateLimitRule, Route
 from ..schema import Field, Schema
 from ..session import create_session, utcnow
 from ..types import APIError, AuthResponse, Ctx
+from ._verification import verification_failed
 
 if TYPE_CHECKING:
     from ..auth import BetterAuth
@@ -332,13 +333,15 @@ class PhoneNumberPlugin(Plugin):
         if self.require_verification and not user.get(_VERIFIED_FIELD):
             # Send a fresh OTP and refuse the sign-in.
             code = generate_otp(self.otp_length)
-            await ctx.internal.create_verification_value(
+            stored = await ctx.internal.create_verification_value(
                 {
                     "value": f"{code}:0",
                     "identifier": _otp_identifier(phone),
                     "expiresAt": self._expires_at(),
                 }
             )
+            if stored is None:  # a hook vetoed the code: never send it (bde96d18d)
+                raise verification_failed()
             if self.send_otp is not None:
                 await self._run_send(self.send_otp, phone, code, ctx)
             raise _err("PHONE_NUMBER_NOT_VERIFIED", 401)
@@ -371,13 +374,15 @@ class PhoneNumberPlugin(Plugin):
         await self._validate_phone(phone)
 
         code = generate_otp(self.otp_length)
-        await ctx.internal.create_verification_value(
+        stored = await ctx.internal.create_verification_value(
             {
                 "value": f"{code}:0",
                 "identifier": _otp_identifier(phone),
                 "expiresAt": self._expires_at(),
             }
         )
+        if stored is None:
+            raise verification_failed()
         await self._run_send(self.send_otp, phone, code, ctx)
         return AuthResponse(body={"message": "code sent"})
 
@@ -421,6 +426,8 @@ class PhoneNumberPlugin(Plugin):
 
     async def _verify_update_phone(self, ctx: Ctx, phone: str) -> AuthResponse:
         # changes a sign-in method: the cookie cache is not enough (TS v1.7.30 routes.ts:557)
+        # Ahead of TS (which allows it): an API key must not change a sign-in method,
+        # or a key holder could add their own phone and sign in with full sessions.
         session = await ctx.get_authoritative_session()
         if session is None:
             raise APIError(401, "USER_NOT_FOUND", "User not found")
@@ -474,16 +481,20 @@ class PhoneNumberPlugin(Plugin):
         # The OTP row is written regardless of user existence (TS order), under the
         # reset-scoped identifier, as "<code>:0".
         code = generate_otp(self.otp_length)
-        await ctx.internal.create_verification_value(
+        stored = await ctx.internal.create_verification_value(
             {
                 "value": f"{code}:0",
                 "identifier": _reset_identifier(phone),
                 "expiresAt": self._expires_at(),
             }
         )
-        # No enumeration: same answer for a missing number and, with require_verification,
-        # an unverified one (TS v1.7.30 routes.ts:772-778).
-        if user is None or (self.require_verification and not user.get(_VERIFIED_FIELD)):
+        # No enumeration: same answer for a missing number, a vetoed code and, with
+        # require_verification, an unverified one (TS v1.7.30 routes.ts:772-778).
+        if (
+            stored is None
+            or user is None
+            or (self.require_verification and not user.get(_VERIFIED_FIELD))
+        ):
             return AuthResponse(body={"status": True})
         if self.send_password_reset_otp is not None:
             await self._run_send(self.send_password_reset_otp, phone, code, ctx)

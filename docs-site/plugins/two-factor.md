@@ -32,6 +32,7 @@ auth = BetterAuth(
 | `backup_code_options` | `dict \| None` | `None` | Backup-code group, e.g. `{"amount": 10, "length": 10}`. |
 | `skip_verification_on_enable` | `bool` | `False` | Enable 2FA without requiring a first verified code. |
 | `allow_passwordless` | `bool` | `False` | Allow enabling 2FA on accounts without a password credential. |
+| `allow_unverified_email` | `bool` | `False` | Allow enabling 2FA before the user has verified their email. See below. |
 | `two_factor_cookie_max_age` | `int` | `600` | Lifetime (seconds) of the sign-in challenge cookie. |
 | `trust_device_max_age` | `int` | `2592000` | Lifetime (seconds) of the trusted-device cookie (30 days). |
 | `account_lockout` | `dict \| None` | `None` | Lockout group (failed-attempt threshold and duration). |
@@ -59,6 +60,39 @@ exposed as plain async methods on the plugin instance:
 `generate_totp_code(secret)` and `view_backup_codes(user_id)`, following the
 [Email OTP](./email-otp) precedent.
 
+## Each TOTP code works once
+
+A code is accepted from one period before to one period after the current
+one, and only once, as [RFC 6238](https://www.rfc-editor.org/rfc/rfc6238#section-5.2)
+requires. After a code is accepted, the same code fails with `INVALID_CODE` on
+any later sign-in, step-up check or enrollment, even inside its window. The
+user enters the next code from their app.
+
+Each accepted code is recorded as a verification value named
+`totp-used:<twoFactorId>:<step>`. Two requests sending the same code at the
+same moment get one success when verification values live in the database
+with the default or `"uuid"` id strategy, or in a secondary storage that
+implements `increment`. With another id strategy, or a storage without
+`increment`, that holds within one process only.
+
+## Verify the email first
+
+Since 1.2, enabling two-factor is refused while the user's email is not
+verified: `/two-factor/enable`, and `/two-factor/verify-totp` or
+`/two-factor/verify-otp` when they would turn it on, answer `403` with the
+code `EMAIL_NOT_VERIFIED`.
+
+The reason: anyone can sign up with someone else's address. If your app lets
+unverified users sign in, that person could add a second factor, and the real
+owner would be locked out once they take the address back. When the real owner
+proves the email (magic link, email OTP, password reset by email), the
+account's earlier access is removed, and since 1.2 that includes a second
+factor: its `twoFactor` rows are deleted and `twoFactorEnabled` goes back to
+`false`.
+
+Set `allow_unverified_email=True` to allow enabling anyway, for example when
+users have no real email (anonymous accounts).
+
 ## Schema
 
 | Table | Columns |
@@ -71,6 +105,10 @@ exposed as plain async methods on the plugin instance:
 - Cross-runtime storage parity: `secret` and `backupCodes` are
   XChaCha20-Poly1305 encrypted exactly like TS; a row written by the TS library
   verifies here and vice versa.
+- To import a TOTP secret from another provider (they are Base32), store it
+  encrypted as `base32:<secret>`, for example
+  `symmetric_encrypt(secret, "base32:JBSWY3DPEHPK3PXP")`. Codes and the TOTP
+  URI then use the decoded key, as in better-auth.
 - `/two-factor/enable` takes `password` and an optional `method`: `"totp"`
   (the default) or `"otp"`. With `"totp"` the response is
 

@@ -37,6 +37,7 @@ from sqlalchemy import (
 from sqlalchemy import (
     select as sa_select,
 )
+from sqlalchemy.dialects import mysql
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 from sqlalchemy.sql import ColumnElement
 
@@ -65,7 +66,12 @@ def _col_type(name: str, spec: Field) -> Any:
     if t == "boolean":
         return Boolean()
     if t == "datetime":
-        return DateTime()
+        # A bare MySQL DATETIME drops the milliseconds, so rows created in the same
+        # second no longer sort by time. TS get-migration.ts:903 uses timestamp(3), but
+        # MariaDB (and MySQL with explicit_defaults_for_timestamp off) gives the first
+        # TIMESTAMP column ON UPDATE CURRENT_TIMESTAMP: session.expiresAt would move on
+        # every update. DATETIME(3) stores the same values without that.
+        return DateTime().with_variant(mysql.DATETIME(fsp=3), "mysql", "mariadb")
     raise ValueError(f"Unknown field type {t!r}")
 
 
@@ -232,12 +238,12 @@ class SQLAlchemyAdapter(BaseAdapter):
             return func.lower(col) == value.lower() if insensitive else col == value
         if op == "ne":
             return func.lower(col) != value.lower() if insensitive else col != value
-        if op == "contains":
-            return col.ilike(f"%{value}%") if insensitive else col.contains(value)
-        if op == "starts_with":
-            return col.ilike(f"{value}%") if insensitive else col.startswith(value)
-        if op == "ends_with":
-            return col.ilike(f"%{value}") if insensitive else col.endswith(value)
+        if op in ("contains", "starts_with", "ends_with"):
+            # autoescape: % and _ in the value match themselves, not as LIKE wildcards
+            # (TS 4b382acc5, reverted before 1.7.31).
+            target, needle = (func.lower(col), value.lower()) if insensitive else (col, value)
+            method = {"contains": "contains", "starts_with": "startswith"}.get(op, "endswith")
+            return getattr(target, method)(needle, autoescape=True)
         if op == "gt":
             return col > value
         if op == "gte":
@@ -251,11 +257,10 @@ class SQLAlchemyAdapter(BaseAdapter):
     def _condition(self, table: Table, where: list[Where] | None) -> ColumnElement | None:
         if not where:
             return None
-        result = self._clause(table, where[0])
-        for c in where:
-            expr = self._clause(table, c)
-            result = or_(result, expr) if c.connector == "OR" else and_(result, expr)
-        return result
+        # TS 5ba8bb2c3 (kysely/drizzle adapters): (all AND clauses) AND (any OR clause)
+        ands = [self._clause(table, c) for c in where if c.connector != "OR"]
+        ors = [self._clause(table, c) for c in where if c.connector == "OR"]
+        return and_(*ands, *([or_(*ors)] if ors else []))
 
     def _row(self, model: str, row: Any, select: list[str] | None) -> dict[str, Any]:
         native = {key: _from_storage(value) for key, value in row._mapping.items()}
@@ -358,12 +363,17 @@ class SQLAlchemyAdapter(BaseAdapter):
             return
         table = self._table(model)
         cond = self._condition(table, where)
-        # single delete: bound to one row via a subquery on the primary key
+        # single delete: pick one primary key, then delete that row. A same-table
+        # subquery (``DELETE ... WHERE id IN (SELECT id ... LIMIT 1)``) is refused by
+        # MySQL and MariaDB (error 1235), which broke sign-out and every single delete.
         pk = table.c["id"]
-        inner = sa_select(pk).where(cond).limit(1) if cond is not None else sa_select(pk).limit(1)
-        stmt = table.delete().where(pk.in_(inner))
+        pick = sa_select(pk).limit(1)
+        if cond is not None:
+            pick = pick.where(cond)
         async with self._connection(write=True) as conn:
-            await conn.execute(stmt)
+            row_id = (await conn.execute(pick)).scalar()
+            if row_id is not None:
+                await conn.execute(table.delete().where(pk == row_id))
 
     async def delete_many(self, model: str, where: list[Where]) -> int:
         table = self._table(model)
@@ -386,8 +396,8 @@ class SQLAlchemyAdapter(BaseAdapter):
 
     # --- native atomic methods (RETURNING dialects: PostgreSQL, SQLite >= 3.35) ---------
     # One statement bound to a single row picked by `where`, with `where` re-checked on
-    # the row it writes. Other dialects (MySQL, MariaDB: no same-table subquery in a
-    # write) use the shared guarded fallbacks.
+    # the row it writes. MySQL and MariaDB (no same-table subquery in a write) lock the
+    # row for increments and use the shared guarded fallback for consume.
 
     def _native(self, returning: bool) -> bool:
         return returning and self.engine.dialect.name in ("postgresql", "sqlite")
@@ -421,7 +431,8 @@ class SQLAlchemyAdapter(BaseAdapter):
         set: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         increment = check_increment(increment, set)
-        if not self._native(self.engine.dialect.update_returning):
+        locking = self.engine.dialect.name in ("mysql", "mariadb")
+        if not locking and not self._native(self.engine.dialect.update_returning):
             return await super().increment_one(model, where, increment, set)
         table = self._table(model)
         values: dict[str, Any] = {
@@ -429,12 +440,25 @@ class SQLAlchemyAdapter(BaseAdapter):
         }
         if set is not None:
             values.update({k: _to_storage(v) for k, v in self._in(model, set, "update").items()})
-        stmt = (
-            table.update()
-            .where(self._one_row(table, self._condition(table, where)))
-            .values(**values)
-            .returning(*table.c)
-        )
+        cond = self._condition(table, where)
+        if locking:
+            # TS kysely-adapter.ts:931 (v1.7.6): no UPDATE ... RETURNING, so lock the row with
+            # SELECT ... FOR UPDATE and update it in the same transaction. Concurrent callers
+            # wait on the lock instead of exhausting the compare-and-swap retries.
+            pk = table.c["id"]
+            pick = sa_select(pk).limit(1).with_for_update()
+            if cond is not None:
+                pick = pick.where(cond)
+            async with self._connection(write=True) as conn:
+                row_id = (await conn.execute(pick)).scalar()
+                if row_id is None:
+                    return None
+                guard = pk == row_id if cond is None else and_(pk == row_id, cond)
+                if not (await conn.execute(table.update().where(guard).values(**values))).rowcount:
+                    return None
+                row = (await conn.execute(table.select().where(pk == row_id))).first()
+            return self._row(model, row, None) if row is not None else None
+        stmt = table.update().where(self._one_row(table, cond)).values(**values).returning(*table.c)
         async with self._connection(write=True) as conn:
             row = (await conn.execute(stmt)).first()
         return self._row(model, row, None) if row is not None else None

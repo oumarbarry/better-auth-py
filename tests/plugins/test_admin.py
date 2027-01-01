@@ -1023,3 +1023,48 @@ async def test_create_user_runs_validate_user_info_with_admin_source():
     assert r.json() == {"code": "admin_blocked", "message": "No admin sign-ups"}
     assert calls[-1] == {"method": "admin", "action": "create-user"}
     assert await auth.adapter.find_one("user", [Where("email", "new@x.com")]) is None
+
+
+# --- report only what took effect (TS 7e229f009, 3f1719302) ---------------------------
+
+
+def _vetoing(model: str) -> dict:
+    return {model: {"delete": {"before": lambda *_: False}}}
+
+
+async def test_revoke_user_session_reports_a_vetoed_delete():
+    auth = make_auth(plugins=[AdminPlugin()], database_hooks=_vetoing("session"))
+    async with make_client(auth) as client:
+        await _become_admin(auth, client)
+        target = await _seed_user(auth, email="bob@x.com")
+        s = await auth.internal.create_session(target["id"])
+        assert s is not None
+        r = await client.post(
+            "/api/auth/admin/revoke-user-session", json={"sessionToken": s["token"]}
+        )
+        assert r.status_code == 200 and r.json()["success"] is False
+
+
+async def test_remove_user_fails_and_keeps_sessions_when_vetoed():
+    auth = make_auth(plugins=[AdminPlugin()], database_hooks=_vetoing("user"))
+    async with make_client(auth) as client:
+        await _become_admin(auth, client)
+        target = await _seed_user(auth, email="bob@x.com")
+        s = await auth.internal.create_session(target["id"])
+        assert s is not None
+        r = await client.post("/api/auth/admin/remove-user", json={"userId": target["id"]})
+        assert (r.status_code, r.json()["code"]) == (400, "FAILED_TO_DELETE_USER")
+        assert await auth.adapter.find_one("user", [Where("id", target["id"])]) is not None
+        assert await auth.adapter.find_one("session", [Where("token", s["token"])]) is not None
+
+
+async def test_update_user_refuses_a_new_id():
+    auth = admin_auth()
+    async with make_client(auth) as client:
+        await _become_admin(auth, client)
+        target = await _seed_user(auth, email="bob@x.com")
+        r = await client.post(
+            "/api/auth/admin/update-user", json={"userId": target["id"], "data": {"id": "x"}}
+        )
+        assert (r.status_code, r.json()["code"]) == (400, "USER_ID_CANNOT_BE_UPDATED")
+        assert r.json()["message"] == "User id cannot be updated"

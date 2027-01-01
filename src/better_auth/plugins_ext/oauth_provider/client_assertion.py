@@ -9,11 +9,13 @@ of ``private_key_jwt:{clientId}:{jti}``: a replay collides on the key on every r
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import math
 import re
 import time
+from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urlsplit
@@ -28,18 +30,31 @@ from ...types import Ctx
 from ..sso.host import is_public_routable_host
 from .authorize import get_issuer
 from .client_crud import get_client
-from .utils import CLIENT_ASSERTION_TYPE, PRIVATE_KEY_JWT_SIGNING_ALGORITHMS, OAuthError
+from .utils import (
+    BASIC_CHALLENGE,
+    CLIENT_ASSERTION_TYPE,
+    PRIVATE_KEY_JWT_SIGNING_ALGORITHMS,
+    OAuthError,
+    challenge_headers,
+)
 
 _JWKS_CACHE_TTL_S = 5 * 60
 _JWKS_CACHE_MAX_ENTRIES = 500
 _JWKS_FETCH_TIMEOUT_S = 5
-_MAX_JWKS_RESPONSE_BYTES = 64 * 1024
+#: TS b39c50f98 client-jwks.ts: an inline or fetched client key set stays this small
+MAX_CLIENT_JWKS_KEYS = 100
+MAX_CLIENT_JWKS_BYTES = 64 * 1024
+_MAX_JWKS_RESPONSE_BYTES = MAX_CLIENT_JWKS_BYTES
+#: TS ``MAX_CLIENT_ID_LENGTH`` (utils/index.ts)
+MAX_CLIENT_ID_LENGTH = 255
+_TOO_LARGE = "jwks must not exceed 64 KiB"
+_NOT_A_JWK_SET = "jwks must be an RFC 7517 JWK Set object with a non-empty keys array"
 _JSON_CONTENT_TYPE = re.compile(r"^application/(?:[-\w.]+\+)?json\s*(?:;|$)", re.IGNORECASE)
 
 #: ``{cache key: (jwks, fetched_at)}`` shared per process.
 #: ponytail: one module-level cache (TS keys it per provider options object); fine while one
 #: provider runs per process, key by plugin instance if several ever share one.
-_jwks_cache: dict[str, tuple[dict[str, Any], float]] = {}
+_jwks_cache: dict[str, tuple[dict[str, Any], float, int]] = {}  # set, fetched_at, sequence
 
 
 def _invalid_client(description: str, status: int = 400) -> OAuthError:
@@ -88,10 +103,15 @@ def validate_public_client_jwks(value: Any) -> dict[str, Any]:
     keys usable for ``private_key_jwt``. Returns ``{valid, jwks}`` or ``{valid, error}``."""
     keys = value.get("keys") if isinstance(value, dict) else None
     if not isinstance(keys, list) or not keys:
-        return {
-            "valid": False,
-            "error": "jwks must be an RFC 7517 JWK Set object with a non-empty keys array",
-        }
+        return {"valid": False, "error": _NOT_A_JWK_SET}
+    if len(keys) > MAX_CLIENT_JWKS_KEYS:
+        return {"valid": False, "error": "jwks must contain at most 100 keys"}
+    try:
+        serialized = json.dumps(value, separators=(",", ":"), ensure_ascii=False)
+    except (TypeError, ValueError):
+        return {"valid": False, "error": _TOO_LARGE}
+    if len(serialized.encode()) > MAX_CLIENT_JWKS_BYTES:
+        return {"valid": False, "error": _TOO_LARGE}
     for key in keys:
         if not isinstance(key, dict):
             return {
@@ -164,11 +184,111 @@ async def _fetch_jwks_from_uri(jwks_uri: str) -> dict[str, Any] | None:
     return result["jwks"] if result["valid"] else None
 
 
-def _cache_set(key: str, jwks: dict[str, Any], now: float) -> None:
+def _cache_read(key: str) -> tuple[dict[str, Any], float, int] | None:
+    """Re-inserting on read keeps the least recently used set first in line for eviction
+    (TS ``readJwksCache``, 7db8d0b56)."""
+    entry = _jwks_cache.pop(key, None)
+    if entry is not None:
+        _jwks_cache[key] = entry
+    return entry
+
+
+def _cache_set(key: str, jwks: dict[str, Any], fetched_at: float, sequence: int) -> dict[str, Any]:
+    """Store a fetched set unless a fetch that started later already stored one; returns the
+    set to answer with (TS ``setJwksCache``)."""
+    current = _jwks_cache.get(key)
+    if current and current[2] > sequence:
+        return current[0]
     _jwks_cache.pop(key, None)
-    _jwks_cache[key] = (jwks, now)
+    _jwks_cache[key] = (jwks, fetched_at, sequence)
     if len(_jwks_cache) > _JWKS_CACHE_MAX_ENTRIES:
         _jwks_cache.pop(next(iter(_jwks_cache)))
+    return jwks
+
+
+class _JwksFetch:
+    def __init__(self, task: asyncio.Task[Any], started_at: float, sequence: int) -> None:
+        self.task = task
+        self.started_at = started_at
+        self.sequence = sequence
+
+    def is_live(self, now: float) -> bool:
+        # A fetch past its timeout is dead; one from another event loop cannot be awaited.
+        return (
+            now - self.started_at < _JWKS_FETCH_TIMEOUT_S
+            and self.task.get_loop() is asyncio.get_running_loop()
+        )
+
+
+#: Fetch in flight per cache key, kept apart so a failure never evicts a set.
+_jwks_fetches: dict[str, _JwksFetch] = {}
+_jwks_next_sequence = [0]
+
+
+def _peek_sequence() -> int:
+    """The sequence the next fetch takes (TS ``cache.nextSequence``)."""
+    return _jwks_next_sequence[0]
+
+
+def _take_sequence() -> int:
+    sequence = _jwks_next_sequence[0]
+    _jwks_next_sequence[0] += 1
+    return sequence
+
+
+async def _load_jwks(
+    key: str, jwks_uri: str, can_join: Callable[[_JwksFetch], bool] = lambda _f: True
+) -> dict[str, Any] | None:
+    """TS ``loadJwks`` (7db8d0b56): one request per ``jwks_uri`` shared between callers. A
+    caller joins a fetch in flight only when ``can_join`` accepts it and bounds its own wait.
+    If the joined fetch fails or returns an invalid set, it makes one fetch of its own."""
+
+    def start(joinable: Callable[[_JwksFetch], bool]) -> tuple[_JwksFetch, bool]:
+        now = time.time()
+        for stale_key, fetch in list(_jwks_fetches.items()):
+            if not fetch.is_live(now):
+                del _jwks_fetches[stale_key]
+                if fetch.task.get_loop() is asyncio.get_running_loop():
+                    fetch.task.cancel()
+        current = _jwks_fetches.get(key)
+        if current and joinable(current):
+            return current, True
+        started_at, sequence = time.time(), _take_sequence()
+
+        async def run() -> dict[str, Any] | None:
+            # The deadline sits on the fetch itself: httpx's timeout is per operation, so a
+            # server dripping bytes could otherwise keep a detached task and socket alive.
+            jwks = await asyncio.wait_for(_fetch_jwks_from_uri(jwks_uri), _JWKS_FETCH_TIMEOUT_S)
+            # A newer fetch may have stored its set while this one ran: answer with that.
+            return None if jwks is None else _cache_set(key, jwks, started_at, sequence)
+
+        fetch = _JwksFetch(asyncio.ensure_future(run()), started_at, sequence)
+
+        def done(task: asyncio.Task[Any]) -> None:
+            if not task.cancelled():
+                task.exception()  # retrieved here, so a timed-out waiter leaves no warning
+            if _jwks_fetches.get(key) is fetch:
+                del _jwks_fetches[key]
+
+        fetch.task.add_done_callback(done)
+        _jwks_fetches[key] = fetch
+        return fetch, False
+
+    async def settle(fetch: _JwksFetch) -> dict[str, Any] | None:
+        remaining = max(0.0, fetch.started_at + _JWKS_FETCH_TIMEOUT_S - time.time())
+        # shield: one caller giving up never cancels the request others wait on.
+        return await asyncio.wait_for(asyncio.shield(fetch.task), remaining)
+
+    first, joined = start(can_join)
+    try:
+        result = await settle(first)
+        if result is not None or not joined:
+            return result
+    except Exception:
+        if not joined:
+            raise
+    retry, _ = start(lambda f: f is not first and can_join(f))
+    return await settle(retry)
 
 
 def _cache_key(client: dict[str, Any]) -> str:
@@ -179,41 +299,58 @@ async def _fetch_client_jwks(ctx: Ctx, client: dict[str, Any]) -> dict[str, Any]
     """TS ``fetchClientJwks``: inline ``jwks`` first, else the cached ``jwksUri`` set. A failed
     refresh serves a stale entry for up to twice the TTL, then fails closed."""
     if client.get("jwks"):
+        # TS b39c50f98: a stored set that is too big or malformed is the client's fault
         jwks = client["jwks"]
-        return json.loads(jwks) if isinstance(jwks, str) else jwks
+        if isinstance(jwks, str):
+            if len(jwks.encode()) > MAX_CLIENT_JWKS_BYTES:
+                raise _invalid_client(_TOO_LARGE)
+            try:
+                jwks = json.loads(jwks)
+            except ValueError:
+                raise _invalid_client(_NOT_A_JWK_SET) from None
+        result = validate_public_client_jwks(jwks)
+        if not result["valid"]:
+            raise _invalid_client(result["error"])
+        return result["jwks"]
     jwks_uri = client.get("jwksUri")
     if not jwks_uri:
         raise _invalid_client("client has no JWKS configured")
     await _validate_jwks_uri(ctx, jwks_uri)
 
-    now = time.time()
     key = _cache_key(client)
-    cached = _jwks_cache.get(key)
-    if cached and now - cached[1] < _JWKS_CACHE_TTL_S:
+    cached = _cache_read(key)
+    if cached and time.time() - cached[1] < _JWKS_CACHE_TTL_S:
         return cached[0]
     try:
-        jwks = await _fetch_jwks_from_uri(jwks_uri)
+        jwks = await _load_jwks(key, jwks_uri)
     except Exception:
-        if cached and now - cached[1] < _JWKS_CACHE_TTL_S * 2:
-            return cached[0]
+        # A concurrent refresh may have replaced or evicted the set while we waited
+        # (TS ddec4d7c4).
+        current = _cache_read(key)
+        if current and time.time() - current[1] < _JWKS_CACHE_TTL_S * 2:
+            return current[0]
         raise _invalid_client("failed to fetch client JWKS") from None
     if jwks is None:
         raise _invalid_client("failed to fetch client JWKS")
-    _cache_set(key, jwks, now)
     return jwks
 
 
-async def _refetch_client_jwks(client: dict[str, Any]) -> dict[str, Any] | None:
-    """TS ``refetchClientJwks``: bypass the cache once after a key miss (client key rotation)."""
+async def _refetch_client_jwks(
+    client: dict[str, Any], requested_sequence: int
+) -> dict[str, Any] | None:
+    """TS ``refetchClientJwks``: bypass the cache once after a key miss (client key rotation).
+    Only a fetch that started after the assertion arrived is shared: an earlier one may
+    predate the key the assertion names."""
     if not client.get("jwksUri"):
         return None
     try:
-        jwks = await _fetch_jwks_from_uri(client["jwksUri"])
+        return await _load_jwks(
+            _cache_key(client),
+            client["jwksUri"],
+            lambda fetch: fetch.sequence >= requested_sequence,
+        )
     except Exception:
         return None
-    if jwks is not None:
-        _cache_set(_cache_key(client), jwks, time.time())
-    return jwks
 
 
 class _NoMatchingKey(Exception):
@@ -249,6 +386,7 @@ def _verify_with_jwks(
                 audience=options["audience"],
                 issuer=options["issuer"],
                 subject=options["subject"],
+                leeway=options["leeway"],
                 # jose leaves a future iat alone; consume_client_assertion bounds it instead.
                 options={"verify_iat": False},
             )
@@ -258,6 +396,17 @@ def _verify_with_jwks(
 
 
 # --- assertion hygiene + jti replay (client-assertion.ts:346) -------------------------
+
+#: TS MAX_ASSERTION_CLOCK_TOLERANCE_SECONDS (f2428340b): RFC 7519 §4.1.4 leeway cap.
+_MAX_ASSERTION_CLOCK_TOLERANCE_S = 60
+
+
+def _clock_tolerance(opts: Any) -> float:
+    """TS ``getAssertionClockTolerance``: negative, non-finite or non-number is 0."""
+    value = getattr(opts, "assertion_clock_tolerance", 0)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not value >= 0:
+        return 0
+    return min(value, _MAX_ASSERTION_CLOCK_TOLERANCE_S) if math.isfinite(value) else 0
 
 
 async def consume_client_assertion(
@@ -272,18 +421,23 @@ async def consume_client_assertion(
         raise _invalid_client("client assertion aud does not match the endpoint")
 
     max_lifetime = getattr(opts, "assertion_max_lifetime", None) or 300
+    tolerance = _clock_tolerance(opts)
     now = math.floor(time.time())
     exp = payload.get("exp")
     if not isinstance(exp, (int, float)) or isinstance(exp, bool):
         raise _invalid_client("client assertion must include exp claim")
-    if exp <= now:
+    if exp <= now - tolerance:
         raise _invalid_client("client assertion has expired")
-    if exp - now > max_lifetime:
+    if exp - now > max_lifetime + tolerance:
         raise _invalid_client(
             f"client assertion exp is too far in the future (max {max_lifetime}s)"
         )
     iat = payload.get("iat")
-    if isinstance(iat, (int, float)) and not isinstance(iat, bool) and now - iat > max_lifetime:
+    if (
+        isinstance(iat, (int, float))
+        and not isinstance(iat, bool)
+        and now - iat > max_lifetime + tolerance
+    ):
         raise _invalid_client(f"client assertion iat is too far in the past (max {max_lifetime}s)")
     jti = payload.get("jti")
     if not isinstance(jti, str) or not jti:
@@ -293,7 +447,8 @@ async def consume_client_assertion(
     try:
         await ctx.adapter.create(
             "oauthClientAssertion",
-            {"id": jti_id, "expiresAt": datetime.fromtimestamp(exp, tz=timezone.utc)},
+            # The tombstone outlives exp by the tolerance (TS f2428340b).
+            {"id": jti_id, "expiresAt": datetime.fromtimestamp(exp + tolerance, tz=timezone.utc)},
             force_allow_id=True,
         )
     except Exception:
@@ -313,9 +468,17 @@ async def verify_client_assertion(
     client_assertion_type: str,
     client_id_hint: str | None,
     expected_audience: str | None,
+    *,
+    endpoint_audience_only: bool = False,
+    assert_client: Callable[[dict[str, Any]], None] | None = None,
 ) -> str:
     """TS ``verifyClientAssertion`` (client-assertion.ts:455). Returns the authenticated
-    ``client_id``. ``aud`` may name the serving endpoint or the issuer (801968e35)."""
+    ``client_id``. ``aud`` may name the serving endpoint or the issuer (801968e35).
+
+    ``endpoint_audience_only`` drops the issuer audience, so an assertion minted for another
+    endpoint cannot be redirected to one that changes credentials. ``assert_client`` runs on
+    the looked-up client before any key fetch or jti use (fe550a9c5)."""
+    requested_sequence = _peek_sequence()
     if client_assertion_type != CLIENT_ASSERTION_TYPE:
         raise _invalid_client("unsupported client_assertion_type")
     try:
@@ -329,32 +492,55 @@ async def verify_client_assertion(
         unverified = pyjwt.decode(client_assertion, options={"verify_signature": False})
     except Exception:
         raise _invalid_client("malformed client assertion: invalid JWT payload") from None
-    client_id = unverified.get("sub") or unverified.get("iss")
-    if not client_id:
-        raise _invalid_client(
-            "client assertion must contain sub or iss claim identifying the client"
-        )
-    if client_id_hint and client_id_hint != client_id:
+    # TS b39c50f98: both claims, equal, non-empty strings of a client_id's size, checked
+    # before the lookup so nothing else reaches the database
+    sub, iss = unverified.get("sub"), unverified.get("iss")
+    if not (
+        isinstance(sub, str)
+        and isinstance(iss, str)
+        and 0 < len(sub) <= MAX_CLIENT_ID_LENGTH
+        and sub == iss
+    ):
+        raise _invalid_client("client assertion must contain matching non-empty sub and iss claims")
+    client_id = sub
+    if client_id_hint is not None and client_id_hint != client_id:
         raise _invalid_client("client_id in body does not match assertion sub/iss")
 
     client = await get_client(ctx, opts, client_id)
     if not client:
-        raise _invalid_client("unknown client")
+        raise _invalid_client("client not found")  # TS 61c913da7
     if client.get("disabled"):
         raise _invalid_client("client is disabled")
     if client.get("tokenEndpointAuthMethod") != "private_key_jwt":
         raise _invalid_client("client is not registered for private_key_jwt authentication")
+    if assert_client is not None:
+        assert_client(client)
 
     jwks = await _fetch_client_jwks(ctx, client)
     base = f"{ctx.auth.base_url}{ctx.auth.base_path}"
     endpoint_audience = expected_audience or f"{base}/oauth2/token"
-    accepted = list(dict.fromkeys([endpoint_audience, get_issuer(ctx, opts)]))
-    options = {"issuer": client_id, "subject": client_id, "audience": accepted}
-    failed = _invalid_client("client assertion signature verification failed", 401)
+    accepted = (
+        [endpoint_audience]
+        if endpoint_audience_only
+        else list(dict.fromkeys([endpoint_audience, get_issuer(ctx, opts)]))
+    )
+    options = {
+        "issuer": client_id,
+        "subject": client_id,
+        "audience": accepted,
+        "leeway": _clock_tolerance(opts),  # jose clockTolerance on exp and nbf
+    }
+    # TS d04ea262d: the 401 carries a Basic challenge.
+    failed = OAuthError(
+        401,
+        "invalid_client",
+        "client assertion signature verification failed",
+        headers=challenge_headers(BASIC_CHALLENGE),
+    )
     try:
         payload = _verify_with_jwks(client_assertion, jwks, header, options)
     except _NoMatchingKey:
-        refreshed = await _refetch_client_jwks(client)
+        refreshed = await _refetch_client_jwks(client, requested_sequence)
         if refreshed is None:
             raise failed from None
         try:

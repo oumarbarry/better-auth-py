@@ -36,6 +36,7 @@ from typing import Any, ClassVar
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 from ..adapters.base import Where
+from ..adapters.errors import is_unique_violation
 from ..crypto import generate_random_string
 from ..plugins import Plugin, RateLimitRule, Route
 from ..schema import Field, Schema
@@ -91,10 +92,6 @@ _DEVICE_CODE_ALPHABET = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ012
 _USER_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 _DEFAULT_USER_CODE = re.compile(f"^[{_USER_CODE_ALPHABET}]+$", re.IGNORECASE)
 _MAX_GENERATION_ATTEMPTS = 3
-#: TS ``isUniqueConstraintError`` message test (routes.ts:34).
-_UNIQUE_VIOLATION = re.compile(
-    r"unique(?: key)? constraint|duplicate (?:entry|key)|e11000", re.IGNORECASE
-)
 _BASE_REQUEST_FIELDS = ("client_id", "user_id", "scope")
 _NO_STORE = [("Cache-Control", "no-store"), ("Pragma", "no-cache")]
 
@@ -216,16 +213,6 @@ def _normalize_base_request(body: dict[str, Any], pairs: list[tuple[str, str]] |
         if len(values) > 1:
             raise _fail(400, "invalid_request", f"{name} must not be repeated")
         body[name] = values[0] if values else None
-
-
-def _is_unique_violation(error: Exception) -> bool:
-    identifiers = {
-        str(getattr(error, attr, "")) for attr in ("code", "errcode", "errno", "number", "pgcode")
-    }
-    known = {"11000", "1062", "2067", "23505", "2601", "2627", "ER_DUP_ENTRY", "P2002"}
-    return bool(identifiers & (known | {"SQLITE_CONSTRAINT_UNIQUE"})) or bool(
-        _UNIQUE_VIOLATION.search(str(error))
-    )
 
 
 def _validate_generated_code(code: Any, label: str) -> str:
@@ -480,7 +467,7 @@ class DeviceAuthorizationPlugin(Plugin):
                     },
                 )
             except Exception as error:
-                if not _is_unique_violation(error):
+                if not is_unique_violation(error):
                     raise
                 continue
 
@@ -517,7 +504,7 @@ class DeviceAuthorizationPlugin(Plugin):
         if self.validate_client is not None and not await _maybe_await(
             self.validate_client(client_id)
         ):
-            raise _fail(400, "invalid_grant", "Invalid client ID")
+            raise _fail(400, "invalid_client", "Invalid client ID")  # RFC 6749 5.2 (5eb69d837)
 
         async def authorize(record: dict[str, Any]) -> tuple[Where, Any]:
             if record.get("clientId") and record["clientId"] != client_id:
@@ -574,6 +561,13 @@ class DeviceAuthorizationPlugin(Plugin):
             )
             if claimed is not None:
                 record["userId"] = user_id
+            else:
+                # a concurrent lookup claimed it first, maybe for this same user: the stored
+                # owner decides who may review it (a277020fa)
+                current = await ctx.adapter.find_one("deviceCode", [Where("id", record["id"])])
+                if current is None:
+                    raise _fail(400, "invalid_request", ERROR_CODES["INVALID_USER_CODE"])
+                record["userId"], record["status"] = current.get("userId"), current["status"]
 
         owner = user_id is not None and record.get("userId") == user_id
         response: dict[str, Any] = {}

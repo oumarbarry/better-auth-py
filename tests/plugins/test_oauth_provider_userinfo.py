@@ -192,9 +192,8 @@ async def test_userinfo_missing_bearer_401():
         assert res.status_code == 401
         assert res.json()["error"] == "invalid_request"
         assert res.json()["error_description"] == "access token not found"  # userinfo.ts:118
-        # Wire parity with userinfo.ts:118: TS sets no WWW-Authenticate header
-        # (only the client-side mcp.ts, excluded from the port, does).
-        assert "www-authenticate" not in res.headers
+        # 139302823: a request without a token is offered both schemes.
+        assert res.headers["www-authenticate"].startswith("Bearer, DPoP algs=")
 
 
 async def test_userinfo_profile_claims_subset():

@@ -177,5 +177,7 @@ reset-password tokens are stored in the database (email-verification tokens
 stay stateless HS256 JWTs, as in TypeScript); bearer reading is core rather
 than a plugin. The account cookie (`useAccountCookie`) and the `jwe` cookie
 cache strategy are not ported. SAML (part of `sso`), `scim`, `stripe` and the
-JavaScript client/expo/electron/cli packages are out of scope. This is a
+JavaScript client/expo/electron/cli packages are out of scope. The `mcp` and
+`cimd` packages are planned for 1.3, and translated error messages (`i18n`)
+for later. This is a
 server-side port.

@@ -30,15 +30,15 @@ from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from typing import Any, ClassVar
 
-from ..access_control import ADMIN_DEFAULT_ROLES, Role
+from ..access_control import ADMIN_DEFAULT_ROLES, PERMISSION_SHAPE, Role, is_permission_request
 from ..adapters.base import Where
 from ..crypto import generate_id, sign_value, unsign_value
 from ..endpoints import EMAIL_RE, assert_password_not_too_long, validate_password
 from ..ip import get_request_ip
 from ..plugins import HookSet, Plugin, PluginHook, Route
-from ..schema import Field, Schema
+from ..schema import Field, Schema, assert_queryable_field
 from ..session import build_cookie, clear_cookie, cookie_name, get_session
-from ..types import APIError, AuthResponse, Ctx
+from ..types import APIError, AuthResponse, Ctx, no_store_headers
 
 #: TS ``ADMIN_ERROR_CODES`` (error-codes.ts) — exact strings; the dict KEY is the wire
 #: ``code`` and the value is the human message (both land on the response body).
@@ -61,6 +61,7 @@ ADMIN_ERROR_CODES: dict[str, str] = {
     "NO_DATA_TO_UPDATE": "No data to update",
     "YOU_ARE_NOT_ALLOWED_TO_UPDATE_USERS": "You are not allowed to update users",
     "YOU_CANNOT_REMOVE_YOURSELF": "You cannot remove yourself",
+    "USER_ID_CANNOT_BE_UPDATED": "User id cannot be updated",
     "YOU_ARE_NOT_ALLOWED_TO_SET_NON_EXISTENT_VALUE": (
         "You are not allowed to set a non-existent role value"
     ),
@@ -358,6 +359,12 @@ class AdminPlugin(Plugin):
             assert_password_not_too_long(ctx.auth, body["password"])  # admin/routes.ts:434
         if await ctx.internal.find_user_by_email(email) is not None:
             raise _err(400, "USER_ALREADY_EXISTS_USE_ANOTHER_EMAIL")
+        # hashed first, like TS: a refused password must not leave a user behind
+        hashed = (
+            await ctx.auth.hash_password_checked(body["password"], ctx.request.path)
+            if body.get("password")
+            else None
+        )
 
         user = await ctx.internal.create_user(
             {
@@ -375,10 +382,9 @@ class AdminPlugin(Plugin):
         )
         if user is None:
             raise _err(500, "FAILED_TO_CREATE_USER")
-        if body.get("password"):
-            hashed = await ctx.auth.hash_password_checked(body["password"], ctx.request.path)
+        if hashed is not None:
             # TS linkAccount == createAccount (byte-identical); create_account covers it.
-            await ctx.internal.create_account(
+            account = await ctx.internal.create_account(
                 {
                     "accountId": user["id"],
                     "providerId": "credential",
@@ -386,6 +392,9 @@ class AdminPlugin(Plugin):
                     "userId": user["id"],
                 }
             )
+            if account is None:  # TS 956eb2f14: a vetoed account takes its user with it
+                await ctx.adapter.delete("user", [Where("id", user["id"])])
+                raise _err(500, "FAILED_TO_CREATE_USER")
         return AuthResponse(body={"user": ctx.auth.parse_user_output(user)})
 
     async def _update_user(self, ctx: Ctx) -> AuthResponse:
@@ -397,6 +406,8 @@ class AdminPlugin(Plugin):
             raise _err(400, "NO_DATA_TO_UPDATE")
         if "password" in data:
             raise _err(400, "PASSWORD_CANNOT_BE_UPDATED_VIA_UPDATE_USER")
+        if "id" in data:  # the primary key, and the identity admin_user_ids checks (3f1719302)
+            raise _err(400, "USER_ID_CANNOT_BE_UPDATED")
 
         user_id = str(body["userId"])
 
@@ -440,7 +451,7 @@ class AdminPlugin(Plugin):
         if await ctx.adapter.find_one("user", [Where("id", user_id)]) is None:
             raise _not_found()
 
-        updated = await ctx.internal.update_user(user_id, data)
+        updated = await ctx.internal.update_user(user_id, data, ctx=ctx)
         if data.get("banned") is True:
             await ctx.internal.delete_user_sessions(user_id)
         return AuthResponse(body=ctx.auth.parse_user_output(updated))
@@ -449,6 +460,14 @@ class AdminPlugin(Plugin):
         session = await self._admin_session(ctx)
         self._require(session, {"user": ["list"]}, "YOU_ARE_NOT_ALLOWED_TO_LIST_USERS")
         q = ctx.request.query
+        # TS admin/routes.ts listUsersQuerySchema: search covers email or name only
+        if q.get("searchField") not in (None, "email", "name"):
+            raise APIError(400, "VALIDATION_ERROR", "[query.searchField] Invalid option")
+        for field in (
+            q.get("filterField") or ("email" if q.get("filterValue") is not None else None),
+            q.get("sortBy"),
+        ):
+            assert_queryable_field(ctx.auth.schema["user"], field)
 
         where: list[Where] = []
         if q.get("searchValue"):
@@ -496,7 +515,10 @@ class AdminPlugin(Plugin):
         session = await self._admin_session(ctx)
         self._require(session, {"session": ["list"]}, "YOU_ARE_NOT_ALLOWED_TO_LIST_USERS_SESSIONS")
         sessions = await ctx.internal.list_sessions(str(ctx.body()["userId"]))
-        return AuthResponse(body={"sessions": [ctx.auth.parse_session_output(s) for s in sessions]})
+        return AuthResponse(
+            body={"sessions": [ctx.auth.parse_session_output(s) for s in sessions]},
+            headers=no_store_headers(),  # ours: the tokens of TS 352503768's list-sessions
+        )
 
     async def _ban_user(self, ctx: Ctx) -> AuthResponse:
         session = await self._admin_session(ctx)
@@ -617,7 +639,7 @@ class AdminPlugin(Plugin):
             raise APIError(500, "INTERNAL_SERVER_ERROR", "Failed to find user")
 
         raw = ctx.request.cookies().get(cookie_name(auth, "admin_session"))
-        admin_cookie = unsign_value(auth.secret, raw) if raw else None
+        admin_cookie = unsign_value(auth.verification_secrets, raw) if raw else None
         if not admin_cookie:
             raise APIError(500, "INTERNAL_SERVER_ERROR", "Failed to find admin session")
         admin_token, _, dont_remember_flag = admin_cookie.partition(":")
@@ -648,8 +670,10 @@ class AdminPlugin(Plugin):
         self._require(
             session, {"session": ["revoke"]}, "YOU_ARE_NOT_ALLOWED_TO_REVOKE_USERS_SESSIONS"
         )
-        await ctx.internal.delete_session(ctx.body()["sessionToken"])
-        return AuthResponse(body={"success": True})
+        token = ctx.body()["sessionToken"]
+        await ctx.internal.delete_session(token)
+        # a vetoed delete leaves the session alive: say so (7e229f009)
+        return AuthResponse(body={"success": await ctx.internal.find_session(token) is None})
 
     async def _revoke_user_sessions(self, ctx: Ctx) -> AuthResponse:
         session = await self._admin_session(ctx)
@@ -667,8 +691,11 @@ class AdminPlugin(Plugin):
             raise _err(400, "YOU_CANNOT_REMOVE_YOURSELF")
         if await ctx.adapter.find_one("user", [Where("id", user_id)]) is None:
             raise _not_found()
+        await ctx.internal.delete_user(user_id, ctx=ctx)  # cascades sessions + accounts
+        if await ctx.adapter.find_one("user", [Where("id", user_id)]) is not None:
+            # a vetoed delete keeps the user and their sessions (7e229f009)
+            raise APIError(400, "FAILED_TO_DELETE_USER", "Failed to delete user")
         await ctx.internal.delete_user_sessions(user_id)
-        await ctx.internal.delete_user(user_id)  # cascades sessions + accounts
         return AuthResponse(body={"success": True})
 
     async def _set_user_password(self, ctx: Ctx) -> AuthResponse:
@@ -684,19 +711,18 @@ class AdminPlugin(Plugin):
             raise _not_found()
 
         hashed = await ctx.auth.hash_password_checked(new_password, ctx.request.path)
-        accounts = await ctx.adapter.find_many("account", [Where("userId", user_id)])
-        has_credential = any(a.get("providerId") == "credential" for a in accounts)
-        if has_credential:
+        credential = [Where("userId", user_id), Where("providerId", "credential")]
+        if await ctx.adapter.count("account", credential):
             await ctx.internal.update_password(user_id, hashed)
-        else:
-            await ctx.internal.create_account(
-                {
-                    "userId": user_id,
-                    "providerId": "credential",
-                    "accountId": user_id,
-                    "password": hashed,
-                }
-            )
+        elif not await ctx.internal.create_account(
+            {
+                "userId": user_id,
+                "providerId": "credential",
+                "accountId": user_id,
+                "password": hashed,
+            }
+        ):  # TS 956eb2f14: a vetoed account is not a password set
+            raise APIError(400, "FAILED_TO_UPDATE_USER", "Failed to update user")
         return AuthResponse(body={"status": True})
 
     async def _has_permission_endpoint(self, ctx: Ctx) -> AuthResponse:
@@ -706,6 +732,8 @@ class AdminPlugin(Plugin):
             raise APIError(
                 400, "BAD_REQUEST", "invalid permission check. no permission(s) were passed."
             )
+        if not is_permission_request(permissions):
+            raise APIError(400, "INVALID_BODY", PERMISSION_SHAPE)
         # Session required (HTTP-only port); TS checks the session user's own permissions.
         session = await self._admin_session(ctx)
         user = session["user"]

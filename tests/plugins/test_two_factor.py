@@ -16,7 +16,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from typing import Any
+
+import pytest
 
 from better_auth import SessionOptions, Where
 from better_auth.config import CookieCache
@@ -120,10 +123,17 @@ def set_cookies(resp: Any) -> dict[str, tuple[str, dict[str, str]]]:
     return out
 
 
-async def sign_up(s: Session, email: str = "user@example.com", password: str = PW) -> str:
+async def sign_up(
+    s: Session, email: str = "user@example.com", password: str = PW, *, verified: bool = True
+) -> str:
+    """Sign up; the email is marked verified unless ``verified=False``, since enabling
+    two-factor is refused on an unverified email."""
     resp = await s.post("/sign-up/email", {"email": email, "password": password, "name": "U"})
     assert resp.status == 200, resp.body
-    return resp.body["user"]["id"]
+    uid = resp.body["user"]["id"]
+    if verified:
+        await s.auth.adapter.update("user", [Where("id", uid)], {"emailVerified": True})
+    return uid
 
 
 async def row(auth: Any, user_id: str, table: str = "twoFactor") -> dict[str, Any] | None:
@@ -136,9 +146,11 @@ async def require_row(auth: Any, user_id: str, table: str = "twoFactor") -> dict
     return r
 
 
-async def totp_for(auth: Any, user_id: str, table: str = "twoFactor") -> str:
+async def totp_for(auth: Any, user_id: str, table: str = "twoFactor", *, offset: int = 0) -> str:
+    """The code ``offset`` periods from now; each code verifies once, so a test that
+    needs a second success in the same period asks for a neighbouring one."""
     r = await require_row(auth, user_id, table)
-    return generate_totp(symmetric_decrypt(SECRET, r["secret"]))
+    return generate_totp(symmetric_decrypt(SECRET, r["secret"]), now=time.time() + 30 * offset)
 
 
 async def enroll(
@@ -368,7 +380,9 @@ async def test_sign_in_verify_totp_mints_session() -> None:
 
     fresh = Session(auth)
     await fresh.post("/sign-in/email", {"email": "user@example.com", "password": PW})
-    verify = await fresh.post("/two-factor/verify-totp", {"code": await totp_for(auth, uid)})
+    verify = await fresh.post(
+        "/two-factor/verify-totp", {"code": await totp_for(auth, uid, offset=1)}
+    )
     assert verify.status == 200
     assert verify.body["token"]
     assert (await fresh.get("/get-session")).body is not None
@@ -385,6 +399,28 @@ async def test_missing_two_factor_cookie_is_rejected() -> None:
     res = await fresh.post("/two-factor/verify-otp", {"code": box["otp"]})
     assert res.status == 401
     assert res.body["message"] == ERROR_CODES["INVALID_TWO_FACTOR_COOKIE"]
+
+
+async def test_expired_two_factor_challenge_is_rejected() -> None:
+    # TS d34e6b130 verify-two-factor.ts: the challenge row's expiresAt is checked
+    from datetime import timedelta
+
+    from better_auth.session import utcnow
+
+    auth, box, _plugin = build()
+    _s, uid = await enroll(auth)
+    fresh = Session(auth)
+    await fresh.post("/sign-in/email", {"email": "user@example.com", "password": PW})
+    rows = await auth.adapter.find_many("verification", [Where("value", uid)])
+    for r in rows:
+        await auth.adapter.update(
+            "verification", [Where("id", r["id"])], {"expiresAt": utcnow() - timedelta(seconds=1)}
+        )
+    box["calls"].clear()
+    res = await fresh.post("/two-factor/send-otp", {})
+    assert res.status == 401
+    assert res.body["message"] == ERROR_CODES["INVALID_TWO_FACTOR_COOKIE"]
+    assert box["calls"] == []
 
 
 async def test_wrong_totp_on_sign_in_returns_invalid_code() -> None:
@@ -677,6 +713,23 @@ async def test_disable_clears_two_factor_and_revokes_trust() -> None:
     assert res.body["user"]["email"] == "user@example.com"
 
 
+async def test_replaced_session_keeps_its_creation_time() -> None:
+    # TS 6b883aca5: enabling or disabling 2FA must not make a stale session fresh
+    from datetime import timedelta
+
+    from better_auth.session import utcnow
+
+    auth, _box, _plugin = build()
+    s, uid = await enroll(auth)
+    old = utcnow() - timedelta(days=2)
+    await auth.adapter.update("session", [Where("userId", uid)], {"createdAt": old})
+    res = await s.post("/two-factor/disable", {"password": PW})
+    assert res.status == 200
+    sessions = await auth.adapter.find_many("session", [Where("userId", uid)])
+    assert len(sessions) == 1
+    assert abs((sessions[0]["createdAt"] - old).total_seconds()) < 1
+
+
 async def test_disable_requires_valid_password() -> None:
     auth, _box, _plugin = build()
     s, _uid = await enroll(auth)
@@ -953,3 +1006,289 @@ async def test_spent_budget_fails_closed_when_challenge_invalidation_fails() -> 
         "code": "FAILED_TO_INVALIDATE_TWO_FACTOR_CHALLENGE",
         "message": "Failed to invalidate two-factor challenge",
     }
+
+
+# --- single-use TOTP codes (RFC 6238 section 5.2) ------------------------------------
+
+
+async def test_totp_code_used_at_enrollment_fails_at_sign_in() -> None:
+    auth, _box, _plugin = build()
+    s = Session(auth)
+    uid = await sign_up(s)
+    await s.post("/two-factor/enable", {"password": PW})
+    code = await totp_for(auth, uid)
+    assert (await s.post("/two-factor/verify-totp", {"code": code})).status == 200
+
+    fresh = Session(auth)
+    await fresh.post("/sign-in/email", {"email": "user@example.com", "password": PW})
+    res = await fresh.post("/two-factor/verify-totp", {"code": code})
+    assert res.status == 401
+    assert res.body["code"] == "INVALID_CODE"
+
+
+async def test_totp_code_verifies_once_across_sign_ins() -> None:
+    auth, _box, _plugin = build()
+    _s, uid = await enroll(auth)
+    code = await totp_for(auth, uid, offset=1)
+    first, second = Session(auth), Session(auth)
+    for s in (first, second):
+        await s.post("/sign-in/email", {"email": "user@example.com", "password": PW})
+    assert (await first.post("/two-factor/verify-totp", {"code": code})).status == 200
+    res = await second.post("/two-factor/verify-totp", {"code": code})
+    assert res.body["code"] == "INVALID_CODE"
+
+
+async def test_totp_code_verifies_once_with_secondary_storage_only() -> None:
+    from better_auth.secondary_storage import MemorySecondaryStorage
+
+    plugin = TwoFactorPlugin()
+    auth = make_auth(plugins=[plugin], secondary_storage=MemorySecondaryStorage())
+    _s, uid = await enroll(auth)
+    code = await totp_for(auth, uid, offset=1)
+    first, second = Session(auth), Session(auth)
+    for s in (first, second):
+        await s.post("/sign-in/email", {"email": "user@example.com", "password": PW})
+    assert (await first.post("/two-factor/verify-totp", {"code": code})).status == 200
+    res = await second.post("/two-factor/verify-totp", {"code": code})
+    assert res.body["code"] == "INVALID_CODE"
+
+
+async def test_concurrent_requests_with_one_totp_code_succeed_once() -> None:
+    auth, _box, _plugin = build()
+    _s, uid = await enroll(auth)
+    code = await totp_for(auth, uid, offset=1)
+    sessions = [Session(auth) for _ in range(5)]
+    for s in sessions:
+        await s.post("/sign-in/email", {"email": "user@example.com", "password": PW})
+    results = await asyncio.gather(
+        *(s.post("/two-factor/verify-totp", {"code": code}) for s in sessions)
+    )
+    assert sorted(r.status for r in results) == [200, 401, 401, 401, 401]
+
+
+async def test_concurrent_totp_claims_without_increment_succeed_once() -> None:
+    from better_auth.secondary_storage import MemorySecondaryStorage
+
+    class PlainStorage:
+        """A storage with only get, set and delete: no atomic increment."""
+
+        def __init__(self) -> None:
+            self.inner = MemorySecondaryStorage()
+
+        async def get(self, key: str) -> str | None:
+            value = await self.inner.get(key)
+            for _ in range(5):  # widen the gap between the read and the write
+                await asyncio.sleep(0)
+            return value
+
+        async def set(self, key: str, value: str, ttl: int | None = None) -> None:
+            await self.inner.set(key, value, ttl)
+
+        async def delete(self, key: str) -> None:
+            await self.inner.delete(key)
+
+    auth = make_auth(plugins=[TwoFactorPlugin()], secondary_storage=PlainStorage())
+    _s, uid = await enroll(auth)
+    code = await totp_for(auth, uid, offset=1)
+    sessions = [Session(auth) for _ in range(4)]
+    for s in sessions:
+        await s.post("/sign-in/email", {"email": "user@example.com", "password": PW})
+    results = await asyncio.gather(
+        *(s.post("/two-factor/verify-totp", {"code": code}) for s in sessions)
+    )
+    assert sorted(r.status for r in results) == [200, 401, 401, 401]
+
+
+# --- vetoed verification rows (TS bde96d18d) ------------------------------------------
+
+
+def _veto(auth: Any) -> None:
+    auth.internal.hooks.append({"verification": {"create": {"before": lambda *_: False}}})
+
+
+async def test_vetoed_sign_in_challenge_fails() -> None:
+    auth, _box, _plugin = build()
+    await enroll(auth)
+    _veto(auth)
+    res = await Session(auth).post("/sign-in/email", {"email": "user@example.com", "password": PW})
+    assert (res.status, res.body["code"]) == (500, "FAILED_TO_CREATE_VERIFICATION")
+
+
+async def test_vetoed_otp_is_not_sent() -> None:
+    auth, box, _plugin = build()
+    await enroll(auth)
+    fresh = Session(auth)
+    await fresh.post("/sign-in/email", {"email": "user@example.com", "password": PW})
+    _veto(auth)
+    res = await fresh.post("/two-factor/send-otp", {})
+    assert (res.status, res.body["code"]) == (500, "FAILED_TO_CREATE_VERIFICATION")
+    assert box["calls"] == []
+
+
+async def test_vetoed_trust_record_leaves_the_device_untrusted() -> None:
+    auth, box, _plugin = build()
+    await enroll(auth)
+    fresh = Session(auth)
+    await fresh.post("/sign-in/email", {"email": "user@example.com", "password": PW})
+    await fresh.post("/two-factor/send-otp", {})
+    _veto(auth)
+    verify = await fresh.post("/two-factor/verify-otp", {"code": box["otp"], "trustDevice": True})
+    assert verify.status == 200
+    assert "better-auth.trust_device" not in set_cookies(verify)
+
+
+async def test_vetoed_trust_rotation_clears_the_cookie() -> None:
+    auth, box, _plugin = build()
+    await enroll(auth)
+    fresh = Session(auth)
+    await fresh.post("/sign-in/email", {"email": "user@example.com", "password": PW})
+    await fresh.post("/two-factor/send-otp", {})
+    verify = await fresh.post("/two-factor/verify-otp", {"code": box["otp"], "trustDevice": True})
+    trusted = Session(auth)
+    trusted.cookies["better-auth.trust_device"] = set_cookies(verify)["better-auth.trust_device"][0]
+    _veto(auth)
+    signin = await trusted.post("/sign-in/email", {"email": "user@example.com", "password": PW})
+    assert signin.status == 200 and signin.body.get("twoFactorRedirect") is None
+    assert set_cookies(signin)["better-auth.trust_device"][0] == ""
+
+
+# --- backup codes read the stored user (TS d079059d5) ---------------------------------
+
+
+async def test_backup_codes_from_a_session_cached_before_enrollment() -> None:
+    auth, _box, _plugin = build(session=SessionOptions(cookie_cache=CookieCache(enabled=True)))
+    s = Session(auth)
+    uid = await sign_up(s)
+    stale = Session(auth)  # a second device, its cache says twoFactorEnabled is false
+    await stale.post("/sign-in/email", {"email": "user@example.com", "password": PW})
+    await s.post("/two-factor/enable", {"password": PW})
+    await s.post("/two-factor/verify-totp", {"code": await totp_for(auth, uid)})
+    res = await stale.post("/two-factor/generate-backup-codes", {"password": PW})
+    assert res.status == 200, res.body
+    await auth.adapter.delete_many("session", [Where("userId", uid)])
+    res = await stale.post("/two-factor/generate-backup-codes", {"password": PW})
+    assert res.status == 401  # revoked, even while the cookie cache still holds it
+
+
+# --- imported Base32 TOTP secrets (TS d2cb7f56c) --------------------------------------
+
+
+@pytest.mark.parametrize("imported", ["JBSWY3DPEHPK3PXP", "jbswy3dpehpk3pxp"])
+async def test_imported_base32_totp_secret(imported: str) -> None:
+    import base64
+
+    auth, _box, _plugin = build()
+    s = Session(auth)
+    uid = await sign_up(s)
+    await s.post("/two-factor/enable", {"password": PW})
+    tf = await require_row(auth, uid)
+    stored = symmetric_encrypt(SECRET, f"base32:{imported}")
+    await auth.adapter.update("twoFactor", [Where("id", tf["id"])], {"secret": stored})
+    key = base64.b32decode("JBSWY3DPEHPK3PXP")
+    res = await s.post("/two-factor/verify-totp", {"code": generate_totp(key)})
+    assert res.status == 200, res.body
+    uri = await s.post("/two-factor/get-totp-uri", {"password": PW})
+    assert "secret=JBSWY3DPEHPK3PXP&" in uri.body["totpURI"]
+
+
+# --- a resent OTP survives a wrong guess (TS 61bfa16c5) -------------------------------
+
+
+async def test_wrong_guess_does_not_shadow_a_code_resent_meanwhile() -> None:
+    auth, box, _plugin = build()
+    await enroll(auth)
+    fresh = Session(auth)
+    await fresh.post("/sign-in/email", {"email": "user@example.com", "password": PW})
+    await fresh.post("/two-factor/send-otp", {})
+    internal = auth.internal
+    real = internal.consume_verification_value
+
+    async def consume_then_resend(identifier: str, *a: Any, **kw: Any) -> Any:
+        consumed = await real(identifier, *a, **kw)
+        if identifier.startswith("2fa-otp-") and consumed:
+            internal.consume_verification_value = real
+            await fresh.post("/two-factor/send-otp", {})  # resend while the guess is checked
+        return consumed
+
+    internal.consume_verification_value = consume_then_resend
+    wrong = "000000" if box["otp"] != "000000" else "111111"
+    assert (await fresh.post("/two-factor/verify-otp", {"code": wrong})).status == 401
+    res = await fresh.post("/two-factor/verify-otp", {"code": box["otp"]})
+    assert res.status == 200, res.body
+
+
+# --- an unverified email cannot enable two-factor (maintainer decision 29/12) ---------
+# Someone signs up with another person's email. If the app lets unverified users sign
+# in, a second factor would lock the real owner out after they prove the email.
+
+
+async def _unverify(auth: Any, uid: str) -> None:
+    await auth.adapter.update("user", [Where("id", uid)], {"emailVerified": False})
+
+
+@pytest.mark.parametrize("method", ["totp", "otp"])
+async def test_enable_is_refused_while_the_email_is_unverified(method: str) -> None:
+    auth, _box, _plugin = build()
+    s = Session(auth)
+    uid = await sign_up(s, verified=False)
+    res = await s.post("/two-factor/enable", {"password": PW, "method": method})
+    assert res.status == 403
+    assert res.body == {"code": "EMAIL_NOT_VERIFIED", "message": ERROR_CODES["EMAIL_NOT_VERIFIED"]}
+    assert await row(auth, uid) is None
+    user = await auth.adapter.find_one("user", [Where("id", uid)])
+    assert user["twoFactorEnabled"] is False
+
+
+async def test_allow_unverified_email_turns_the_refusal_off() -> None:
+    auth, _box, _plugin = build(allow_unverified_email=True)
+    s = Session(auth)
+    uid = await sign_up(s, verified=False)
+    assert (await s.post("/two-factor/enable", {"password": PW})).status == 200
+    verify = await s.post("/two-factor/verify-totp", {"code": await totp_for(auth, uid)})
+    assert verify.status == 200, verify.body
+
+
+async def test_verify_totp_does_not_finish_enrollment_on_an_unverified_email() -> None:
+    # a row started before the email lost its verified flag (or before the upgrade)
+    auth, _box, _plugin = build()
+    s = Session(auth)
+    uid = await sign_up(s)
+    assert (await s.post("/two-factor/enable", {"password": PW})).status == 200
+    await _unverify(auth, uid)
+    res = await s.post("/two-factor/verify-totp", {"code": await totp_for(auth, uid)})
+    assert res.status == 403 and res.body["code"] == "EMAIL_NOT_VERIFIED"
+    user = await auth.adapter.find_one("user", [Where("id", uid)])
+    assert user["twoFactorEnabled"] is False
+    assert (await require_row(auth, uid))["verified"] is False
+
+
+async def test_verify_otp_does_not_enable_on_an_unverified_email() -> None:
+    auth, box, _plugin = build()
+    s = Session(auth)
+    uid = await sign_up(s, verified=False)
+    assert (await s.post("/two-factor/send-otp", {})).status == 200
+    res = await s.post("/two-factor/verify-otp", {"code": box["otp"]})
+    assert res.status == 403 and res.body["code"] == "EMAIL_NOT_VERIFIED"
+    user = await auth.adapter.find_one("user", [Where("id", uid)])
+    assert user["twoFactorEnabled"] is False
+
+
+@pytest.mark.parametrize("through_reset", [False, True])
+async def test_proving_the_email_removes_a_second_factor_set_before(through_reset: bool) -> None:
+    # (a): the real owner proves the inbox, so what the squatter set up goes, 2FA included
+    auth, _box, _plugin = build(two_factor_table="secondFactor", allow_unverified_email=True)
+    s = Session(auth)
+    uid = await sign_up(s, verified=False)
+    assert (await s.post("/two-factor/enable", {"password": PW, "method": "otp"})).status == 200
+    await auth.adapter.create(
+        "secondFactor", {"userId": uid, "secret": "x", "backupCodes": "y", "verified": True}
+    )
+    if through_reset:
+        promoted = await auth.internal.reset_credential_password(
+            uid, "hash", revoke=True, verify_email=True
+        )
+    else:
+        promoted = await auth.internal.revoke_unproven_account_access(uid)
+    assert promoted is not None
+    assert promoted["emailVerified"] is True and promoted["twoFactorEnabled"] is False
+    assert await row(auth, uid, "secondFactor") is None

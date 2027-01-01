@@ -7,6 +7,7 @@ Port of TS ``packages/oauth-provider/src/metadata.ts`` and ``authorize.ts``
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit, urlunsplit
 
@@ -17,26 +18,25 @@ from .utils import (
     PRIVATE_KEY_JWT_SIGNING_ALGORITHMS,
     get_jwt_plugin,
     get_supported_grant_types,
-    is_loopback_host,
 )
 
 if TYPE_CHECKING:
     from ...auth import BetterAuth
+
+logger = logging.getLogger("better_auth")
 
 #: TS METADATA_CACHE_CONTROL.
 METADATA_CACHE_CONTROL = "public, max-age=15, stale-while-revalidate=15, stale-if-error=86400"
 
 
 def validate_issuer_url(issuer: str) -> str:
-    """HTTP->HTTPS for non-loopback, strip query/fragment/trailing slash, preserve path — TS
-    ``validateIssuerUrl``. Returns the input unchanged if it is not a parseable absolute URL."""
+    """Strip query/fragment/trailing slash, preserve path, TS ``validateIssuerUrl``. The scheme
+    is kept as configured: the issuer must match the ``iss`` of issued tokens (RFC 9207 §2.4,
+    a3f50d064). Returns the input unchanged if it is not a parseable absolute URL."""
     parts = urlsplit(issuer)
     if not parts.scheme or not parts.netloc:
         return issuer
-    scheme = parts.scheme
-    if scheme != "https" and not is_loopback_host(parts.netloc):
-        scheme = "https"
-    rebuilt = urlunsplit((scheme, parts.netloc, parts.path, "", ""))
+    rebuilt = urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
     return rebuilt.rstrip("/")
 
 
@@ -44,23 +44,58 @@ def _base_url(auth: BetterAuth) -> str:
     return f"{auth.base_url}{auth.base_path}"
 
 
-def _apply_metadata_extensions(auth: BetterAuth, opts: Any, document: dict[str, Any]) -> None:
-    """TS ``applyOAuthProviderMetadataExtensions`` (extensions.ts:315): companion plugins add
-    keys first-wins, never overriding what the provider already wrote."""
+def _apply_metadata_extensions(
+    auth: BetterAuth, opts: Any, kind: str, document: dict[str, Any]
+) -> None:
+    """TS ``applyOAuthProviderMetadataExtensions`` (extensions.ts:381): companion plugins add
+    keys first-wins, never overriding what the provider already wrote. A key two extensions
+    contribute keeps the first value and logs a warning (be0d01c8c)."""
+    base = set(document)
     for contribute in getattr(opts, "extension_metadata", None) or []:
         for key, value in contribute(auth).items():
-            document.setdefault(key, value)
+            if key not in document:
+                document[key] = value
+            elif key not in base:
+                logger.warning(
+                    "oauth-provider: two extensions contributed the discovery metadata key "
+                    f'"{key}" to {kind}; keeping the first-registered value.'
+                )
+
+
+def _configured_issuer(auth: BetterAuth, opts: Any) -> str:
+    """TS ``getConfiguredIssuer``: the jwt plugin issuer, else the base URL, as configured."""
+    jwt_plugin = None if getattr(opts, "disable_jwt_plugin", False) else get_jwt_plugin(auth)
+    return (getattr(jwt_plugin, "issuer", None) if jwt_plugin else None) or _base_url(auth)
 
 
 def _issuer(auth: BetterAuth, opts: Any) -> str:
-    jwt_plugin = None if getattr(opts, "disable_jwt_plugin", False) else get_jwt_plugin(auth)
-    raw = (getattr(jwt_plugin, "issuer", None) if jwt_plugin else None) or _base_url(auth)
-    return validate_issuer_url(raw)
+    return validate_issuer_url(_configured_issuer(auth, opts))
+
+
+def accepted_issuers(auth: BetterAuth, opts: Any) -> list[str]:
+    """TS ``getAcceptedIssuers`` (0c6305e21): the published issuer and, when it differs, the
+    configured value this server's own tokens carry (a trailing slash, for example)."""
+    configured = _configured_issuer(auth, opts)
+    issuer = validate_issuer_url(configured)
+    return [issuer] if configured == issuer else [issuer, configured]
 
 
 def build_auth_server_metadata(auth: BetterAuth, opts: Any) -> dict[str, Any]:
-    """RFC 8414 authorization-server metadata — TS ``authServerMetadata`` with the OIDC-plugin
-    overrides applied (scopes/DCR/public-client/grants/jwt-disabled)."""
+    """RFC 8414 authorization-server metadata, extension keys included."""
+    document = _auth_server_document(auth, opts)
+    _apply_metadata_extensions(auth, opts, "oauth-authorization-server", document)
+    return document
+
+
+def _advertised_auth_methods(opts: Any) -> list[str] | None:
+    return (getattr(opts, "advertised_metadata", None) or {}).get(
+        "token_endpoint_auth_methods_supported"
+    )
+
+
+def _auth_server_document(auth: BetterAuth, opts: Any) -> dict[str, Any]:
+    """TS ``authServerMetadata`` with the OIDC-plugin overrides applied
+    (scopes/DCR/public-client/grants/jwt-disabled), before extensions."""
     base = _base_url(auth)
     jwt_disabled = bool(getattr(opts, "disable_jwt_plugin", False))
     jwt_plugin = None if jwt_disabled else get_jwt_plugin(auth)
@@ -78,13 +113,14 @@ def build_auth_server_metadata(auth: BetterAuth, opts: Any) -> dict[str, Any]:
         jwks_uri = getattr(jwt_plugin, "remote_url", None) or f"{base}{jwks_path}"
 
     response_types_supported = [] if "authorization_code" not in grant_types else ["code"]
-    token_endpoint_auth_methods = [
-        *(["none"] if public_client else []),
-        "client_secret_basic",
-        "client_secret_post",
-        "private_key_jwt",
-    ]
     endpoint_auth_methods = ["client_secret_basic", "client_secret_post", "private_key_jwt"]
+    # TS metadata.ts:130 (dd04a8838): advertised_metadata overrides the derived list, and
+    # revocation lists "none" exactly when the token endpoint does (dc7e2c3a6).
+    token_endpoint_auth_methods = _advertised_auth_methods(opts) or [
+        *(["none"] if public_client else []),
+        *endpoint_auth_methods,
+    ]
+    none_first = ["none"] if "none" in token_endpoint_auth_methods else []
     signing_algs = list(PRIVATE_KEY_JWT_SIGNING_ALGORITHMS)
     metadata: dict[str, Any] = {
         "scopes_supported": scopes_supported,
@@ -103,7 +139,7 @@ def build_auth_server_metadata(auth: BetterAuth, opts: Any) -> dict[str, Any]:
         "token_endpoint_auth_signing_alg_values_supported": signing_algs,
         "introspection_endpoint_auth_methods_supported": endpoint_auth_methods,
         "introspection_endpoint_auth_signing_alg_values_supported": signing_algs,
-        "revocation_endpoint_auth_methods_supported": endpoint_auth_methods,
+        "revocation_endpoint_auth_methods_supported": [*none_first, *endpoint_auth_methods],
         "revocation_endpoint_auth_signing_alg_values_supported": signing_algs,
         "code_challenge_methods_supported": ["S256"],
         "authorization_response_iss_parameter_supported": True,
@@ -115,9 +151,7 @@ def build_auth_server_metadata(auth: BetterAuth, opts: Any) -> dict[str, Any]:
         "backchannel_logout_supported": not jwt_disabled,
         "backchannel_logout_session_supported": not jwt_disabled,
     }
-    document = {k: v for k, v in metadata.items() if v is not None}
-    _apply_metadata_extensions(auth, opts, document)
-    return document
+    return {k: v for k, v in metadata.items() if v is not None}
 
 
 def build_oidc_server_metadata(auth: BetterAuth, opts: Any) -> dict[str, Any]:
@@ -134,7 +168,7 @@ def build_oidc_server_metadata(auth: BetterAuth, opts: Any) -> dict[str, Any]:
     else:
         id_token_algs = ["EdDSA"]
 
-    metadata = dict(build_auth_server_metadata(auth, opts))
+    metadata = _auth_server_document(auth, opts)
     metadata.update(
         {
             "claims_supported": get_supported_claims(opts),
@@ -152,7 +186,7 @@ def build_oidc_server_metadata(auth: BetterAuth, opts: Any) -> dict[str, Any]:
             "prompt_values_supported": ["login", "consent", "create", "select_account", "none"],
         }
     )
-    _apply_metadata_extensions(auth, opts, metadata)
+    _apply_metadata_extensions(auth, opts, "openid-configuration", metadata)
     return metadata
 
 

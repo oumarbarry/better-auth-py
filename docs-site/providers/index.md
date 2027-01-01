@@ -174,6 +174,43 @@ auth_method = TokenEndpointAuth(
 
 A client secret cannot be combined with `private_key_jwt` or `none`.
 
+### Storing your own values on the account
+
+`get_account_fields` saves values you choose on the provider account, such as
+the email the provider reports or the tenant the user signed in from. Declare
+each column in `account.additional_fields`, then return the values:
+
+```python
+from better_auth import AccountOptions, BetterAuth, Field, Google
+
+auth = BetterAuth(
+    secret=...,
+    account=AccountOptions(
+        additional_fields={"providerEmail": Field("string", required=False)}
+    ),
+    social_providers={
+        "google": Google(
+            client_id="…",
+            client_secret="…",
+            get_account_fields=lambda tokens, info: {"providerEmail": info.email},
+        ),
+    },
+)
+```
+
+The function receives the provider tokens and the user info, and may be async.
+It runs after the provider response is verified, in the redirect flow and in ID
+token sign-in and linking. The values are written when the account is created
+or linked, and again at each sign-in unless `update_account_on_sign_in` is off.
+One Tap and the OAuth proxy plugin do not call it.
+
+Keys that are not declared fields, fields marked `input=False`, and Better
+Auth's own columns (`id`, `userId`, `providerId`, `accountId`, the token and
+scope columns, `password`, `createdAt`, `updatedAt`) are ignored, so the
+function cannot rebind an account or replace its tokens. Return `None` to store
+nothing. If it raises, the redirect flow lands on your error URL with
+`error=unable_to_get_user_info`.
+
 ### Per-request parameters
 
 `POST /sign-in/social` and `POST /link-social` also accept:

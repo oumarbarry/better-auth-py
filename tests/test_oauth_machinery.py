@@ -828,7 +828,8 @@ async def test_link_social_id_token_updates_tokens_of_own_account():
         )
         assert r.status_code == 200, r.text
     [account] = await auth.adapter.find_many("account", [Where("providerId", "ctxp")])
-    assert account["accessToken"] == "new"
+    # an access token the provider never checked is not stored (1.1.2, TS de8576b2e)
+    assert account["accessToken"] == "old"
     assert account["idToken"] == "tok"
     assert account["scope"] == "openid"
 

@@ -19,7 +19,12 @@ from typing import Any
 from ...adapters.base import Where
 from ...session import utcnow
 from ...types import APIError, AuthResponse, Ctx
-from .authorize import get_issuer, get_oauth_state
+from .authorize import (
+    get_error_url,
+    get_issuer,
+    get_oauth_state,
+    resolve_trusted_redirect_uri,
+)
 from .claims import (
     filter_claims_request_user_info_claims,
     get_requested_user_info_claims,
@@ -30,7 +35,9 @@ from .claims import (
 from .signed_query import parse_query
 from .utils import (
     OAuthError,
+    find_consent,
     format_error_url,
+    get_consent_reference_id,
     is_session_fresh_for_signed_query,
     parse_prompt,
     remove_max_age_from_query,
@@ -107,19 +114,22 @@ async def consent_endpoint(ctx: Ctx, opts: Any, authorize: Any) -> Any:
         raise OAuthError(400, "invalid_request", "Claim not originally requested")
 
     # Strict boolean true.
+    # The client may have been disabled or its redirect_uri removed since /authorize, so
+    # revalidate before redirecting a denial (TS fd66861c3).
     if body.get("accept") is not True:
-        return AuthResponse(
-            body={
-                "redirect": True,
-                "url": format_error_url(
-                    get("redirect_uri") or "",
-                    "access_denied",
-                    "User denied access",
-                    get("state"),
-                    get_issuer(ctx, opts),
-                ),
-            }
+        redirect_uri = await resolve_trusted_redirect_uri(ctx, opts, client_id, get("redirect_uri"))
+        url = (
+            format_error_url(
+                redirect_uri,
+                "access_denied",
+                "User denied access",
+                get("state"),
+                get_issuer(ctx, opts),
+            )
+            if redirect_uri
+            else get_error_url(ctx, "access_denied", "User denied access")
         )
+        return AuthResponse(body={"redirect": True, "url": url})
 
     session = await ctx.get_session()
     if session is None:
@@ -134,24 +144,11 @@ async def consent_endpoint(ctx: Ctx, opts: Any, authorize: Any) -> Any:
         ctx.request.headers["accept"] = "application/json"
         return await authorize(ctx, search_params_to_query(pairs), {})
 
-    reference_id = None
-    post_login = getattr(opts, "post_login", None)
-    if post_login and post_login.get("consentReferenceId"):
-        reference_id = await _maybe_await(
-            post_login["consentReferenceId"](
-                {
-                    "user": session["user"],
-                    "session": session["session"],
-                    "scopes": requested_scopes or original_requested_scopes,
-                }
-            )
-        )
-
     scopes = requested_scopes or original_requested_scopes
-    where = [Where("clientId", client_id), Where("userId", session["user"]["id"])]
-    if reference_id:
-        where.append(Where("referenceId", reference_id))
-    found = await ctx.adapter.find_one("oauthConsent", where)
+    reference_id = await get_consent_reference_id(
+        opts, {"user": session["user"], "session": session["session"], "scopes": scopes}
+    )
+    found = await find_consent(ctx, client_id, session["user"]["id"], reference_id)
 
     now = datetime.fromtimestamp(int(utcnow().timestamp()), tz=timezone.utc)
     resources = [v for k, v in pairs if k == "resource"] or None

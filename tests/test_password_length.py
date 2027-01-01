@@ -104,7 +104,9 @@ async def test_delete_user_rejects_long_password_before_hashing(scrypt_calls):
 
 @pytest.mark.parametrize("path", ["/two-factor/enable", "/two-factor/get-totp-uri"])
 async def test_two_factor_rejects_long_password_before_hashing(path, scrypt_calls):
-    async with make_client(make_auth(plugins=[TwoFactorPlugin()])) as client:
+    async with make_client(
+        make_auth(plugins=[TwoFactorPlugin(allow_unverified_email=True)])
+    ) as client:
         await sign_up(client)
         if path == "/two-factor/get-totp-uri":  # needs 2FA enabled first, as in the TS test
             enabled = await client.post(
@@ -119,7 +121,12 @@ async def test_two_factor_rejects_long_password_before_hashing(path, scrypt_call
 async def test_two_factor_ignores_long_password_for_passwordless_user():
     # two-factor.test.ts: allowPasswordless + no credential account → the optional
     # password is never checked, so an overlong one does not fail the request.
-    auth = make_auth(plugins=[AnonymousPlugin(), TwoFactorPlugin(allow_passwordless=True)])
+    auth = make_auth(
+        plugins=[
+            AnonymousPlugin(),
+            TwoFactorPlugin(allow_passwordless=True, allow_unverified_email=True),
+        ]
+    )
     async with make_client(auth) as client:
         assert (await client.post("/api/auth/sign-in/anonymous")).status_code == 200
         response = await client.post("/api/auth/two-factor/enable", json={"password": LONG})

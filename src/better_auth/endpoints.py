@@ -6,6 +6,7 @@ import asyncio
 import inspect
 import logging
 import re
+from collections.abc import Callable
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
@@ -13,7 +14,7 @@ from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 import httpx
 import jwt as pyjwt
 
-from .adapters.base import Where
+from .adapters.base import NO_LIMIT, Where
 from .base_url import append_query_params
 from .config import UserOptions
 from .crypto import (
@@ -34,6 +35,9 @@ from .oauth import (
     sign_in_social,
 )
 from .oauth.flow import (
+    _decrypt as decrypt_oauth_token,
+)
+from .oauth.flow import (
     _valid_access_token,
     account_selection,
     parse_stored_scopes,
@@ -47,7 +51,7 @@ from .session import (
     set_session_cookies,
     utcnow,
 )
-from .types import APIError, AuthResponse, Ctx
+from .types import APIError, AuthResponse, Ctx, no_store_headers
 
 if TYPE_CHECKING:
     from .auth import BetterAuth
@@ -73,7 +77,10 @@ def validate_email(email: str) -> str:
 
 def assert_password_not_too_long(auth: BetterAuth, password: str) -> None:
     """TS utils/password.ts:14 ``assertPasswordNotTooLong``: every endpoint that verifies
-    a password calls this before any scrypt work, so oversized input is never hashed."""
+    a password calls this before any scrypt work, so oversized input is never hashed.
+    The type is checked here too: a JSON list or number reaching scrypt would be a 500."""
+    if not isinstance(password, str):
+        raise APIError(400, "INVALID_BODY", "Password must be a string")
     if len(password) > auth.email_and_password.max_password_length:
         raise APIError(400, "PASSWORD_TOO_LONG", "Password too long")
 
@@ -134,6 +141,49 @@ def _verify_email_url(ctx: Ctx, token: str, callback_url: str) -> str:
     )
 
 
+def _failed_to_update_user() -> APIError:
+    return APIError(400, "FAILED_TO_UPDATE_USER", "Failed to update user")
+
+
+async def _try_update_user(
+    ctx: Ctx,
+    user: dict[str, Any],
+    changes: dict[str, Any],
+    suppress: Callable[[dict[str, Any]], bool] | None = None,
+) -> dict[str, Any] | None:
+    """The stored row after the update, or None when a before-hook vetoed it, or left a
+    payload ``suppress`` refuses (TS d5895a573 ``tryUpdatePersistedUser``). What goes into
+    a session cookie comes from here, never from the request."""
+    passed = False
+
+    def on_write(data: dict[str, Any]) -> bool:
+        nonlocal passed
+        passed = not (suppress is not None and suppress(data))
+        return passed
+
+    updated = await ctx.internal.update(
+        "user", [Where("id", user["id"])], changes, ctx=ctx, on_write=on_write
+    )
+    if not passed:
+        return None
+    if updated is not None:
+        return updated
+    stored = await ctx.adapter.find_one("user", [Where("id", user["id"])])
+    if stored is None:
+        raise _failed_to_update_user()
+    return stored
+
+
+async def _update_user_or_fail(
+    ctx: Ctx, user: dict[str, Any], changes: dict[str, Any]
+) -> dict[str, Any]:
+    """TS 956eb2f14 ``updatePersistedUser``: a vetoed update is a 400."""
+    updated = await _try_update_user(ctx, user, changes)
+    if updated is None:
+        raise _failed_to_update_user()
+    return updated
+
+
 # --- email & password -----------------------------------------------------------------
 
 
@@ -190,26 +240,32 @@ async def sign_up_email(ctx: Ctx) -> AuthResponse:
         "createdAt": now,
         "updatedAt": now,
     }
-    try:
-        # sign-up.ts:333-343: createUser with the email-password provisioning source
-        created = await ctx.internal.create_user(
-            user, source={"method": "email-password"}, ctx=ctx, force_allow_id=True
-        )
-    except APIError as error:
-        # sign-up.ts:350-357: a gate rejection (403) under generic-duplicate mode gets
-        # the same opaque success as an existing email, closing an enumeration channel
-        if error.status == 403 and should_return_generic_duplicate:
+
+    def opaque_or_fail() -> AuthResponse:
+        # sign-up.ts (d5895a573): under generic-duplicate mode a gate rejection (403) or a
+        # vetoed user or account gets the same opaque success as an existing email
+        if should_return_generic_duplicate:
             return AuthResponse(
                 body={
                     "token": None,
                     "user": ctx.auth.parse_user_output({**user, "id": generate_id()}),
                 }
             )
-        raise
-    if created is None:  # sign-up.ts:343-348
         raise APIError(400, "FAILED_TO_CREATE_USER", "Failed to create user")
+
+    try:
+        # sign-up.ts:333-343: createUser with the email-password provisioning source
+        created = await ctx.internal.create_user(
+            user, source={"method": "email-password"}, ctx=ctx, force_allow_id=True
+        )
+    except APIError as error:
+        if error.status == 403 and should_return_generic_duplicate:
+            return opaque_or_fail()
+        raise
+    if created is None:  # a vetoed user: the adapter itself returns the row or raises
+        return opaque_or_fail()
     user = created  # sign-up.ts:366-420: the rest of the flow uses the stored row
-    await ctx.internal.create(
+    account = await ctx.internal.create(
         "account",
         {
             "id": generate_id(),
@@ -222,9 +278,20 @@ async def sign_up_email(ctx: Ctx) -> AuthResponse:
         },
         ctx=ctx,
     )
+    if account is None:
+        # TS 956eb2f14: a vetoed credential account takes its user with it, no session.
+        # ponytail: the user's after-create hook has already run; a transaction around both
+        # writes would hold it back (TS d5895a573 does), at the cost of the email send inside.
+        await ctx.adapter.delete("user", [Where("id", user["id"])])
+        return opaque_or_fail()
 
     if cfg.require_email_verification or ctx.auth.email_verification.send_on_sign_up:
-        await _send_verification_email(ctx, user, body.get("callbackURL") or "/")
+        # TS 1c3410a5c: the user is saved, so a failed send is logged and the sign-up
+        # stands (a user.create.before hook is the way to refuse one)
+        try:
+            await _send_verification_email(ctx, user, body.get("callbackURL") or "/")
+        except Exception:
+            logger.exception("Failed to send the sign-up verification email")
 
     if should_return_generic_duplicate:  # requireEmailVerification || autoSignIn===false
         return AuthResponse(body={"token": None, "user": ctx.auth.parse_user_output(user)})
@@ -337,7 +404,7 @@ async def _provider_logout_url(ctx: Ctx, user_id: str, body: dict[str, Any]) -> 
     A provider opts in with ``async create_end_session_url(*, id_token,
     post_logout_redirect_uri, state) -> str | None`` (TS ``createEndSessionURL``).
     """
-    accounts = await ctx.adapter.find_many("account", [Where("userId", user_id)])
+    accounts = await ctx.adapter.find_many("account", [Where("userId", user_id)], limit=NO_LIMIT)
     providers = ctx.auth.social_providers
     logout_accounts = sorted(
         (
@@ -358,7 +425,7 @@ async def _provider_logout_url(ctx: Ctx, user_id: str, body: dict[str, Any]) -> 
         create = providers[account["providerId"]].create_end_session_url
         try:
             url = create(
-                id_token=account.get("idToken"),
+                id_token=decrypt_oauth_token(ctx, account.get("idToken")),
                 post_logout_redirect_uri=post_logout,
                 state=body.get("state"),
             )
@@ -404,12 +471,17 @@ async def sign_out(ctx: Ctx) -> AuthResponse:
 
 
 async def list_sessions(ctx: Ctx) -> AuthResponse:
-    result = await ctx.require_session()
+    # lists every session token: a revoked cached session or an API key must not (60d9eeb87)
+    result = await ctx.require_authoritative_session()
     sessions = await ctx.adapter.find_many(
         "session",
         [Where("userId", result["user"]["id"]), Where("expiresAt", utcnow(), "gt")],
+        limit=NO_LIMIT,
     )
-    return AuthResponse(body=[ctx.auth.parse_session_output(s) for s in sessions])
+    # TS 352503768: session tokens stay out of caches
+    return AuthResponse(
+        body=[ctx.auth.parse_session_output(s) for s in sessions], headers=no_store_headers()
+    )
 
 
 async def revoke_session(ctx: Ctx) -> AuthResponse:
@@ -418,16 +490,24 @@ async def revoke_session(ctx: Ctx) -> AuthResponse:
     result = await ctx.require_authoritative_session()
     body = ctx.body()
     require_fields(body, "token")
-    session = await ctx.adapter.find_one("session", [Where("token", body["token"])])
+    where = [Where("token", body["token"])]
+    session = await ctx.adapter.find_one("session", where)
     if session is not None and session["userId"] == result["user"]["id"]:
-        await ctx.internal.delete_many("session", [Where("token", body["token"])], ctx=ctx)
-    return AuthResponse(body={"status": True})
+        await ctx.internal.delete_many("session", where, ctx=ctx)
+        if await ctx.adapter.find_one("session", where) is not None:
+            return AuthResponse(body={"status": False})  # TS 7e229f009: a hook kept it
+    response = AuthResponse(body={"status": True})
+    if body["token"] == result["session"]["token"]:  # TS 946177e50
+        _clear_session(response, ctx)
+    return response
 
 
 async def revoke_sessions(ctx: Ctx) -> AuthResponse:
     result = await ctx.require_authoritative_session()
     await ctx.internal.delete_many("session", [Where("userId", result["user"]["id"])], ctx=ctx)
-    return AuthResponse(body={"status": True})
+    response = AuthResponse(body={"status": True})
+    _clear_session(response, ctx)  # TS 946177e50
+    return response
 
 
 async def revoke_other_sessions(ctx: Ctx) -> AuthResponse:
@@ -454,15 +534,34 @@ async def update_session(ctx: Ctx) -> AuthResponse:
     which is the 400 "No fields to update". This closes a privilege-escalation
     vector where a client could pre-write plugin-owned authority fields.
     """
-    result = await ctx.require_session()
+    # re-signs the session cookie: the cookie cache alone is not enough (60d9eeb87)
+    result = await ctx.require_authoritative_session(allow_outside_store=True)
     updates = ctx.auth.parse_session_input(ctx.body(), "update")
     if not updates:
         raise APIError(400, "BAD_REQUEST", "No fields to update")
     updates["updatedAt"] = utcnow()
-    updated = await ctx.internal.update(
-        "session", [Where("token", result["session"]["token"])], updates, ctx=ctx
+    written: dict[str, Any] | None = None
+
+    def on_write(data: dict[str, Any]) -> bool:
+        nonlocal written
+        written = data
+        return True
+
+    new_session = await ctx.internal.update(
+        "session", [Where("token", result["session"]["token"])], updates, ctx=ctx, on_write=on_write
     )
-    new_session = updated or {**result["session"], **updates}
+    if new_session is None:
+        if written is None or not ctx._session_outside_store:
+            # TS v1.7.30 update-session.ts:88-94: no stored row means revoked (or vetoed):
+            # clear the cookies and fail closed rather than sign the request's values.
+            raise APIError(
+                401,
+                "FAILED_TO_GET_SESSION",
+                "Failed to get session",
+                headers=[("set-cookie", c) for c in delete_session_cookies(ctx.auth)],
+            )
+        # a session with no stored row (an API key): what the hooks let through
+        new_session = {**result["session"], **written}
     response = AuthResponse(body={"session": ctx.auth.parse_session_output(new_session)})
     for cookie in await set_session_cookies(ctx.auth, ctx.request, new_session, result["user"]):
         response.set_cookie(cookie)
@@ -483,7 +582,8 @@ async def update_user(ctx: Ctx) -> AuthResponse:
     error code is unreachable through this stack and is intentionally not
     duplicated here.
     """
-    result = await ctx.require_session()
+    # re-signs the session cookie: the cookie cache alone is not enough (60d9eeb87)
+    result = await ctx.require_authoritative_session(allow_outside_store=True)
     body = ctx.body()
     if body.get("email"):
         raise APIError(400, "EMAIL_CAN_NOT_BE_UPDATED", "Email can not be updated")
@@ -492,11 +592,8 @@ async def update_user(ctx: Ctx) -> AuthResponse:
     if not updates:
         raise APIError(400, "BAD_REQUEST", "No fields to update")
     updates["updatedAt"] = utcnow()
-    updated = await ctx.internal.update(
-        "user", [Where("id", result["user"]["id"])], updates, ctx=ctx
-    )
+    user = await _update_user_or_fail(ctx, result["user"], updates)
     response = AuthResponse(body={"status": True})
-    user = updated or {**result["user"], **updates}
     for cookie in await set_session_cookies(ctx.auth, ctx.request, result["session"], user):
         response.set_cookie(cookie)
     return response
@@ -562,7 +659,7 @@ async def set_password(ctx: Ctx) -> AuthResponse:
             ctx=ctx,
         )
         return AuthResponse(body={"status": True})
-    await ctx.internal.create(
+    created = await ctx.internal.create(
         "account",
         {
             "id": generate_id(),
@@ -575,6 +672,8 @@ async def set_password(ctx: Ctx) -> AuthResponse:
         },
         ctx=ctx,
     )
+    if created is None:  # TS 956eb2f14
+        raise _failed_to_update_user()
     return AuthResponse(body={"status": True})
 
 
@@ -600,35 +699,46 @@ async def verify_password_handler(ctx: Ctx) -> AuthResponse:
 # --- password reset -------------------------------------------------------------------
 
 
+#: TS password.ts:117-166: the one reply of /request-password-reset, sent or not
+_RESET_REQUESTED = {
+    "status": True,
+    "message": "If this email exists in our system, check your email for the reset link",
+}
+
+
 async def request_password_reset(ctx: Ctx) -> AuthResponse:
     _require_email_password_enabled(ctx)
     cfg = ctx.auth.email_and_password
     body = ctx.body()
     require_fields(body, "email")
     if cfg.send_reset_password is None:
-        raise APIError(400, "RESET_PASSWORD_NOT_ENABLED", "Reset password isn't enabled")
+        raise APIError(400, "RESET_PASSWORD_DISABLED", "Reset password isn't enabled")
 
     redirect_to = body.get("redirectTo") or "/"
     ctx.auth.ensure_trusted_url(redirect_to)  # before the lookup: a refusal names nobody
     user = await ctx.internal.find_user_by_email(body["email"])
     if user is None:
         # constant response — no user enumeration
-        return AuthResponse(body={"status": True})
+        return AuthResponse(body={**_RESET_REQUESTED})
 
     token = generate_random_string(32)
-    await ctx.internal.create_verification_value(  # password.ts:127
+    verification = await ctx.internal.create_verification_value(  # password.ts:127
         {
             "identifier": f"reset-password:{token}",
             "value": user["id"],
             "expiresAt": utcnow() + timedelta(seconds=cfg.reset_password_token_expires_in),
         }
     )
+    if verification is None:
+        # TS bde96d18d: a vetoed token is not sent; the reply matches an unknown email's
+        logger.warning("Reset Password: a verification hook vetoed the reset token")
+        return AuthResponse(body={**_RESET_REQUESTED})
     url = (
         f"{ctx.auth.base_url}{ctx.auth.base_path}/reset-password/{token}"
         f"?callbackURL={quote(redirect_to, safe='')}"
     )
     await cfg.send_reset_password(user, url, token)
-    return AuthResponse(body={"status": True})
+    return AuthResponse(body={**_RESET_REQUESTED})
 
 
 def _set_query_params(url: str, params: dict[str, str]) -> str:
@@ -684,14 +794,17 @@ async def reset_password(ctx: Ctx) -> AuthResponse:
     consumed = await ctx.internal.consume_verification_value(identifier)
     if consumed is None or consumed["value"] != user_id:
         raise APIError(400, "INVALID_TOKEN", "Invalid token")
-    await ctx.internal.reset_credential_password(
+    # Ours, TS keeps emailVerified as it was: the link reached the inbox, which proves the
+    # address, so an unverified user is promoted and loses what it accrued before.
+    updated = await ctx.internal.reset_credential_password(
         user_id,
         password_hash,
         ctx.auth.email_and_password.revoke_sessions_on_password_reset,
+        verify_email=not reset_user["emailVerified"],
     )
     on_password_reset = ctx.auth.email_and_password.on_password_reset
     if on_password_reset is not None:
-        await on_password_reset({"user": reset_user}, ctx.request)
+        await on_password_reset({"user": updated or reset_user}, ctx.request)
     return AuthResponse(body={"status": True})
 
 
@@ -768,7 +881,7 @@ async def verify_email(ctx: Ctx) -> AuthResponse:
     if not token:
         return fail("INVALID_TOKEN")
     try:
-        payload = decode_email_verification_token(ctx.auth.secret, token)
+        payload = decode_email_verification_token(ctx.auth.verification_secrets, token)
     except pyjwt.ExpiredSignatureError:
         return fail("TOKEN_EXPIRED")
     except pyjwt.InvalidTokenError:
@@ -799,16 +912,11 @@ async def verify_email(ctx: Ctx) -> AuthResponse:
     if user["emailVerified"]:
         return succeed(None, [])
 
-    updated = await ctx.internal.update(
-        "user",
-        [Where("id", user["id"])],
-        {"emailVerified": True, "updatedAt": utcnow()},
-        ctx=ctx,
-    )
+    # ours, TS still reports success: a vetoed verification is not one, and signs nobody in
+    verified = await _update_user_or_fail(ctx, user, {"emailVerified": True, "updatedAt": utcnow()})
 
     cookies: list[str] = []
     if ctx.auth.email_verification.auto_sign_in_after_verification:
-        verified = updated or {**user, "emailVerified": True}
         current = await ctx.get_session()
         if current is not None and current["user"]["id"] == user["id"]:
             cookies = await set_session_cookies(ctx.auth, ctx.request, current["session"], verified)
@@ -868,14 +976,13 @@ async def _verify_change_email(
         # step 2: apply the change. ``emailVerified`` stays as it was: whoever never proved
         # the current address does not get a verified one from the change.
         changes = {"email": update_to, "updatedAt": utcnow()}
-        updated = await ctx.internal.update("user", [Where("id", user["id"])], changes, ctx=ctx)
-        updated_user = updated or {**user, **changes}
+        # ours, TS still signs the requested email: a vetoed change is a 400
+        updated_user = await _update_user_or_fail(ctx, user, changes)
         return succeed(updated_user, await session_cookies(updated_user))
 
     # legacy single-step flow: update immediately (unverified) then re-verify the new address
     changes = {"email": update_to, "emailVerified": False, "updatedAt": utcnow()}
-    updated = await ctx.internal.update("user", [Where("id", user["id"])], changes, ctx=ctx)
-    updated_user = updated or {**user, **changes}
+    updated_user = await _update_user_or_fail(ctx, user, changes)
     if cfg.send_verification_email is not None:
         new_token = sign_email_verification_token(
             ctx.auth.secret,
@@ -942,24 +1049,41 @@ async def change_email(ctx: Ctx) -> AuthResponse:
         return AuthResponse(body={"status": True})
 
     if can_update_without_verification:
-        updated = await ctx.internal.update(
-            "user", [Where("id", user["id"])], {"email": new_email, "updatedAt": utcnow()}, ctx=ctx
+        current = user["email"].lower()
+        updated = await _try_update_user(
+            ctx,
+            user,
+            {"email": new_email, "updatedAt": utcnow()},
+            # a hook that strips or resets the email made the change a no-op
+            suppress=lambda data: (
+                not isinstance(data.get("email"), str) or data["email"].lower() == current
+            ),
         )
+        if updated is None:
+            # TS d5895a573: the same answer as a taken address, nothing signed or sent
+            sign_email_verification_token(
+                ctx.auth.secret,
+                user["email"],
+                update_to=new_email,
+                expires_in=cfg.expires_in,
+                extra_payload={"userId": user["id"]},
+            )
+            return AuthResponse(body={"status": True})
+        if updated["email"].lower() == current:
+            raise _failed_to_update_user()
         response = AuthResponse(body={"status": True})
-        cookies = await set_session_cookies(
-            ctx.auth, ctx.request, result["session"], updated or {**user, "email": new_email}
-        )
+        cookies = await set_session_cookies(ctx.auth, ctx.request, result["session"], updated)
         for cookie in cookies:
             response.set_cookie(cookie)
         if can_send_verification:
             token = sign_email_verification_token(
                 ctx.auth.secret,
-                new_email,
+                updated["email"],
                 expires_in=cfg.expires_in,
                 extra_payload={"userId": user["id"]},
             )
             url = _verify_email_url(ctx, token, callback_url)
-            await cfg.send_verification_email({**user, "email": new_email}, url, token)
+            await cfg.send_verification_email(updated, url, token)
         return response
 
     if can_send_confirmation:
@@ -1053,13 +1177,15 @@ async def delete_user(ctx: Ctx) -> AuthResponse:
 
     if opts.send_delete_account_verification is not None:
         token = generate_random_string(32)
-        await ctx.internal.create_verification_value(  # update-user.ts:509
+        verification = await ctx.internal.create_verification_value(  # update-user.ts:509
             {
                 "identifier": f"delete-account-{token}",
                 "value": user["id"],
                 "expiresAt": utcnow() + timedelta(seconds=opts.delete_token_expires_in),
             }
         )
+        if verification is None:  # TS bde96d18d
+            raise APIError(500, "FAILED_TO_CREATE_VERIFICATION", "Unable to create verification")
         url = (
             f"{ctx.auth.base_url}{ctx.auth.base_path}/delete-user/callback"
             f"?token={token}&callbackURL={quote(body.get('callbackURL') or '/', safe='')}"
@@ -1106,7 +1232,9 @@ async def delete_user_callback(ctx: Ctx) -> AuthResponse:
 
 async def list_accounts(ctx: Ctx) -> AuthResponse:
     result = await ctx.require_session()
-    accounts = await ctx.adapter.find_many("account", [Where("userId", result["user"]["id"])])
+    accounts = await ctx.adapter.find_many(
+        "account", [Where("userId", result["user"]["id"])], limit=NO_LIMIT
+    )
     sanitized = []
     for account in accounts:
         # schema-driven output filter drops returned:false fields (tokens/password);
@@ -1138,7 +1266,9 @@ async def unlink_account(ctx: Ctx) -> AuthResponse:
         return await _legacy_unlink_account(ctx, result["user"]["id"], body)
     if set(body) != {"accountId"} or not isinstance(body["accountId"], str):
         raise APIError(400, "INVALID_BODY", "'accountId' is required")
-    accounts = await ctx.adapter.find_many("account", [Where("userId", result["user"]["id"])])
+    accounts = await ctx.adapter.find_many(
+        "account", [Where("userId", result["user"]["id"])], limit=NO_LIMIT
+    )
     if len(accounts) == 1 and not ctx.auth.account.account_linking.allow_unlinking_all:
         raise APIError(400, "FAILED_TO_UNLINK_LAST_ACCOUNT", "You can't unlink your last account")
     account = next((a for a in accounts if a["id"] == body["accountId"]), None)
@@ -1151,7 +1281,7 @@ async def unlink_account(ctx: Ctx) -> AuthResponse:
 async def _legacy_unlink_account(ctx: Ctx, user_id: str, body: dict[str, Any]) -> AuthResponse:
     """The 1.0 port's unlink (``account.legacy_account_selection``): every account of
     ``providerId``, narrowed by the provider's ``accountId`` when given."""
-    accounts = await ctx.adapter.find_many("account", [Where("userId", user_id)])
+    accounts = await ctx.adapter.find_many("account", [Where("userId", user_id)], limit=NO_LIMIT)
     matching = [
         account
         for account in accounts
@@ -1174,7 +1304,7 @@ async def _legacy_account_info_account(
     """The 1.0 port's /account-info lookup (``account.legacy_account_selection``): the
     Better Auth id first when no ``providerId`` is given, else the provider's
     ``accountId`` optionally narrowed by ``providerId``."""
-    accounts = await ctx.adapter.find_many("account", [Where("userId", user_id)])
+    accounts = await ctx.adapter.find_many("account", [Where("userId", user_id)], limit=NO_LIMIT)
     account_id = query.get("accountId")
     provider_id = query.get("providerId")
     if provider_id is None:

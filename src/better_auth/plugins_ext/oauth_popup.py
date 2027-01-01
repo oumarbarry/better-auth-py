@@ -303,7 +303,7 @@ class OAuthPopupPlugin(Plugin):
             return None  # not a redirect -> nothing to swap
 
         raw = ctx.request.cookies().get(cookie_name(ctx.auth, POPUP_MARKER_COOKIE))
-        marker = unsign_value(ctx.auth.secret, raw) if raw else None
+        marker = unsign_value(ctx.auth.verification_secrets, raw) if raw else None
         if not marker:
             return None  # not a popup flow -> keep the redirect
         try:

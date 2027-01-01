@@ -37,6 +37,12 @@ New values are written under the highest version; old ones keep verifying
 until you drop the pair. Retire a version once nothing signed with it can still
 be live: one `session.expires_in` window is the safe floor.
 
+Every secret in the list can still sign in a user, because cookies and links
+signed with it are accepted. If a secret leaked, do not keep it in the list:
+drop it. Sessions and links it signed stop working, and values it encrypted
+(two-factor secrets, stored provider tokens) can no longer be read, so those
+users enroll again.
+
 ## A real adapter
 
 `MemoryAdapter` is the default so a quickstart runs with no setup. It is
@@ -230,7 +236,9 @@ You do not have to configure these; they are the defaults.
   return the same 401.
 - **Password storage.** scrypt at `N=16384, r=16, p=1, dkLen=64`.
 - **Secrets at rest.** `AccountOptions(encrypt_oauth_tokens=True)` encrypts
-  stored provider tokens with XChaCha20-Poly1305.
+  stored provider tokens (access, refresh and ID tokens) with
+  XChaCha20-Poly1305. ID tokens stored in clear before 1.1.2 still work and
+  are replaced the next time the provider issues one.
 - **Constant-time comparison** on the cookie-cache signature.
 
 Two options exist to turn parts of this off: `disable_csrf_check` and

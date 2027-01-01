@@ -43,6 +43,7 @@ from .client_crud import (
     get_client_public_endpoint,
     get_client_public_prelogin_endpoint,
     get_clients_endpoint,
+    rotate_client_keys_endpoint,
     rotate_client_secret_endpoint,
     update_client_endpoint,
 )
@@ -136,12 +137,15 @@ class OAuthProviderPlugin(Plugin):
         valid_audiences: list[str] | None = None,
         advertised_metadata: dict[str, Any] | None = None,
         code_expires_in: int = 600,
+        signed_query_expires_in: int | None = None,
         access_token_expires_in: int = 3600,
         m2m_access_token_expires_in: int = 3600,
         id_token_expires_in: int = 36000,
         refresh_token_expires_in: int = 2592000,
         refresh_token_reuse_interval: int = 0,
         assertion_max_lifetime: int = 300,
+        assertion_clock_tolerance: float = 0,
+        allow_client_key_rotation: bool = False,
         bind_client_auth_method: bool = True,
         scope_expirations: dict[str, int] | None = None,
         allow_dynamic_client_registration: bool = False,
@@ -150,6 +154,7 @@ class OAuthProviderPlugin(Plugin):
         client_registration_allowed_scopes: list[str] | None = None,
         client_registration_client_secret_expiration: Any = None,
         client_registration_require_pkce: bool = True,
+        client_registration_default_application_type: str = "web",
         client_registration_default_resources: list[str] | None = None,
         client_registration_allowed_resources: list[str] | None = None,
         validate_initial_access_token: Any = None,
@@ -183,6 +188,9 @@ class OAuthProviderPlugin(Plugin):
         cached_resources: set[str] | None = None,
         enforce_per_client_resources: bool | None = None,
         identifier_validator: Any = None,
+        validate_redirect_uri: Any = None,
+        allow_insecure_redirect_uri: Any = None,
+        require_openid: bool = False,
         dpop: dict[str, Any] | None = None,
         allow_public_client_prelogin: bool = False,
         disable_jwt_plugin: bool = False,
@@ -231,9 +239,29 @@ class OAuthProviderPlugin(Plugin):
             for sc in client_registration_allowed_scopes:
                 if sc not in scope_set:
                     raise ValueError(f"clientRegistrationAllowedScope {sc} not found in scopes")
+        if require_openid and "openid" not in scope_set:  # TS oauth.ts:177 (3a7e13c5e)
+            raise ValueError("requireOpenId requires openid in scopes")
         for sc in (advertised_metadata or {}).get("scopes_supported") or []:
             if sc not in scope_set:
                 raise ValueError(f"advertisedMetadata.scopes_supported {sc} not found in scopes")
+        # TS extensions.ts:180 (dd04a8838). The supported set is fixed here (no extension
+        # adds an auth method), so both checks run at setup.
+        advertised_methods = (advertised_metadata or {}).get(
+            "token_endpoint_auth_methods_supported"
+        )
+        if advertised_methods is not None:
+            name = "advertisedMetadata.token_endpoint_auth_methods_supported"
+            if not advertised_methods:
+                raise ValueError(f"{name} cannot be empty. Omit it to use the derived list.")
+            supported = ("none", "client_secret_basic", "client_secret_post", "private_key_jwt")
+            for i, method in enumerate(advertised_methods):
+                if method in advertised_methods[:i]:
+                    raise ValueError(f"{name} lists {method} more than once")
+            for method in advertised_methods:
+                if method not in supported:
+                    raise ValueError(
+                        f"{name} {method} is not a supported token endpoint auth method"
+                    )
 
         configured_resources = {
             r if isinstance(r, str) else (r.get("identifier") if isinstance(r, dict) else None)
@@ -268,6 +296,9 @@ class OAuthProviderPlugin(Plugin):
         self.valid_audiences = valid_audiences
         self.advertised_metadata = advertised_metadata
         self.code_expires_in = code_expires_in
+        #: Lifetime of the signed authorize query sent to login/consent pages (TS
+        #: signedQueryExpiresIn); defaults to code_expires_in.
+        self.signed_query_expires_in = signed_query_expires_in
         self.access_token_expires_in = access_token_expires_in
         self.m2m_access_token_expires_in = m2m_access_token_expires_in
         self.id_token_expires_in = id_token_expires_in
@@ -276,6 +307,10 @@ class OAuthProviderPlugin(Plugin):
         self.refresh_token_reuse_interval = refresh_token_reuse_interval
         # Max seconds between now and a private_key_jwt assertion's exp / iat (TS types:697).
         self.assertion_max_lifetime = assertion_max_lifetime
+        # Seconds of private_key_jwt clock skew, capped at 60 (TS f2428340b).
+        self.assertion_clock_tolerance = assertion_clock_tolerance
+        # POST /oauth2/client/rotate-keys for private_key_jwt clients (TS types:754, fe550a9c5).
+        self.allow_client_key_rotation = allow_client_key_rotation
         # Port-only: False lets client_secret_basic and client_secret_post stand in for each
         # other, as in 1.0. TS always binds a client to its registered method (3ca2c08dc).
         self.bind_client_auth_method = bind_client_auth_method
@@ -289,6 +324,11 @@ class OAuthProviderPlugin(Plugin):
         )
         # Confidential DCR clients skip PKCE when False (TS types:810, a8200b297).
         self.client_registration_require_pkce = client_registration_require_pkce
+        # application_type for DCR bodies that omit it: "web", "native" or "infer" (TS types
+        # clientRegistrationDefaultApplicationType, 62146108c).
+        self.client_registration_default_application_type = (
+            client_registration_default_application_type
+        )
         # Resources linked to, or requestable by, every DCR client (TS types:583-592).
         self.client_registration_default_resources = client_registration_default_resources
         self.client_registration_allowed_resources = client_registration_allowed_resources
@@ -328,6 +368,14 @@ class OAuthProviderPlugin(Plugin):
         self.cached_resources = cached_resources
         self.enforce_per_client_resources = enforce_per_client_resources
         self.identifier_validator = identifier_validator
+        # (redirect_uri, registered_uris, default_result) -> bool, sync or async; replaces the
+        # built-in redirect_uri match at authorize (TS types/index.ts validateRedirectUri).
+        self.validate_redirect_uri = validate_redirect_uri
+        # (urlsplit result) -> bool for http redirect URIs the default policy refuses (TS types
+        # allowInsecureRedirectUri, a3f50d064).
+        self.allow_insecure_redirect_uri = allow_insecure_redirect_uri
+        #: Every /oauth2/authorize request must ask for openid (TS requireOpenId).
+        self.require_openid = require_openid
         # DPoP proof settings {proofMaxAgeSeconds, signingAlgorithms} (TS types/index.ts:1370).
         self.dpop = dpop or {}
         self.allow_public_client_prelogin = allow_public_client_prelogin
@@ -374,6 +422,7 @@ class OAuthProviderPlugin(Plugin):
             ("GET", "/oauth2/get-clients", self._get_clients),
             ("POST", "/oauth2/update-client", self._update_client),
             ("POST", "/oauth2/client/rotate-secret", self._rotate),
+            ("POST", "/oauth2/client/rotate-keys", self._rotate_keys),
             ("POST", "/oauth2/delete-client", self._delete),
             ("GET", "/oauth2/authorize", self._authorize),
             ("POST", "/oauth2/authorize", self._authorize_post),
@@ -395,7 +444,12 @@ class OAuthProviderPlugin(Plugin):
         # TS ``metadata.noStore`` (2196ea65e): credential routes send no-store on errors too.
         # token, introspect, userinfo and end-session set it themselves, since their body
         # validation errors (raised before the TS handler runs) must stay without it.
-        no_store = {"/oauth2/register", "/oauth2/create-client", "/oauth2/client/rotate-secret"}
+        no_store = {
+            "/oauth2/register",
+            "/oauth2/create-client",
+            "/oauth2/client/rotate-secret",
+            "/oauth2/client/rotate-keys",
+        }
         # TS ``use: [sessionMiddleware]`` (oauthClient/index.ts:228, 585) rejects first.
         session_first = {"/oauth2/create-client", "/oauth2/client/rotate-secret"}
         return [
@@ -411,15 +465,16 @@ class OAuthProviderPlugin(Plugin):
 
     def rate_limit(self) -> list[RateLimitRule]:
         rules: list[RateLimitRule] = []
-        for path, defaults in (
-            ("/oauth2/register", (60, 5)),
-            ("/oauth2/authorize", (60, 30)),
-            ("/oauth2/token", (60, 20)),
-            ("/oauth2/introspect", (60, 100)),
-            ("/oauth2/revoke", (60, 30)),
-            ("/oauth2/userinfo", (60, 60)),
+        for path, key, defaults in (
+            ("/oauth2/register", "register", (60, 5)),
+            ("/oauth2/authorize", "authorize", (60, 30)),
+            ("/oauth2/token", "token", (60, 20)),
+            ("/oauth2/introspect", "introspect", (60, 100)),
+            ("/oauth2/revoke", "revoke", (60, 30)),
+            ("/oauth2/client/rotate-keys", "rotateClientKeys", (60, 5)),
+            ("/oauth2/userinfo", "userinfo", (60, 60)),
         ):
-            cfg = (self.rate_limit_config or {}).get(path.rsplit("/", 1)[-1])
+            cfg = (self.rate_limit_config or {}).get(key)
             if cfg is False:
                 continue
             window = (cfg or {}).get("window", defaults[0])
@@ -443,7 +498,7 @@ class OAuthProviderPlugin(Plugin):
 
     async def _before_stash_oauth_query(self, ctx: Ctx) -> AuthResponse | None:
         query = ctx.body()["oauth_query"]
-        if not verify_oauth_query_params(query, self.auth.secret):
+        if not verify_oauth_query_params(query, self.auth.verification_secrets):
             return AuthResponse(status=400, body={"error": "invalid_signature"})
         issued_at = get_signed_query_issued_at(query)
         pairs = parse_query(query)
@@ -461,9 +516,9 @@ class OAuthProviderPlugin(Plugin):
         )
         # The social sign-in round trip carries the authorize query in the server-trusted OAuth
         # state channel, so a client cannot inject its own query through the request body
-        # (TS oauth.ts:641, 0cbaf81be). /sign-in/oauth2 is the port's legacy generic-oauth alias
-        # of /sign-in/social (generic_oauth.py), so it gets the same channel.
-        if ctx.request.path in ("/sign-in/social", "/sign-in/oauth2"):
+        # (TS oauth.ts:674, 0cbaf81be, 50f724040 for SSO). /sign-in/oauth2 is the port's legacy
+        # generic-oauth alias of /sign-in/social (generic_oauth.py), so it gets the same channel.
+        if ctx.request.path in ("/sign-in/social", "/sign-in/oauth2", "/sign-in/sso"):
             await add_oauth_server_context(
                 ctx,
                 {
@@ -573,6 +628,9 @@ class OAuthProviderPlugin(Plugin):
 
     async def _rotate(self, ctx: Ctx) -> AuthResponse:
         return await rotate_client_secret_endpoint(ctx, self)
+
+    async def _rotate_keys(self, ctx: Ctx) -> AuthResponse:
+        return await rotate_client_keys_endpoint(ctx, self)
 
     async def _delete(self, ctx: Ctx) -> AuthResponse:
         return await delete_client_endpoint(ctx, self)

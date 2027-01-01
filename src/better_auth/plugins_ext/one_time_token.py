@@ -15,7 +15,8 @@ from typing import Any
 from ..crypto import default_key_hasher, generate_random_string
 from ..plugins import HookSet, Plugin, PluginHook, add_expose_headers
 from ..session import refresh_session_cookie, utcnow
-from ..types import APIError, AuthResponse, Ctx
+from ..types import APIError, AuthResponse, Ctx, no_store_headers
+from ._verification import verification_failed
 
 #: TS union ``"plain" | "hashed" | {type:"custom-hasher", hash}``.
 StoreToken = str | dict[str, Any]
@@ -76,21 +77,22 @@ class OneTimeTokenPlugin(Plugin):
             return await _maybe_await(self.store_token["hash"](token))
         return token
 
-    async def _generate_token(self, ctx: Ctx, session: dict[str, Any]) -> str:
+    async def _generate_token(self, ctx: Ctx, session: dict[str, Any]) -> str | None:
+        """The token, or None when a ``verification.create.before`` hook vetoed it."""
         if self.generate_token_fn is not None:
             token = await _maybe_await(self.generate_token_fn(session, ctx))
         else:
             token = generate_random_string(32)
         expires_at = utcnow() + timedelta(seconds=self.expires_in * 60)
         stored = await self._stored_token(token)
-        await ctx.internal.create_verification_value(
+        row = await ctx.internal.create_verification_value(
             {
                 "value": session["session"]["token"],
                 "identifier": f"one-time-token:{stored}",
                 "expiresAt": expires_at,
             }
         )
-        return token
+        return token if row is not None else None
 
     # --- endpoints ---------------------------------------------------------------------
 
@@ -110,7 +112,10 @@ class OneTimeTokenPlugin(Plugin):
             raise APIError(400, "BAD_REQUEST", "Client requests are disabled")
         session = await ctx.require_session()
         token = await self._generate_token(ctx, session)
-        return AuthResponse(body={"token": token})
+        if token is None:  # bde96d18d
+            raise verification_failed()
+        # ours: a token that signs in, kept out of caches like TS 352503768's /token
+        return AuthResponse(body={"token": token}, headers=no_store_headers())
 
     async def verify(self, ctx: Ctx) -> AuthResponse:
         token = ctx.body().get("token")
@@ -155,7 +160,7 @@ class OneTimeTokenPlugin(Plugin):
             return None
         token = await self._generate_token(ctx, ctx.new_session)
         response = ctx.response
-        if response is None:
+        if response is None or token is None:  # sign-in stands without a vetoed token
             return None
         response.headers.append(("set-ott", token))
         add_expose_headers(response, "set-ott")

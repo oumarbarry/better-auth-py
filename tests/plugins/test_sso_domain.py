@@ -423,3 +423,35 @@ async def test_verify_domain_when_stored_bit_was_never_written() -> None:
         res = await client.post("/api/auth/sso/verify-domain", json={"providerId": "test"})
     assert res.status_code == 204, res.text
     assert (await provider_row(auth))["domainVerified"] is True
+
+
+# --- a vetoed verification row (TS bde96d18d) -----------------------------------------
+
+_VETO = {"verification": {"create": {"before": lambda data: False}}}
+
+
+async def test_vetoed_request_token_fails_with_failed_to_create_verification() -> None:
+    auth, _plugin, _records = make()
+    async with make_client(auth) as client:
+        await sign_up(client)
+        await register(client)
+        await auth.adapter.delete_many("verification", [])
+        auth.internal.hooks = [*auth.internal.hooks, _VETO]
+        res = await client.post(
+            "/api/auth/sso/request-domain-verification", json={"providerId": "test"}
+        )
+    assert res.status_code == 500
+    assert res.json()["code"] == "FAILED_TO_CREATE_VERIFICATION"
+
+
+async def test_vetoed_register_token_fails_and_leaves_no_provider_behind() -> None:
+    auth, _plugin, _records = make()
+    async with make_client(auth) as client:
+        await sign_up(client)
+        auth.internal.hooks = [*auth.internal.hooks, _VETO]
+        res = await register(client)
+        assert res.status_code == 500
+        assert res.json()["code"] == "FAILED_TO_CREATE_VERIFICATION"
+        assert await auth.adapter.find_many("ssoProvider") == []
+        auth.internal.hooks = auth.internal.hooks[:-1]
+        assert (await register(client)).status_code == 200  # a retry is no duplicate

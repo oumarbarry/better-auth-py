@@ -77,14 +77,15 @@ from webauthn.helpers.structs import (
     UserVerificationRequirement,
 )
 
-from ..adapters.base import Where
+from ..adapters.base import NO_LIMIT, Where
 from ..crypto import generate_random_string, sign_value, unsign_value
 from ..origin import _get_origin as get_origin
 from ..origin import resolve_trusted_origins
 from ..plugins import Plugin
 from ..schema import Field, Reference, Schema
 from ..session import build_cookie, cookie_name, create_session
-from ..types import APIError, AuthResponse, Ctx
+from ..types import APIError, AuthResponse, BetterAuthError, Ctx
+from ._verification import verification_failed
 
 logger = logging.getLogger("better_auth")
 
@@ -95,6 +96,30 @@ _SUPPORTED_ALGS = [
     COSEAlgorithmIdentifier.ECDSA_SHA_256,  # -7
     COSEAlgorithmIdentifier.RSASSA_PKCS1_v1_5_SHA_256,  # -257
 ]
+# What registration.supportedAlgorithmIDs may list (index.ts:39). ponytail: TS also accepts
+# ES384 (-35); py_webauthn cannot verify it, so it is refused here until py_webauthn can.
+_VERIFIABLE_ALGS = [-8, -7, -36, -37, -38, -39, -257, -258, -259, -65535]
+
+
+def _supported_algorithm_ids(ids: list[int] | None) -> list[COSEAlgorithmIdentifier]:
+    """registration.supportedAlgorithmIDs, checked at setup (index.ts:45): with attestation
+    "none" an algorithm the verifier cannot handle would store passkeys that never sign in."""
+    if ids is None:
+        return _SUPPORTED_ALGS
+    unsupported = [i for i in ids if i not in _VERIFIABLE_ALGS]
+    if not ids or unsupported:
+        extra = f"; unsupported: {', '.join(map(str, unsupported))}" if unsupported else ""
+        raise BetterAuthError(
+            "passkey: registration.supportedAlgorithmIDs must list one or more of "
+            f"{', '.join(map(str, _VERIFIABLE_ALGS))}{extra}"
+        )
+    if len(set(ids)) != len(ids):
+        raise BetterAuthError(
+            "passkey: registration.supportedAlgorithmIDs must not repeat an algorithm"
+        )
+    return [COSEAlgorithmIdentifier(i) for i in ids]
+
+
 _DEVICE_TYPE_MAP = {"single_device": "singleDevice", "multi_device": "multiDevice"}
 _SELECTION_ENUMS: dict[str, type[Enum]] = {
     "resident_key": ResidentKeyRequirement,
@@ -217,6 +242,7 @@ class PasskeyPlugin(Plugin):
         self.resolve_user: Callable[..., Any] | None = reg.get("resolve_user")
         self.reg_after_verification: Callable[..., Any] | None = reg.get("after_verification")
         self.reg_extensions = reg.get("extensions")
+        self.supported_algs = _supported_algorithm_ids(reg.get("supported_algorithm_ids"))
         auth = authentication or {}
         self.auth_after_verification: Callable[..., Any] | None = auth.get("after_verification")
         self.auth_extensions = auth.get("extensions")
@@ -316,18 +342,20 @@ class PasskeyPlugin(Plugin):
             build_cookie(ctx.auth, signed, MAX_AGE_IN_SECONDS, base=self.challenge_cookie)
         )
         now = datetime.now(timezone.utc)  # per-request expiry (passkey.test.ts:1303)
-        await ctx.internal.create_verification_value(
+        stored = await ctx.internal.create_verification_value(
             {
                 "identifier": token,  # RAW token, not hashed (routes.ts:336)
                 "value": json.dumps(value, separators=(",", ":")),
                 "expiresAt": now + timedelta(seconds=MAX_AGE_IN_SECONDS),
             }
         )
+        if stored is None:  # a hook vetoed the challenge (bde96d18d)
+            raise verification_failed()
 
     async def _consume_challenge(self, ctx: Ctx, ceremony: str) -> dict[str, Any]:
         """Unsign cookie → atomic consume → ceremony-type gate. Returns the stored value dict."""
         raw = ctx.request.cookies().get(self._challenge_cookie_name(ctx))
-        token = unsign_value(ctx.auth.secret, raw) if raw else None
+        token = unsign_value(ctx.auth.verification_secrets, raw) if raw else None
         if not token:
             raise APIError(400, "CHALLENGE_NOT_FOUND", PASSKEY_ERROR_CODES["CHALLENGE_NOT_FOUND"])
         data = await ctx.internal.consume_verification_value(token)
@@ -403,7 +431,9 @@ class PasskeyPlugin(Plugin):
 
     async def _generate_register_options(self, ctx: Ctx) -> AuthResponse:
         user, session = await self._resolve_registration_user(ctx)
-        user_passkeys = await ctx.adapter.find_many("passkey", [Where("userId", user["id"])])
+        user_passkeys = await ctx.adapter.find_many(
+            "passkey", [Where("userId", user["id"])], limit=NO_LIMIT
+        )
         extensions = await self._resolve_extensions(self.reg_extensions, ctx)
 
         selection: dict[str, Any] = {
@@ -432,7 +462,7 @@ class PasskeyPlugin(Plugin):
             user_display_name=user.get("displayName") or user["name"] or user["id"],
             authenticator_selection=AuthenticatorSelectionCriteria(**selection),
             exclude_credentials=self._exclude_or_allow(user_passkeys),
-            supported_pub_key_algs=_SUPPORTED_ALGS,
+            supported_pub_key_algs=self.supported_algs,
         )
         wire = options_to_json_dict(options)
         if extensions is not None:
@@ -460,7 +490,7 @@ class PasskeyPlugin(Plugin):
         user_passkeys: list[dict[str, Any]] = []
         if session:
             user_passkeys = await ctx.adapter.find_many(
-                "passkey", [Where("userId", session["user"]["id"])]
+                "passkey", [Where("userId", session["user"]["id"])], limit=NO_LIMIT
             )
         extensions = await self._resolve_extensions(self.auth_extensions, ctx)
 
@@ -528,6 +558,7 @@ class PasskeyPlugin(Plugin):
                 expected_origin=origin,
                 expected_rp_id=self._rp_id(ctx),
                 require_user_verification=self._user_verification() == "required",
+                supported_pub_key_algs=self.supported_algs,
             )
             resolved_user = {
                 "id": user_data["id"],
@@ -690,7 +721,9 @@ class PasskeyPlugin(Plugin):
 
     async def _list_passkeys(self, ctx: Ctx) -> list[dict[str, Any]]:
         session = await ctx.require_session()
-        return await ctx.adapter.find_many("passkey", [Where("userId", session["user"]["id"])])
+        return await ctx.adapter.find_many(
+            "passkey", [Where("userId", session["user"]["id"])], limit=NO_LIMIT
+        )
 
     async def _load_owned(self, ctx: Ctx, forbidden_code: str) -> dict[str, Any]:
         """Inline requireResourceOwnership: 404 PASSKEY_NOT_FOUND, 401 on user mismatch
